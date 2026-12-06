@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex};
 use crate::error::{ErrorCode, Result};
 
 pub mod memjournal;
-mod shm_region;
+pub(crate) mod shm_region;
 #[cfg(unix)]
 pub mod unix;
 

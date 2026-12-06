@@ -104,7 +104,7 @@ converted TCL test cases.
 | `memjournal.c` | 440 | `os/memjournal.rs` | ✅ | In-memory journal with spill-to-file, as an enum that switches from memory to a real file. |
 | (`sqlite3_log`) | | `log.rs` | ✅ | The log hook, needed by the VFS's warnings. |
 | `os_win.c` | 5370 | | ⬜ | Windows VFS. |
-| `memdb.c` | 937 | | ⬜ | In-memory VFS (`:memory:` with `deserialize`); needs the pager API, so it moves to Phase 3. |
+| `memdb.c` | 937 | | ⬜ | In-memory VFS behind `sqlite3_serialize`/`sqlite3_deserialize`; moves to Phase 7 with those APIs. |
 | `os_kv.c` | 1097 | | ⬜ | Key-value VFS for WASM; low priority. |
 
 Tests: `tests/os_unix.rs` runs the lock state machine between connections
@@ -124,12 +124,63 @@ fail.
 
 Totals at the end of Phase 2: 136 test functions, all passing.
 
-### Phase 3: page cache, pager and WAL
+### Phase 3: page cache, pager and WAL (complete)
 
-`pcache.c` (936), `pcache1.c` (1287), `pager.c` (7910), `wal.c` (4789),
-`backup.c` (796).  The pager is where file-format and crash-safety
-behaviour live.  Plan: port with the crash-simulation tests (`test6.c`
-"crash" VFS, `crash*.test`) as the acceptance gate.
+| C source | Lines | Rust | Status | Notes |
+|---|---:|---|---|---|
+| `pcache.c`, `pcache1.c`, `pcache.h` | 936 + 1287 | `pcache.rs` | ✅ | One `PageCache<E>`: pages live in an arena and are reached through `PageId` handles; `E` is the per-page extra data (the b-tree's `MemPage`).  Same LRU replacement, `n90pct`/`mxPinned` limits, bulk first allocation, dirty-list order, spill choice and `cache_size`/`spill_size` arithmetic as the default C configuration.  C's `xStress` callback is split into `stress_candidate()` + `fetch_after_stress()` so the pager spills without a callback into its own owner. |
+| `pager.c`, `pager.h` | 7910 + 267 | `pager.rs` | ✅ | All states and journal modes (DELETE, PERSIST, TRUNCATE, MEMORY, OFF, WAL), exclusive locking mode, journal headers/records/checksums byte for byte, sync order, hot-journal detection and rollback, super-journal records and deletion, savepoints with sub-journals, large-sector writes, cache spill, truncation, `movepage`, the change counter. |
+| `wal.c`, `wal.h` | 4789 + 164 | `wal.rs` | ✅ | WAL file format and checksums, the wal-index (headers, checkpoint info, read marks, hash tables) laid out exactly as C in the shared `-shm` mapping, recovery, the read/write/checkpoint lock protocol, all four checkpoint modes, WAL restart and size limit, heap-memory mode, the read-only "unreliable shm" mode. |
+| `backup.c` | 796 | | ⬜ | Needs the b-tree; moves to Phase 7 (online backup API).  The pager's backup hooks come with it. |
+
+How this phase is checked:
+
+* **Page cache, step by step against C** (`golden_pcache.rs`): 56,000
+  random operations on the real `pcache.c`/`pcache1.c` (fetch, release,
+  make dirty/clean, drop, move, truncate, spill, resize, shrink, page-size
+  changes), comparing after every step the full state: page count,
+  references, the dirty list in order, the LRU list in order, the resident
+  pages and the spill pointer.
+* **Pager and WAL, byte for byte against C** (`golden_pager.rs`): 300
+  random transaction scripts, 23,700 steps, on the real C pager through
+  the Unix VFS: reads, writes, commits, rollbacks, savepoints, truncation,
+  flushes, cache-size changes, checkpoints (all modes), in every journal
+  mode, normal and exclusive locking, all synchronous levels, page sizes
+  512 to 4096, with and without power-safe overwrite (so sectors larger
+  than pages).  After every step the result, the pager state, the database
+  size and a hash of the database, journal, WAL and `-shm` files must be
+  identical.  537 "crashes" copy the files mid-transaction and recover the
+  copy with a fresh pager (hot-journal rollback or WAL recovery); the
+  recovered content must match C's.  The PRNG is seeded identically on
+  both sides, so journal nonces and WAL salts match too.
+* **Live interoperation with C SQLite** (`pager_interop.rs`): C rolls back
+  a Rust hot journal to the exact original bytes and Rust rolls back C's;
+  C reads Rust commits; in WAL mode C and Rust share the wal-index
+  concurrently (C keeps its snapshot while Rust commits; Rust's
+  checkpoint stops at C's read mark; a Rust write after a C commit gets
+  `SQLITE_BUSY_SNAPSHOT`; C truncates the WAL under Rust).
+* Planted bugs: 24 in all.  Twenty made a test fail: six page-cache
+  rules (the 90% limit, spill choice, recycling threshold, dirty-list
+  order, synced pointer, unpin limit), the journal checksum stride, the
+  change-counter fields, the `nRec==0` recovery rule, new-page and
+  large-sector sync flags, the large-sector page range, WAL overwrite in
+  place, sector padding, read marks, the checkpoint frame choice, the
+  hash constant, the read-lock-0 path, a checkpoint ignoring a reader, and
+  the busy-snapshot check.  Four survived, all in features the scripts do
+  not use: super-journal alignment and journal truncation for
+  super-journals (multi-database commits, tested with `ATTACH` later), a
+  cache reset before hot-journal playback that a fresh pager does not need,
+  and a recovery field that only snapshots read.
+
+The C harnesses (`tools/golden/pcache_golden.c`, `pager_golden.c`)
+`#include` the amalgamation to reach the internal functions;
+`tools/golden/run_amalgamation.sh` builds it from the source tree and
+regenerates the data.  The pager scripts never spill a statement journal
+to a temporary file: on Linux that file uses `O_TMPFILE` while other
+systems take its name from the PRNG, which would make the data
+platform-dependent.
+
+Totals at the end of Phase 3: 153 test functions, all passing.
 
 ### Phase 4: b-tree
 
@@ -233,6 +284,20 @@ the reason, at the top of the generated file.
     C's source line numbers, and the OS error text comes from Rust.
   * Loadable-extension hooks (`xDlOpen` and friends) and the system-call
     override hooks (`xSetSystemCall`) are not part of the `Vfs` trait.
+* **Pager and WAL.**
+  * A replacement page cache (`SQLITE_CONFIG_PCACHE2`) and the shared
+    page-cache buffer (`SQLITE_CONFIG_PAGECACHE`) are not supported: the
+    built-in cache is always used, in its default one-group-per-cache
+    mode.  Memory accounting follows C's allocation sizes.
+  * No memory-mapped page reads (`getPageMMap`), no atomic-write or
+    batch-atomic-write commit paths (both off in default builds), no WAL
+    snapshots (`SQLITE_ENABLE_SNAPSHOT`) and no blocking WAL locks
+    (`SQLITE_ENABLE_SETLK_TIMEOUT`).
+  * Interrupting a checkpoint (`sqlite3_interrupt`) comes with the
+    connection object in Phase 7.
+  * Super-journal checksums sum the name's bytes as signed `char`, as C
+    does on x86 and Apple platforms (on ARM Linux C's `char` is unsigned;
+    names are ASCII paths in practice, where both agree).
 * **Upstream bugs** found by the comparison are fixed in the port (below).
 
 ## Upstream bugs found

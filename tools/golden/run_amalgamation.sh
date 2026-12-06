@@ -1,0 +1,48 @@
+#!/bin/sh
+# Regenerate the golden data that needs internal SQLite functions:
+#
+#   crates/sqlite3/tests/data/pcache.txt   (tools/golden/pcache_golden.c)
+#   crates/sqlite3/tests/data/pager.txt    (tools/golden/pager_golden.c)
+#
+# Each harness #includes the amalgamation (sqlite3.c), which makes the
+# internal functions (sqlite3PcacheFetch, sqlite3PagerWrite, ...) callable.
+#
+# Usage:
+#   tools/golden/run_amalgamation.sh ../sqlite-src-3540100
+#       builds sqlite3.c from the source tree (./configure; make sqlite3.c,
+#       which needs only a C compiler: the build uses its bundled jimsh),
+#   tools/golden/run_amalgamation.sh --amalgamation DIR
+#       uses DIR/sqlite3.c and DIR/sqlite3.h that already exist.
+#
+# Needs a C compiler.  Takes about a minute (mostly compiling sqlite3.c).
+set -eu
+
+here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
+data="$root/crates/sqlite3/tests/data"
+cc=${CC:-cc}
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+if [ "${1:-}" = "--amalgamation" ]; then
+    amal=$(cd "$2" && pwd)
+else
+    src=$(cd "${1:?usage: $0 SQLITE_SOURCE_DIR | --amalgamation DIR}" && pwd)
+    echo "building the amalgamation from $src ..."
+    cp -R "$src" "$work/src"
+    (cd "$work/src" && ./configure --disable-tcl >/dev/null && make sqlite3.c >/dev/null)
+    amal="$work/src"
+fi
+
+for h in pcache pager; do
+    echo "compiling ${h}_golden ..."
+    $cc -O1 -w -I"$amal" "$here/${h}_golden.c" -o "$work/${h}_golden" -lm -lpthread
+done
+
+echo "pcache.txt ..."
+"$work/pcache_golden" > "$data/pcache.txt"
+echo "pager.txt ..."
+mkdir "$work/scratch"
+"$work/pager_golden" "$work/scratch" 300 > "$data/pager.txt"
+wc -l "$data/pcache.txt" "$data/pager.txt"

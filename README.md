@@ -3,14 +3,17 @@
 An idiomatic Rust port of SQLite 3.54.1, in progress.  The C source it is
 ported from is in `../sqlite-src-3540100`.
 
-**Status: phases 1 and 2 of 8 complete.**  Ported and checked against the C code
+**Status: phases 1 to 3 of 8 complete.**  Ported and checked against the C code
 so far: number parsing and formatting, varints, UTF-8/16, SQLite's
 `printf`, the symbol hash table, the bitvec, the rowset, status counters,
 memory accounting and heap limits, mutexes, worker threads, the PRNG, the
 SQL tokenizer and keyword table, `sqlite3_complete`, and the OS layer: the
 VFS interface and the Unix VFS (file locking compatible with C SQLite
-processes, the WAL-index shared memory, journals in memory or on disk).
-There is no database engine yet.
+processes, the WAL-index shared memory, journals in memory or on disk),
+the page cache, the pager (rollback journals, crash recovery,
+savepoints) and the write-ahead log.  The Rust pager produces
+byte-identical database, journal and WAL files to C's and shares live
+databases with C SQLite processes.  There is no b-tree or SQL engine yet.
 
 The comparison with C turned up a bug in SQLite 3.54.1's `printf.c`; it is
 fixed here, and `upstream/` has a report and patch for the SQLite
@@ -33,11 +36,15 @@ crates/sqlite3/             the library (no unsafe)
   src/parse/                tokenize.c, complete.c, keywords, token codes
   src/os/                   os.c (VFS traits), os_unix.c, memjournal.c
   src/log.rs                sqlite3_log
+  src/pcache.rs             pcache.c + pcache1.c
+  src/pager.rs              pager.c
+  src/wal.rs                wal.c
   tests/golden_*.rs         compare with output from the C functions
   tests/tcl_*.rs            ports of test/*.test
   tests/os_unix.rs          Unix VFS, incl. locking against C SQLite
+  tests/pager_interop.rs    pager/WAL sharing real databases with C SQLite
   tests/data/               golden data (generated)
-tools/golden/               harness that produces tests/data from the C code
+tools/golden/               harnesses that produce tests/data from the C code
 tools/codegen/              generates parse/token.rs, parse/keywords.rs, error.rs
 tools/tcl2rust/             converts TCL test files into Rust test tables
 upstream/                   report and patch for the SQLite bug found
@@ -65,6 +72,7 @@ SQLite source tree:
 
 ```
 tools/golden/run.sh  ../sqlite-src-3540100   # tests/data/*.txt
+tools/golden/run_amalgamation.sh ../sqlite-src-3540100   # pcache.txt, pager.txt
 tools/codegen/run.sh ../sqlite-src-3540100   # src/parse/token.rs, keywords.rs, src/error.rs
 cd tools/tcl2rust && python3 printf_test.py \
     ../../../sqlite-src-3540100/test/printf.test \

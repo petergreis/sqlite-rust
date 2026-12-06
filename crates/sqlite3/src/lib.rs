@@ -10,8 +10,8 @@
 //!               build.c, select.c, expr.c, where*.c, ...
 //!   VDBE        vdbe.c, vdbeaux.c, vdbemem.c, vdbesort.c, func.c, date.c
 //!   b-tree      btree.c
-//!   pager       pager.c, wal.c, pcache*.c, memjournal.c [ported],
-//!               bitvec.c [ported]
+//!   pager       pager.c [ported], wal.c [ported], pcache*.c [ported],
+//!               memjournal.c [ported], bitvec.c [ported]
 //!   OS          os.c [ported], os_unix.c [ported], os_win.c, memdb.c
 //!   utilities   util.c [ported], utf.c [ported], random.c [ported],
 //!               global.c [tables ported], hash.c [ported],
@@ -40,7 +40,9 @@ pub mod log;
 pub mod malloc;
 pub mod mutex;
 pub mod os;
+pub mod pager;
 pub mod parse;
+pub mod pcache;
 pub mod printf;
 pub mod random;
 pub mod rowset;
@@ -48,6 +50,7 @@ pub mod status;
 pub mod threads;
 pub mod utf;
 pub mod util;
+pub mod wal;
 
 /// The SQLite version this port tracks (`SQLITE_VERSION`).
 pub const SQLITE_VERSION: &str = "3.54.1";
