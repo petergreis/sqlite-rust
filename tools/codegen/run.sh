@@ -1,0 +1,31 @@
+#!/bin/sh
+# Regenerate crates/sqlite3/src/parse/token.rs and keywords.rs from the C
+# sources of SQLite.
+#
+# usage: tools/codegen/run.sh PATH/TO/sqlite-src-3540100
+#
+# Builds lemon and mkkeywordhash from the SQLite tree, runs lemon on
+# parse.y to get the token codes and fallback table, lists the keywords
+# with list_keywords.c, then writes the Rust files with gen.py and formats
+# them with rustfmt.
+set -eu
+SRC=$(cd "$1" && pwd)
+HERE=$(cd "$(dirname "$0")" && pwd)
+ROOT=$(cd "$HERE/../.." && pwd)
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+cc -O1 -o "$WORK/lemon" "$SRC/tool/lemon.c"
+cc -O1 -o "$WORK/mkkeywordhash" "$SRC/tool/mkkeywordhash.c"
+cp "$SRC/src/parse.y" "$SRC/tool/lempar.c" "$WORK/"
+(cd "$WORK" && ./lemon -S parse.y >/dev/null)
+"$WORK/mkkeywordhash" > "$WORK/keywordhash.h"
+python3 -c "print(','.join('X(%d)'%i for i in range(256)))" > "$WORK/u2l.inc"
+grep '#define TK_' "$WORK/parse.h" \
+  | awk '{printf "if(t==%s) return \"%s\";\n",$3,$2}' > "$WORK/tknames.inc"
+cc -w -I"$WORK" -o "$WORK/list_keywords" "$HERE/list_keywords.c"
+"$WORK/list_keywords" > "$WORK/kwlist.txt"
+OUT="$ROOT/crates/sqlite3/src/parse"
+python3 "$HERE/gen.py" "$WORK" "$OUT"
+rustfmt --edition 2021 "$OUT/token.rs" "$OUT/keywords.rs"
+echo "wrote $OUT/token.rs and $OUT/keywords.rs"

@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = ["crates/sqlite3", "crates/os-sys"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+license = "blessing"
+repository = "https://sqlite.org/src"
+description = "An idiomatic Rust port of SQLite 3.54.1, in progress"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+# The port keeps SQLite's names and some of its shapes on purpose, so it can
+# be checked line by line against the C source.
+too_many_lines = "allow"
+module_name_repetitions = "allow"
+
+[profile.test]
+opt-level = 1

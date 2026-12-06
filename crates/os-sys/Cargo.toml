@@ -1,0 +1,25 @@
+[package]
+name = "sqlite3-os-sys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The few operating-system calls the SQLite port cannot make in safe Rust"
+
+[lib]
+path = "src/lib.rs"
+
+# This is the only crate in the workspace that may use `unsafe`.  It does not
+# inherit the workspace lints (which forbid it) and instead requires a
+# `// SAFETY:` comment on every unsafe block.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+multiple_unsafe_ops_per_block = "deny"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

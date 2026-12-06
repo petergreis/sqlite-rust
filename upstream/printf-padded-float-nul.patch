@@ -1,0 +1,11 @@
+--- a/src/printf.c
++++ b/src/printf.c
+@@ -777,7 +777,7 @@
+           ** couldn't allocate sufficient memory.  We need to memcpy()
+           ** the rendering (or some prefix thereof) into the output
+           ** buffer. */
+-          bufpt[0] = 0;
++          zOut[length] = 0;
+           bufpt = zExtra;
+           break;
+         }
