@@ -4,10 +4,9 @@
 //! mode.  `sqlite3_randomness()` draws from one shared generator, seeded on
 //! first use with 44 bytes from the VFS's `xRandomness` method.
 //!
-//! Until the OS/VFS layer is ported, the shared generator is seeded from
-//! `/dev/urandom` (on Unix), falling back to the clock and the standard
-//! library's per-process hash keys.  [`Prng::from_seed`] gives a
-//! deterministic generator for tests.
+//! The seed comes from the default VFS (`/dev/urandom` for the Unix VFS),
+//! or is fixed by [`crate::os::set_prng_seed`].  [`Prng::from_seed`] gives
+//! a deterministic generator for tests.
 
 use std::sync::Mutex;
 
@@ -128,29 +127,12 @@ static GLOBAL: Mutex<Global> = Mutex::new(Global {
     saved: None,
 });
 
+/// The 44 seed bytes: from the default VFS's `xRandomness`
+/// (`sqlite3OsRandomness`), or zeros if no VFS is registered.
 fn os_seed() -> [u8; 44] {
     let mut seed = [0u8; 44];
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut seed).is_ok() {
-                return seed;
-            }
-        }
-    }
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    for (k, chunk) in seed.chunks_mut(8).enumerate() {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u128(now);
-        h.write_usize(k);
-        let v = h.finish().to_ne_bytes();
-        chunk.copy_from_slice(&v[..chunk.len()]);
+    if let Some(vfs) = crate::os::vfs_find(None) {
+        crate::os::os_randomness(&*vfs, &mut seed);
     }
     seed
 }

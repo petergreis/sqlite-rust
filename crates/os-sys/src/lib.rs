@@ -15,6 +15,8 @@
 //! * [`sync`]: `fsync`/`fdatasync`/`F_FULLFSYNC`, as `full_fsync()` in
 //!   `os_unix.c` chooses between them.
 //! * [`page_size`]: the system page size.
+//! * [`fs`]: `access()`, the `O_NOFOLLOW` open flag, and the `errno`
+//!   values the VFS maps to SQLite result codes.
 //!
 //! Everything here is safe to call.  The rest of the port uses this crate
 //! instead of `unsafe`.
@@ -24,6 +26,8 @@
 
 #![cfg_attr(not(unix), allow(unused))]
 
+#[cfg(unix)]
+pub mod fs;
 #[cfg(unix)]
 pub mod lock;
 #[cfg(unix)]

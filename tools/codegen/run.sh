@@ -1,6 +1,6 @@
 #!/bin/sh
-# Regenerate crates/sqlite3/src/parse/token.rs and keywords.rs from the C
-# sources of SQLite.
+# Regenerate crates/sqlite3/src/parse/token.rs, keywords.rs and error.rs
+# from the C sources of SQLite.
 #
 # usage: tools/codegen/run.sh PATH/TO/sqlite-src-3540100
 #
@@ -29,3 +29,6 @@ OUT="$ROOT/crates/sqlite3/src/parse"
 python3 "$HERE/gen.py" "$WORK" "$OUT"
 rustfmt --edition 2021 "$OUT/token.rs" "$OUT/keywords.rs"
 echo "wrote $OUT/token.rs and $OUT/keywords.rs"
+python3 "$HERE/gen_errors.py" "$SRC" "$ROOT/crates/sqlite3/src/error.rs"
+rustfmt --edition 2021 "$ROOT/crates/sqlite3/src/error.rs"
+echo "wrote crates/sqlite3/src/error.rs"

@@ -10,8 +10,9 @@
 //!               build.c, select.c, expr.c, where*.c, ...
 //!   VDBE        vdbe.c, vdbeaux.c, vdbemem.c, vdbesort.c, func.c, date.c
 //!   b-tree      btree.c
-//!   pager       pager.c, wal.c, pcache*.c, memjournal.c, bitvec.c [ported]
-//!   OS          os.c, os_unix.c, os_win.c, memdb.c
+//!   pager       pager.c, wal.c, pcache*.c, memjournal.c [ported],
+//!               bitvec.c [ported]
+//!   OS          os.c [ported], os_unix.c [ported], os_win.c, memdb.c
 //!   utilities   util.c [ported], utf.c [ported], random.c [ported],
 //!               global.c [tables ported], hash.c [ported],
 //!               printf.c [ported], rowset.c [ported], status.c [partly],
@@ -33,9 +34,12 @@
 #![warn(missing_debug_implementations)]
 
 pub mod bitvec;
+pub mod error;
 pub mod hash;
+pub mod log;
 pub mod malloc;
 pub mod mutex;
+pub mod os;
 pub mod parse;
 pub mod printf;
 pub mod random;
