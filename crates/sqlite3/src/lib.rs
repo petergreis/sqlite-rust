@@ -9,7 +9,7 @@
 //!   front end   tokenize.c [ported], complete.c [ported], parse.y,
 //!               build.c, select.c, expr.c, where*.c, ...
 //!   VDBE        vdbe.c, vdbeaux.c, vdbemem.c, vdbesort.c, func.c, date.c
-//!   b-tree      btree.c
+//!   b-tree      btree.c [read path ported]
 //!   pager       pager.c [ported], wal.c [ported], pcache*.c [ported],
 //!               memjournal.c [ported], bitvec.c [ported]
 //!   OS          os.c [ported], os_unix.c [ported], os_win.c, memdb.c
@@ -34,6 +34,7 @@
 #![warn(missing_debug_implementations)]
 
 pub mod bitvec;
+pub mod btree;
 pub mod error;
 pub mod hash;
 pub mod log;

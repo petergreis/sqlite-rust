@@ -180,13 +180,83 @@ to a temporary file: on Linux that file uses `O_TMPFILE` while other
 systems take its name from the PRNG, which would make the data
 platform-dependent.
 
-Totals at the end of Phase 3: 153 test functions, all passing.
+Totals at the end of Phase 3: 153 test functions, all passing.  After
+Phase 4 step 1: 163.
 
-### Phase 4: b-tree
+### Phase 4: b-tree (step 1 of 3 done: the read path)
 
 `btree.c` (11658), `btmutex.c` (309), `dbpage.c` (505), `dbstat.c` (906).
 Acceptance: Rust-written database files open in C `sqlite3` and pass
 `PRAGMA integrity_check`, and the reverse.
+
+The phase is done in three steps: (1) the read path, (2) the write path
+(insert, delete, balance, the freelist, commit), (3) auto-vacuum, the
+integrity check, and the rest.
+
+| C source | Rust | Status | Notes |
+|---|---|---|---|
+| `btree.c`, `btreeInt.h`, `btree.h`: page format, read path | `btree.rs` | ✅ | `decodeFlags`, `btreeInitPage`, the four cell parsers and cell sizers (with C's clipping of oversized payload varints), `btreeComputeFreeSpace`, `btreeCellSizeCheck`, `zeroPage`, ptrmap lookup, `sqlite3BtreeOpen`, `lockBtree` (header checks, page-size change, switching to WAL), `newDatabase`, `sqlite3BtreeBeginTrans`, ending read transactions and rollback, cursors (`moveToRoot`/`Child`/`Parent`/`Leftmost`/`Rightmost`, First, Last, Next, Previous, `TableMoveto`, `IndexMoveto`), payload access through overflow chains with the overflow-page cache and the auto-vacuum ptrmap shortcut, `Count`, `RowCountEst`, `GetMeta`, saving and restoring cursor positions (`CURSOR_SKIPNEXT`). |
+| `btree.c`: write path | | ⬜ | Step 2. |
+| `btree.c`: auto-vacuum, integrity check, incremental blob I/O, shared cache | | ⬜ | Step 3.  Shared cache may stay out (see open decisions). |
+| `btmutex.c` | | ⬜ | With shared cache. |
+| `dbpage.c`, `dbstat.c` | | ⬜ | Virtual tables; need Phase 5. |
+
+How the structures map:
+
+* `MemPage` is the pager's per-page extra data (`Pager<MemPage>`); offsets
+  replace C's pointers into the page.  Each `MemPage` keeps a copy of the
+  `BtShared` values it was decoded with, so the pager's reinit hook
+  (`pageReinit`) can decode a page again on its own.
+* `Btree` and `BtShared` are one struct, `Btree`: with no shared cache
+  each `BtShared` has one `Btree`.
+* Cursors live in an arena inside the `Btree`, reached by `CursorId`
+  handles, so `saveAllCursors` can reach every cursor.
+* Record comparison belongs to the VDBE.  Index seeks take an
+  `UnpackedKey` (C's `UnpackedRecord` with its `RecordCompare`); index
+  cursors carry a `KeyInfo` that unpacks a saved key when a position is
+  restored.  The connection settings the b-tree reads (`db->flags`,
+  `nSavepoint`, ...) are a `DbConfig` until the connection exists.
+* Page reads cannot run off the page: a corrupt offset reads zeros.
+
+How step 1 is checked:
+
+* **Every b-tree, every entry, against C** (`golden_btree.rs`):
+  `tools/golden/btree_golden.c` generates seven databases (page sizes 512
+  to 65536, reserved bytes, full and incremental auto-vacuum, a WAL file
+  with uncheckpointed frames, a pre-3.7.0 header whose page count must be
+  ignored, and a header whose page count is too large), then walks every
+  b-tree with C cursors: each entry forward (key, payload size and hash,
+  file offset, bytes on the page, row-count estimate), backward, the
+  count, rowid seeks with both biases (each followed by a Next), index
+  seeks (exact, prefix, both `default_rc` values), save and restore, and
+  random partial reads through overflow chains.  The Rust walk must print
+  the same 15,400 lines.  Rows are sized to sit on every cell-format
+  boundary (largest local payload for table and index cells, the sizes
+  whose local part is exactly that, the 127-byte one-byte-header limit).
+  The test also checks, for every cell of every page, that the cell
+  parser and cell sizer agree, and runs everything again with
+  `cell_size_check` on.
+* **Against C changing the file** (`btree_interop.rs`): a saved cursor
+  whose row C deletes restores to `CURSOR_SKIPNEXT` and steps on
+  correctly (rollback journal and WAL); a new read transaction sees C's
+  changes and the new schema cookie.
+* Planted bugs: 32.  Twenty-four made a test fail, among them the
+  overflow-size rule at its exact boundary, each cell sizer, the page-1
+  header checks, the auto-vacuum ptrmap shortcut, the overflow-page cache,
+  both seek directions and biases, and `CURSOR_SKIPNEXT`.  The eight
+  survivors cannot change a result: three skip optimisations (the
+  `TableMoveto` "next row" and "at last" shortcuts, the `IndexMoveto`
+  last-page shortcut), two that only send a cell down the slower of two
+  equivalent paths (the one-byte and two-byte header limits in
+  `IndexMoveto`), a test in `btreePrevious` that cannot be false (a parent
+  page is never a leaf), the minimum cell size of 4 (no SQL record is that
+  small), and a recomputation of the usable size that only runs when the
+  page size changes after the file is opened.
+
+Not ported in step 1: `SQLITE_DIRECT_OVERFLOW_READ` (C reads overflow
+pages straight from the file, bypassing the cache, when it is safe; the
+bytes are the same), interrupting `Count`, and closing a `BTREE_SINGLE`
+b-tree with its last cursor.
 
 ### Phase 5: VDBE
 

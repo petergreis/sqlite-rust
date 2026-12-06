@@ -3,7 +3,7 @@
 An idiomatic Rust port of SQLite 3.54.1, in progress.  The C source it is
 ported from is in `../sqlite-src-3540100`.
 
-**Status: phases 1 to 3 of 8 complete.**  Ported and checked against the C code
+**Status: phases 1 to 3 of 8 complete; phase 4 (b-tree) under way.**  Ported and checked against the C code
 so far: number parsing and formatting, varints, UTF-8/16, SQLite's
 `printf`, the symbol hash table, the bitvec, the rowset, status counters,
 memory accounting and heap limits, mutexes, worker threads, the PRNG, the
@@ -13,7 +13,9 @@ processes, the WAL-index shared memory, journals in memory or on disk),
 the page cache, the pager (rollback journals, crash recovery,
 savepoints) and the write-ahead log.  The Rust pager produces
 byte-identical database, journal and WAL files to C's and shares live
-databases with C SQLite processes.  There is no b-tree or SQL engine yet.
+databases with C SQLite processes.  The b-tree reads every kind of database file C writes (all page sizes,
+reserved bytes, auto-vacuum, WAL) with the same results as C, entry by
+entry and seek by seek; writing comes next.  There is no SQL engine yet.
 
 The comparison with C turned up a bug in SQLite 3.54.1's `printf.c`; it is
 fixed here, and `upstream/` has a report and patch for the SQLite

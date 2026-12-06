@@ -25,3 +25,6 @@ rustc-ice-*.txt
 
 # Python bytecode from tools/
 **/__pycache__/
+
+# Shared-memory files SQLite may create next to test databases
+*.db-shm
