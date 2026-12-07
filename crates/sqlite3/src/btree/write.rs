@@ -22,6 +22,9 @@ pub const SAVEPOSITION: u8 = 0x02;
 pub const AUXDELETE: u8 = 0x04;
 /// `BTREE_APPEND`: insert flag, the row is likely at the end.
 pub const APPEND: u8 = 0x08;
+/// `BTREE_PREFORMAT`: insert flag, the cell was built by
+/// [`Btree::transfer_row`].
+pub const PREFORMAT: u8 = 0x80;
 
 /// `BtreePayload`: what [`Btree::insert`] stores.  Table b-trees use
 /// `n_key` (the rowid), `data` and `n_zero` (zero bytes appended to the
@@ -1367,6 +1370,9 @@ impl Btree {
         }
         let append = flags & APPEND != 0;
         if cur.key_info.is_none() {
+            if self.has_incrblob_cur {
+                self.invalidate_incrblob_cursors(cur.pgno_root, x.n_key, false);
+            }
             if cur.cur_flags & btcf::VALID_NKEY != 0 && x.n_key == cur.info.n_key {
                 if cur.info.n_size != 0
                     && i64::from(cur.info.n_payload) == x.data.len() as i64 + i64::from(x.n_zero)
@@ -1405,7 +1411,26 @@ impl Btree {
         }
         let ps = self.sh.params.page_size as usize;
         let mut new_cell = self.sh.tmp_space.take().unwrap_or_else(|| vec![0u8; ps]);
-        let r = self.sh.fill_in_cell(page, &mut new_cell, x);
+        let r = if flags & PREFORMAT != 0 {
+            // The cell is already in the scratch buffer (transfer_row).
+            let mut sz = self.sh.n_preformat_size as usize;
+            if sz < 4 {
+                sz = 4;
+                new_cell[3] = 0;
+            }
+            let m = self.sh.mem(page).clone();
+            let mut rc = Ok(());
+            if self.sh.auto_vacuum && sz > m.max_local as usize {
+                let info = m.parse_cell(&new_cell, 0);
+                if info.n_payload != u32::from(info.n_local) {
+                    let ovfl = get4(&new_cell, sz - 4);
+                    self.sh.ptrmap_put(&mut rc, ovfl, ptrmap::OVERFLOW1, m.pgno);
+                }
+            }
+            rc.map(|()| sz)
+        } else {
+            self.sh.fill_in_cell(page, &mut new_cell, x)
+        };
         let sz_new = match r {
             Ok(n) => n,
             Err(e) => {
@@ -1626,6 +1651,9 @@ impl Btree {
         }
         if cur.cur_flags & btcf::MULTIPLE != 0 {
             self.save_all_cursors_except(cur.pgno_root, cur)?;
+        }
+        if cur.key_info.is_none() && self.has_incrblob_cur {
+            self.invalidate_incrblob_cursors(cur.pgno_root, cur.info.n_key, false);
         }
         self.sh.pager.write(page)?;
         let info = self.sh.clear_cell(page, cell)?;
@@ -1878,6 +1906,9 @@ impl Btree {
     /// Adds the number of rows deleted to `n_change`.
     pub fn clear_table(&mut self, i_table: Pgno, n_change: Option<&mut i64>) -> Result<()> {
         self.save_all_cursors(i_table, None)?;
+        if self.has_incrblob_cur {
+            self.invalidate_incrblob_cursors(i_table, 0, true);
+        }
         let mut n = n_change;
         self.clear_database_page(i_table, 0, &mut n)
     }
@@ -2084,5 +2115,332 @@ impl Btree {
         }
         self.sh.n_page = n;
         rc
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental blob I/O, row transfer and the remaining small API
+// ---------------------------------------------------------------------------
+
+impl Btree {
+    /// `invalidateIncrblobCursors`: blob cursors on row `i_row` of table
+    /// `root` (or on any row, if `is_clear_table`) become invalid.
+    fn invalidate_incrblob_cursors(&mut self, root: Pgno, i_row: i64, is_clear_table: bool) {
+        self.has_incrblob_cur = false;
+        for p in self.cursors.iter_mut().flatten() {
+            if p.cur_flags & btcf::INCRBLOB != 0 {
+                self.has_incrblob_cur = true;
+                if p.pgno_root == root && (is_clear_table || p.info.n_key == i_row) {
+                    p.e_state = INVALID;
+                }
+            }
+        }
+    }
+
+    /// `sqlite3BtreeIncrblobCursor`: mark `c` as a cursor for incremental
+    /// blob I/O; changing its row from another cursor invalidates it.
+    pub fn incrblob_cursor(&mut self, c: CursorId) {
+        self.parts(c).1.cur_flags |= btcf::INCRBLOB;
+        self.has_incrblob_cur = true;
+    }
+
+    /// `sqlite3BtreePutData`: overwrite `data.len()` bytes of the payload
+    /// at `offset` (incremental blob write; the size cannot change).
+    pub fn put_data(&mut self, c: CursorId, offset: u32, data: &[u8]) -> Result<()> {
+        self.with_cursor(c, |bt, cur| {
+            restore_cursor_position(&mut bt.sh, cur)?;
+            if cur.e_state != VALID {
+                return Err(ErrorCode::ABORT);
+            }
+            let _ = bt.save_all_cursors_except(cur.pgno_root, cur);
+            if cur.cur_flags & btcf::WRITE_FLAG == 0 {
+                return Err(ErrorCode::READONLY);
+            }
+            access_payload_op(&mut bt.sh, cur, offset, PayloadOp::Write(data))
+        })
+    }
+
+    /// `sqlite3BtreeTransferRow`: copy the row `src` points to into the
+    /// scratch buffer as a cell for `dest` (rowid `i_key` for a table),
+    /// writing new overflow pages for it.  Follow with
+    /// [`insert`](Self::insert) on `dest` with [`PREFORMAT`].  `src` may
+    /// belong to another b-tree (`src_bt`), or be `None` for a cursor of
+    /// this one.
+    pub fn transfer_row(
+        &mut self,
+        dest: CursorId,
+        src_bt: Option<&mut Btree>,
+        src: CursorId,
+        i_key: i64,
+    ) -> Result<()> {
+        // The source cell: header and local payload, then its overflow
+        // chain, read from the source b-tree.
+        let mut src_bt = src_bt;
+        let (n_payload, local, first_ovfl, src_usable) = {
+            let sb: &mut Btree = match src_bt.as_deref_mut() {
+                Some(b) => b,
+                None => self,
+            };
+            let (sh, cur) = sb.parts(src);
+            get_cell_info(sh, cur);
+            let id = cur.cur_page();
+            let d = sh.data(id);
+            let pl = cur.info.payload;
+            let n_in = cur.info.n_local as usize;
+            if pl + n_in > d.len() {
+                return Err(ErrorCode::CORRUPT);
+            }
+            let n_payload = cur.info.n_payload;
+            let mut first = 0;
+            if n_payload as usize > n_in {
+                if pl + n_in + 4 > d.len() {
+                    return Err(ErrorCode::CORRUPT);
+                }
+                first = get4(d, pl + n_in);
+            }
+            (
+                n_payload,
+                d[pl..pl + n_in].to_vec(),
+                first,
+                sh.params.usable_size,
+            )
+        };
+        let dest_page = self.parts(dest).1.cur_page();
+        let dest_int_key = self.parts(dest).1.key_info.is_none();
+        let ps = self.sh.params.page_size as usize;
+        let mut out = self.sh.tmp_space.take().unwrap_or_else(|| vec![0u8; ps]);
+        let r = self.transfer_row_inner(
+            src_bt,
+            &mut out,
+            dest_page,
+            dest_int_key,
+            i_key,
+            n_payload,
+            &local,
+            first_ovfl,
+            src_usable,
+        );
+        self.sh.tmp_space = Some(out);
+        r
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn transfer_row_inner(
+        &mut self,
+        mut src_bt: Option<&mut Btree>,
+        out_buf: &mut [u8],
+        dest_page: PageId,
+        dest_int_key: bool,
+        i_key: i64,
+        n_payload: u32,
+        local: &[u8],
+        mut ovfl_in: Pgno,
+        src_usable: u32,
+    ) -> Result<()> {
+        let mut o = if n_payload < 0x80 {
+            out_buf[0] = n_payload as u8;
+            1
+        } else {
+            put_varint(out_buf, u64::from(n_payload))
+        };
+        if dest_int_key {
+            o += put_varint(&mut out_buf[o..], i_key as u64);
+        }
+        let dm = self.sh.mem(dest_page).clone();
+        let mut n_in = local.len() as u32;
+        let mut n_rem = n_payload;
+        if n_in == n_rem && n_in < u32::from(dm.max_local) {
+            out_buf[o..o + n_in as usize].copy_from_slice(local);
+            self.sh.n_preformat_size = n_in as i32 + o as i32;
+            return Ok(());
+        }
+        let mut n_out = dm.payload_to_local(i64::from(n_payload)) as u32;
+        self.sh.n_preformat_size = n_out as i32 + o as i32;
+        /// Where output goes: the scratch buffer or an overflow page.
+        #[derive(Clone, Copy)]
+        enum Loc {
+            Buf(usize),
+            Page(PageId, usize),
+        }
+        let mut pgno_out: Option<Loc> = None;
+        if n_out < n_payload {
+            pgno_out = Some(Loc::Buf(o + n_out as usize));
+            self.sh.n_preformat_size += 4;
+        }
+        let mut a_out = Loc::Buf(o);
+        let mut in_page: Option<PageId> = None;
+        let mut in_data: Vec<u8> = local.to_vec();
+        let mut in_off = 0usize;
+        let mut page_out: Option<PageId> = None;
+        let mut rc = Ok(());
+        loop {
+            n_rem -= n_out;
+            loop {
+                if n_in > 0 {
+                    let n_copy = n_out.min(n_in) as usize;
+                    let src = in_data[in_off..in_off + n_copy].to_vec();
+                    match a_out {
+                        Loc::Buf(x) => out_buf[x..x + n_copy].copy_from_slice(&src),
+                        Loc::Page(p, x) => self.sh.data_mut(p)[x..x + n_copy].copy_from_slice(&src),
+                    }
+                    n_out -= n_copy as u32;
+                    n_in -= n_copy as u32;
+                    a_out = match a_out {
+                        Loc::Buf(x) => Loc::Buf(x + n_copy),
+                        Loc::Page(p, x) => Loc::Page(p, x + n_copy),
+                    };
+                    in_off += n_copy;
+                }
+                if n_out > 0 {
+                    // The source's pages come from the source's pager.
+                    let sp = match src_bt.as_deref_mut() {
+                        Some(b) => &mut b.sh.pager,
+                        None => &mut self.sh.pager,
+                    };
+                    if let Some(p) = in_page.take() {
+                        sp.unref(p);
+                    }
+                    match sp.get(ovfl_in, pager::GET_READONLY) {
+                        Ok(p) => {
+                            in_page = Some(p);
+                            in_data = sp.data(p).to_vec();
+                            ovfl_in = get4(&in_data, 0);
+                            in_off = 4;
+                            n_in = src_usable - 4;
+                        }
+                        Err(e) => rc = Err(e),
+                    }
+                }
+                if !(rc.is_ok() && n_out > 0) {
+                    break;
+                }
+            }
+            if rc.is_ok() && n_rem > 0 {
+                if let Some(po) = pgno_out {
+                    let mut pgno_new = 0;
+                    let mut new = None;
+                    match self.sh.allocate_btree_page(0, BTALLOC_ANY) {
+                        Ok((p, n)) => {
+                            new = Some(p);
+                            pgno_new = n;
+                        }
+                        Err(e) => rc = Err(e),
+                    }
+                    match po {
+                        Loc::Buf(x) => put4(out_buf, x, pgno_new),
+                        Loc::Page(p, x) => put4(self.sh.data_mut(p), x, pgno_new),
+                    }
+                    if self.sh.auto_vacuum {
+                        if let Some(prev) = page_out {
+                            let pp = self.sh.mem(prev).pgno;
+                            self.sh.ptrmap_put(&mut rc, pgno_new, ptrmap::OVERFLOW2, pp);
+                        }
+                    }
+                    if let Some(prev) = page_out.take() {
+                        self.sh.release(prev);
+                    }
+                    page_out = new;
+                    if let Some(p) = page_out {
+                        put4(self.sh.data_mut(p), 0, 0);
+                        pgno_out = Some(Loc::Page(p, 0));
+                        a_out = Loc::Page(p, 4);
+                        n_out = (self.sh.params.usable_size - 4).min(n_rem);
+                    }
+                }
+            }
+            if !(n_rem > 0 && rc.is_ok()) {
+                break;
+            }
+        }
+        if let Some(p) = page_out {
+            self.sh.release(p);
+        }
+        if let Some(p) = in_page {
+            match src_bt {
+                Some(b) => b.sh.pager.unref(p),
+                None => self.sh.pager.unref(p),
+            }
+        }
+        rc
+    }
+
+    /// `sqlite3BtreeSetVersion`: set the file-format bytes (18 and 19 of
+    /// the header) to `version` (1 legacy, 2 WAL).
+    pub fn set_version(&mut self, version: u8) -> Result<()> {
+        self.sh.bts_flags &= !bts::NO_WAL;
+        if version == 1 {
+            self.sh.bts_flags |= bts::NO_WAL;
+        }
+        let mut rc = self.begin_trans(0).map(|_| ());
+        if rc.is_ok() {
+            let p1 = self.sh.page1.expect("page 1");
+            let d = self.sh.data(p1);
+            if d[18] != version || d[19] != version {
+                rc = self.begin_trans(2).map(|_| ());
+                if rc.is_ok() {
+                    rc = self.sh.pager.write(p1);
+                    if rc.is_ok() {
+                        let d = self.sh.data_mut(p1);
+                        d[18] = version;
+                        d[19] = version;
+                    }
+                }
+            }
+        }
+        self.sh.bts_flags &= !bts::NO_WAL;
+        rc
+    }
+
+    /// `sqlite3BtreeNewDb`: reformat page 1 as an empty database.
+    pub fn new_db(&mut self) -> Result<()> {
+        self.sh.n_page = 0;
+        self.sh.new_database()
+    }
+
+    /// `sqlite3BtreeSecureDelete`: `new_flag` 0 off, 1 on, 2 fast; a
+    /// negative value only queries.  Returns the setting.
+    pub fn secure_delete(&mut self, new_flag: i32) -> i32 {
+        if new_flag >= 0 {
+            self.sh.bts_flags &= !bts::FAST_SECURE;
+            self.sh.bts_flags |= (bts::SECURE_DELETE as i32 * new_flag) as u16;
+        }
+        i32::from((self.sh.bts_flags & bts::FAST_SECURE) / bts::SECURE_DELETE)
+    }
+
+    /// `sqlite3BtreeMaxPageCount`
+    pub fn max_page_count(&mut self, mx_page: Pgno) -> Pgno {
+        self.sh.pager.max_page_count(mx_page)
+    }
+
+    /// `sqlite3BtreeCheckpoint`: checkpoint the WAL.  Returns the frames
+    /// in the log and the frames checkpointed.
+    pub fn checkpoint(&mut self, mode: i32) -> (Result<()>, i32, i32) {
+        if self.sh.in_transaction != trans::NONE {
+            return (Err(ErrorCode::LOCKED), -1, -1);
+        }
+        self.sh.pager.checkpoint(mode)
+    }
+
+    /// `sqlite3BtreeIsReadonly`
+    pub fn is_readonly(&self) -> bool {
+        self.sh.bts_flags & bts::READ_ONLY != 0
+    }
+
+    /// `sqlite3BtreeIsInBackup`
+    pub fn is_in_backup(&self) -> bool {
+        self.n_backup != 0
+    }
+
+    /// `sqlite3BtreeClearCache`: drop unused pages from the cache.
+    pub fn clear_cache(&mut self) {
+        if self.sh.in_transaction == trans::NONE {
+            self.sh.pager.clear_cache();
+        }
+    }
+
+    /// `sqlite3BtreeConnectionCount`: connections sharing this b-tree
+    /// (always 1: there is no shared cache).
+    pub fn connection_count(&self) -> i32 {
+        1
     }
 }

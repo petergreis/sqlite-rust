@@ -182,9 +182,9 @@ platform-dependent.
 
 Totals at the end of Phase 3: 153 test functions, all passing.  After
 Phase 4 step 1: 163.  After step 2: 167 (the write-path test alone
-replays 80,800 lines).
+replays 80,800 lines).  At the end of Phase 4: 168.
 
-### Phase 4: b-tree (steps 1 and 2 of 3 done: reading and writing)
+### Phase 4: b-tree ✅
 
 `btree.c` (11658), `btmutex.c` (309), `dbpage.c` (505), `dbstat.c` (906).
 Acceptance: Rust-written database files open in C `sqlite3` and pass
@@ -198,8 +198,9 @@ integrity check, and the rest.
 |---|---|---|---|
 | `btree.c`, `btreeInt.h`, `btree.h`: page format, read path | `btree.rs` | ✅ | `decodeFlags`, `btreeInitPage`, the four cell parsers and cell sizers (with C's clipping of oversized payload varints), `btreeComputeFreeSpace`, `btreeCellSizeCheck`, `zeroPage`, ptrmap lookup, `sqlite3BtreeOpen`, `lockBtree` (header checks, page-size change, switching to WAL), `newDatabase`, `sqlite3BtreeBeginTrans`, ending read transactions and rollback, cursors (`moveToRoot`/`Child`/`Parent`/`Leftmost`/`Rightmost`, First, Last, Next, Previous, `TableMoveto`, `IndexMoveto`), payload access through overflow chains with the overflow-page cache and the auto-vacuum ptrmap shortcut, `Count`, `RowCountEst`, `GetMeta`, saving and restoring cursor positions (`CURSOR_SKIPNEXT`). |
 | `btree.c`: write path | `btree/write.rs`, `btree/balance.rs` | ✅ | Free space on a page (`defragmentPage`, `pageFindSlot`, `allocateSpace`, `freeSpace`, `dropCell`), page allocation and the freelist (`allocateBtreePage`, `freePage2`), the pointer map, `fillInCell`, `insertCell`, `clearCellOverflow`, all of balancing (`balance`, `balance_quick`, `balance_deeper`, `balance_nonroot` with `editPage`, `rebuildPage`, `pageInsertArray`, `pageFreeArray`, `copyNodeContent`), `sqlite3BtreeInsert` (including in-place overwrite), `sqlite3BtreeDelete`, create/clear/drop table, `UpdateMeta`, auto-vacuum (`relocatePage`, `incrVacuumStep`, `autoVacuumCommit`, `IncrVacuum`), commit, statement savepoints. |
-| `btree.c`: integrity check, incremental blob I/O, `BTREE_PREFORMAT`, shared cache | | ⬜ | Step 3.  Shared cache may stay out (see open decisions). |
-| `btmutex.c` | | ⬜ | With shared cache. |
+| `btree.c`: integrity check, incremental blob I/O, row transfer, the rest | `btree/check.rs`, `btree/write.rs`, `btree/mod.rs` | ✅ | `sqlite3BtreeIntegrityCheck` (messages word for word), `PutData` and incremental-blob cursors (with their invalidation), `TransferRow` and `BTREE_PREFORMAT` inserts, `SQLITE_DIRECT_OVERFLOW_READ`, `SetVersion`, `NewDb`, `SecureDelete`, `Checkpoint`, `MaxPageCount`, `ClearCache` and the small accessors. |
+| `btree.c`: shared cache (`LockTable`, `SchemaLocked`, `Sharable`) | | ➖ | Not ported (proposed; see open decision 5): each connection has its own b-tree.  The connection layer (Phase 7) answers these as a C build without shared cache does. |
+| `btmutex.c` | | ➖ | Only needed for shared cache. |
 | `dbpage.c`, `dbstat.c` | | ⬜ | Virtual tables; need Phase 5. |
 
 How the structures map:
@@ -302,10 +303,40 @@ Two details had to follow C exactly for the files to match:
   spilled keep their old content in the file; freed pages that were not
   are never written.
 
-Not ported in step 1: `SQLITE_DIRECT_OVERFLOW_READ` (C reads overflow
-pages straight from the file, bypassing the cache, when it is safe; the
-bytes are the same), interrupting `Count`, and closing a `BTREE_SINGLE`
-b-tree with its last cursor.
+How step 3 is checked:
+
+* **The integrity check, and reading damaged files** (`golden_btree_check.rs`):
+  `tools/golden/btree_check_golden.c` makes 400 damaged copies of each of
+  the seven test databases (byte flips, page-header fields, cell
+  pointers, pages copied over others, stray child and overflow pointers,
+  the freelist, the largest-root and incremental-vacuum fields, zeroed
+  runs) and on each runs C's integrity check, full and partial, and walks
+  every b-tree with a cursor.  The Rust port reports the same messages
+  word for word, the same row counts and the same error codes on all
+  2,800 files, without a panic.
+* **Incremental blob writes and row transfer** join the write-path
+  scripts: blob writes (including through a cursor another cursor's
+  change has invalidated, which must give `SQLITE_ABORT`) and row
+  transfers between b-trees with `BTREE_PREFORMAT` inserts, all with
+  byte-identical pages and files.
+* **Direct overflow reads** (`SQLITE_DIRECT_OVERFLOW_READ`): C reads
+  overflow pages straight from the file, bypassing the cache, when no
+  page is dirty.  The bytes are the same either way, but the cache's
+  contents decide when pages spill, so this follows C too.
+* Planted bugs: 20.  Sixteen made a test fail (one only after the damage
+  was widened to the header fields it checks).  The four survivors
+  cannot change a result: restoring a page's "initialised" flag after the
+  check (re-initialising gives the same page), the order of equal entries
+  in the coverage heap, the direct-read path (it changes only what is in
+  the cache), and an off-by-one in the transfer fast path (both branches
+  produce the same bytes).
+
+Not ported: interrupting `Count` and the integrity check (the
+connection's interrupt flag and progress handler arrive in Phase 7),
+closing a `BTREE_SINGLE` b-tree with its last cursor, the
+`xAutovacPages` callback (auto-vacuum frees every free page, as C does
+without it), and `sqlite3BtreeSchema` (the connection layer keeps its
+schema itself).
 
 ### Phase 5: VDBE
 
@@ -466,3 +497,10 @@ if a fix no longer applies, which flags when upstream has changed the code.
    extensions in scope, and map a few widely used options to Cargo
    features.  The keyword table and parser are generated for the default
    options.
+5. **Shared cache.**  Proposed: leave it out.  SQLite's own documentation
+   discourages shared-cache mode, and without it each connection has its
+   own `BtShared`, so `Btree` and `BtShared` are one struct and
+   `btmutex.c` is not needed.  `sqlite3_enable_shared_cache` and the
+   `cache=shared` URI parameter would be accepted and ignored, as in C
+   builds with `SQLITE_OMIT_SHARED_CACHE`.  Adding it later would mean
+   splitting `Btree` again and adding table locks.

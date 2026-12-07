@@ -1499,6 +1499,36 @@ impl<E: Default + Send + 'static> Pager<E> {
         Ok(dest)
     }
 
+    /// `sqlite3PagerDirectReadOk`: whether page `pgno` may be read straight
+    /// from the database file, bypassing the cache (no dirty pages, no
+    /// newer copy in the WAL, and the file allows reads smaller than a
+    /// page).
+    pub fn direct_read_ok(&mut self, pgno: Pgno) -> bool {
+        let Some(fd) = self.fd.as_deref_mut() else {
+            return false;
+        };
+        if self.pcache.has_dirty() {
+            return false;
+        }
+        if let Some(w) = self.wal.as_mut() {
+            // C ignores an error here and looks only at the frame number.
+            if w.find_frame(fd, pgno).unwrap_or(0) != 0 {
+                return false;
+            }
+        }
+        fd.device_characteristics()
+            .contains(crate::os::IoCap::SUBPAGE_READ)
+    }
+
+    /// Read `buf.len()` bytes of the database file at `offset` (for
+    /// [`direct_read_ok`](Self::direct_read_ok) reads).
+    pub fn read_direct(&mut self, buf: &mut [u8], offset: i64) -> Result<()> {
+        match self.fd.as_deref_mut() {
+            Some(f) => f.read(buf, offset),
+            None => Err(ErrorCode::IOERR_READ),
+        }
+    }
+
     /// `sqlite3PagerPagecount`: the database size in pages (in a read
     /// transaction).
     pub fn page_count(&self) -> Pgno {

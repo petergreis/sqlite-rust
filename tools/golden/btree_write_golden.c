@@ -463,6 +463,100 @@ static void runScenario(int iScn){
         continue;
       }
     }
+    if( x<14 ){
+      int k = pickTable(1);
+      if( k>=0 ){
+        /* Incremental blob write (and an invalidated blob cursor). */
+        i64 rowid = pickRowid();
+        unsigned seed = rnd();
+        int inv = rndN(4)==0;
+        unsigned r1 = rnd(), r2 = rnd();
+        int r = 0;
+        BtCursor *c = openCsr(aRoot[k], 1, 1);
+        rc = sqlite3BtreeTableMoveto(c, rowid, 0, &r);
+        printf("blob %u %lld %u %d %u %u\t%d %d", aRoot[k], rowid, seed, inv, r1, r2, rc, r);
+        if( rc==SQLITE_OK && !sqlite3BtreeEof(c) ){
+          u32 sz = sqlite3BtreePayloadSize(c);
+          rowid = sqlite3BtreeIntegerKey(c);
+          printf(" @%lld", rowid);
+          if( sz>0 ){
+            u32 off = r1 % sz, amt = 1 + r2 % (sz - off);
+            sqlite3BtreeIncrblobCursor(c);
+            if( inv ){
+              BtCursor *o = openCsr(aRoot[k], 1, 1);
+              BtreePayload pl;
+              memset(&pl, 0, sizeof(pl));
+              pl.nKey = rowid; pl.pData = aBuf; pl.nData = 3;
+              genBytes(seed, aBuf, 3);
+              rc = sqlite3BtreeInsert(o, &pl, 0, 0);
+              printf(" i%d", rc);
+              closeCsr(o);
+            }
+            genBytes(seed, aBuf, amt);
+            rc = sqlite3BtreePutData(c, off, amt, aBuf);
+            printf(" %u %u %d", off, amt, rc);
+            if( rc==SQLITE_OK ){
+              rc = sqlite3BtreePayload(c, 0, sz, aBuf);
+              printf(" %d %016llx", rc, fnv(aBuf, sz));
+            }
+          }
+        }
+        printf("\n");
+        closeCsr(c);
+        continue;
+      }
+    }
+    if( x<15 && nTab>1 ){
+      /* Copy rows from one b-tree to another of the same kind. */
+      int a = pickTable(-1), b = -1, j;
+      for(j=0; j<nTab; j++){
+        int kk = (a+1+j) % nTab;
+        if( kk!=a && aIntKey[kk]==aIntKey[a] ){ b = kk; break; }
+      }
+      if( b>=0 ){
+        int nMax = 1 + rndN(40), n = 0, res;
+        i64 delta = rndN(3)==0 ? 0 : 100000;
+        BtCursor *src = openCsr(aRoot[a], aIntKey[a], 0);
+        BtCursor *dst = openCsr(aRoot[b], aIntKey[b], 1);
+        closeReader();
+        rc = sqlite3BtreeFirst(src, &res);
+        while( rc==SQLITE_OK && !sqlite3BtreeEof(src) && n<nMax ){
+          int loc = 0;
+          BtreePayload pl;
+          memset(&pl, 0, sizeof(pl));
+          if( aIntKey[a] ){
+            i64 key = sqlite3BtreeIntegerKey(src) + delta;
+            rc = sqlite3BtreeTableMoveto(dst, key, 0, &loc);
+            if( rc ) break;
+            rc = sqlite3BtreeTransferRow(dst, src, key);
+            if( rc ) break;
+            pl.nKey = key;
+          }else{
+            u32 sz = sqlite3BtreePayloadSize(src);
+            UnpackedRecord *pRec = sqlite3VdbeAllocUnpackedRecord(pKeyInfo);
+            rc = sqlite3BtreePayload(src, 0, sz, aBuf);
+            if( rc ){ sqlite3DbFree(db, pRec); break; }
+            sqlite3VdbeRecordUnpack(sz, aBuf, pRec);
+            rc = sqlite3BtreeIndexMoveto(dst, pRec, &loc);
+            sqlite3DbFree(db, pRec);
+            if( rc ) break;
+            rc = sqlite3BtreeTransferRow(dst, src, 0);
+            if( rc ) break;
+            pl.pKey = aBuf; pl.nKey = sz;
+          }
+          rc = sqlite3BtreeInsert(dst, &pl, BTREE_PREFORMAT, loc);
+          if( rc ) break;
+          n++;
+          rc = sqlite3BtreeNext(src, 0);
+        }
+        if( rc==SQLITE_DONE ) rc = SQLITE_OK;
+        printf("xfer %u %u %d %d %lld\t%d %d\n", aRoot[a], aRoot[b], aIntKey[a], nMax,
+               delta, rc, n);
+        closeCsr(dst);
+        closeCsr(src);
+        continue;
+      }
+    }
     if( x<40 ){
       int k = pickTable(1);
       if( k>=0 ){

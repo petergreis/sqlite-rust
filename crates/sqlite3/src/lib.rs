@@ -9,7 +9,7 @@
 //!   front end   tokenize.c [ported], complete.c [ported], parse.y,
 //!               build.c, select.c, expr.c, where*.c, ...
 //!   VDBE        vdbe.c, vdbeaux.c, vdbemem.c, vdbesort.c, func.c, date.c
-//!   b-tree      btree.c [read and write paths ported]
+//!   b-tree      btree.c [ported]
 //!   pager       pager.c [ported], wal.c [ported], pcache*.c [ported],
 //!               memjournal.c [ported], bitvec.c [ported]
 //!   OS          os.c [ported], os_unix.c [ported], os_win.c, memdb.c

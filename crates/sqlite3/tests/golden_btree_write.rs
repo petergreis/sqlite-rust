@@ -414,6 +414,107 @@ impl Run {
                 self.bt.close_cursor(b);
                 self.bt.close_cursor(a);
             }
+            "blob" => {
+                let root = n(0) as u32;
+                let seed = n(2) as u32;
+                let inv = n(3) == 1;
+                let (r1, r2) = (n(4) as u32, n(5) as u32);
+                let c = self.cursor(root, true, true);
+                let r = self.bt.table_moveto(c, n(1), false);
+                write!(
+                    self.out,
+                    "\t{} {}",
+                    code(&r),
+                    r.as_ref().copied().unwrap_or(0)
+                )
+                .unwrap();
+                if r.is_ok() && !self.bt.eof(c) {
+                    let sz = self.bt.payload_size(c);
+                    let rowid = self.bt.integer_key(c);
+                    write!(self.out, " @{rowid}").unwrap();
+                    if sz > 0 {
+                        let off = r1 % sz;
+                        let amt = 1 + r2 % (sz - off);
+                        self.bt.incrblob_cursor(c);
+                        if inv {
+                            let o = self.cursor(root, true, true);
+                            let d = gen_bytes(seed, 3);
+                            let x = BtreePayload {
+                                key: None,
+                                n_key: rowid,
+                                data: &d,
+                                n_zero: 0,
+                            };
+                            let r = self.bt.insert(o, &x, 0, 0, None);
+                            write!(self.out, " i{}", code(&r)).unwrap();
+                            self.bt.close_cursor(o);
+                        }
+                        let d = gen_bytes(seed, amt as usize);
+                        let r = self.bt.put_data(c, off, &d);
+                        write!(self.out, " {off} {amt} {}", code(&r)).unwrap();
+                        if r.is_ok() {
+                            let mut a = vec![0u8; sz as usize];
+                            let r = self.bt.payload(c, 0, &mut a);
+                            write!(self.out, " {} {:016x}", code(&r), fnv(&a)).unwrap();
+                        }
+                    }
+                }
+                self.out.push('\n');
+                self.bt.close_cursor(c);
+            }
+            "xfer" => {
+                self.close_reader();
+                let (ra, rb) = (n(0) as u32, n(1) as u32);
+                let int_key = n(2) == 1;
+                let n_max = n(3);
+                let delta = n(4);
+                let src = self.cursor(ra, int_key, false);
+                let dst = self.cursor(rb, int_key, true);
+                let mut cnt = 0;
+                let mut rc: Result<()> = self.bt.first(src).map(|_| ());
+                while rc.is_ok() && !self.bt.eof(src) && cnt < n_max {
+                    let step: Result<()> = (|| {
+                        if int_key {
+                            let key = self.bt.integer_key(src) + delta;
+                            let loc = self.bt.table_moveto(dst, key, false)?;
+                            self.bt.transfer_row(dst, None, src, key)?;
+                            let x = BtreePayload {
+                                key: None,
+                                n_key: key,
+                                data: &[],
+                                n_zero: 0,
+                            };
+                            self.bt.insert(dst, &x, btree::PREFORMAT, loc, None)
+                        } else {
+                            let sz = self.bt.payload_size(src);
+                            let mut a = vec![0u8; sz as usize];
+                            self.bt.payload(src, 0, &mut a)?;
+                            let mut k = TestKeyInfo.unpack(&a)?;
+                            let loc = self.bt.index_moveto(dst, k.as_mut())?;
+                            self.bt.transfer_row(dst, None, src, 0)?;
+                            let x = BtreePayload {
+                                key: Some(&a),
+                                n_key: sz as i64,
+                                data: &[],
+                                n_zero: 0,
+                            };
+                            self.bt.insert(dst, &x, btree::PREFORMAT, loc, None)
+                        }
+                    })();
+                    rc = step;
+                    if rc.is_err() {
+                        break;
+                    }
+                    cnt += 1;
+                    rc = self.bt.next(src);
+                }
+                if rc == Err(ErrorCode::DONE) {
+                    rc = Ok(());
+                }
+                writeln!(self.out, "\t{} {cnt}", code(&rc)).unwrap();
+                self.bt.close_cursor(dst);
+                self.bt.close_cursor(src);
+            }
             "insi" => {
                 let root = n(0) as u32;
                 let key = build_record(n(1), n(2) as usize, n(3) as u32);

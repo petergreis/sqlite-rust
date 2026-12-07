@@ -3,7 +3,7 @@
 An idiomatic Rust port of SQLite 3.54.1, in progress.  The C source it is
 ported from is in `../sqlite-src-3540100`.
 
-**Status: phases 1 to 3 of 8 complete; phase 4 (b-tree) under way.**  Ported and checked against the C code
+**Status: phases 1 to 4 of 8 complete.**  Ported and checked against the C code
 so far: number parsing and formatting, varints, UTF-8/16, SQLite's
 `printf`, the symbol hash table, the bitvec, the rowset, status counters,
 memory accounting and heap limits, mutexes, worker threads, the PRNG, the
@@ -16,8 +16,9 @@ byte-identical database, journal and WAL files to C's and shares live
 databases with C SQLite processes.  The b-tree reads and writes database files exactly as C does: after
 every operation of 300 random scripts the pages, and after every commit
 the files, are byte-identical to C's, and C SQLite's `PRAGMA
-integrity_check` passes on SQL databases the Rust b-tree builds.  There
-is no SQL engine yet.
+integrity_check` passes on SQL databases the Rust b-tree builds.  Its
+own integrity check gives C's messages word for word, on 2,800 damaged
+files.  There is no SQL engine yet.
 
 The comparison with C turned up a bug in SQLite 3.54.1's `printf.c`; it is
 fixed here, and `upstream/` has a report and patch for the SQLite

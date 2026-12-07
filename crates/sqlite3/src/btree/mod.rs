@@ -36,10 +36,13 @@
 use std::fmt;
 
 mod balance;
+mod check;
 mod write;
 
+pub use check::IntegrityReport;
+
 use std::sync::{Arc, Mutex};
-pub use write::{BtreePayload, APPEND, AUXDELETE, SAVEPOSITION};
+pub use write::{BtreePayload, APPEND, AUXDELETE, PREFORMAT, SAVEPOSITION};
 
 use crate::error::{ErrorCode, Result};
 use crate::os::{FileName, OpenFlags, Vfs};
@@ -856,6 +859,8 @@ struct Shared {
     /// changes), because bytes a short cell does not set keep what the
     /// previous cell left there, and those bytes reach the file.
     tmp_space: Option<Vec<u8>>,
+    /// `nPreformatSize`: the size of the cell `transfer_row` built.
+    n_preformat_size: i32,
 }
 
 /// `Btree` (with its `BtShared`): an open database file.
@@ -866,6 +871,10 @@ pub struct Btree {
     in_trans: u8,
     /// `iBDataVersion`
     i_b_data_version: u32,
+    /// `hasIncrblobCur`
+    has_incrblob_cur: bool,
+    /// `nBackup`: backups reading from this b-tree (`backup.c`).
+    pub n_backup: i32,
     busy: Option<SharedBusyHandler>,
     /// The connection settings the b-tree consults.
     pub db: DbConfig,
@@ -1096,6 +1105,7 @@ impl Btree {
             has_content: None,
             do_truncate: false,
             tmp_space: None,
+            n_preformat_size: 0,
         };
         if sh.pager.is_readonly() {
             sh.bts_flags |= bts::READ_ONLY;
@@ -1125,6 +1135,8 @@ impl Btree {
             cursors: Vec::new(),
             in_trans: trans::NONE,
             i_b_data_version: 0,
+            has_incrblob_cur: false,
+            n_backup: 0,
             busy: None,
             db,
         })
@@ -2660,9 +2672,63 @@ fn index_moveto(sh: &mut Shared, cur: &mut BtCursor, key: &mut dyn UnpackedKey) 
     rc
 }
 
+/// The direction of [`access_payload_op`]: C's `eOp`.
+enum PayloadOp<'a> {
+    /// Copy payload bytes into the buffer.
+    Read(&'a mut [u8]),
+    /// Copy the buffer over payload bytes (incremental blob writes).
+    Write(&'a [u8]),
+}
+
+impl PayloadOp<'_> {
+    fn len(&self) -> usize {
+        match self {
+            PayloadOp::Read(b) => b.len(),
+            PayloadOp::Write(b) => b.len(),
+        }
+    }
+    fn is_write(&self) -> bool {
+        matches!(self, PayloadOp::Write(_))
+    }
+}
+
+/// `copyPayload`: copy `n` bytes between offset `at` of page `id` and
+/// offset `out` of the buffer, making the page writable first for a
+/// write.
+fn copy_payload(
+    sh: &mut Shared,
+    id: PageId,
+    at: usize,
+    op: &mut PayloadOp<'_>,
+    out: usize,
+    n: usize,
+) -> Result<()> {
+    match op {
+        PayloadOp::Read(buf) => {
+            buf[out..out + n].copy_from_slice(&sh.data(id)[at..at + n]);
+        }
+        PayloadOp::Write(buf) => {
+            sh.pager.write(id)?;
+            let ps = sh.params.page_size as usize;
+            sh.pager.page_mut(id).data[..ps][at..at + n].copy_from_slice(&buf[out..out + n]);
+        }
+    }
+    Ok(())
+}
+
 /// `accessPayload` (reading): copy payload bytes from `offset` into
 /// `buf`, following the overflow chain and caching its page numbers.
 fn access_payload(sh: &mut Shared, cur: &mut BtCursor, offset: u32, buf: &mut [u8]) -> Result<()> {
+    access_payload_op(sh, cur, offset, PayloadOp::Read(buf))
+}
+
+/// `accessPayload`
+fn access_payload_op(
+    sh: &mut Shared,
+    cur: &mut BtCursor,
+    offset: u32,
+    mut op: PayloadOp<'_>,
+) -> Result<()> {
     let id = cur.cur_page();
     let m = sh.mem(id);
     if cur.ix >= m.n_cell {
@@ -2675,7 +2741,7 @@ fn access_payload(sh: &mut Shared, cur: &mut BtCursor, offset: u32, buf: &mut [u
         return Err(ErrorCode::CORRUPT);
     }
     let mut offset = offset;
-    let mut amt = buf.len() as u32;
+    let mut amt = op.len() as u32;
     let mut out = 0usize;
     let n_local = u32::from(cur.info.n_local);
     if offset < n_local {
@@ -2683,9 +2749,7 @@ fn access_payload(sh: &mut Shared, cur: &mut BtCursor, offset: u32, buf: &mut [u
         if a + offset > n_local {
             a = n_local - offset;
         }
-        let d = sh.data(id);
-        let s = a_payload + offset as usize;
-        buf[..a as usize].copy_from_slice(&d[s..s + a as usize]);
+        copy_payload(sh, id, a_payload + offset as usize, &mut op, 0, a as usize)?;
         offset = 0;
         out += a as usize;
         amt -= a;
@@ -2732,13 +2796,36 @@ fn access_payload(sh: &mut Shared, cur: &mut BtCursor, offset: u32, buf: &mut [u
                 if a + offset > ovfl_size {
                     a = ovfl_size - offset;
                 }
-                let pid = sh.pager.get(next_page, pager::GET_READONLY)?;
-                let d = sh.pager.data(pid);
-                next_page = get4(d, 0);
-                let s = offset as usize + 4;
-                buf[out..out + a as usize].copy_from_slice(&d[s..s + a as usize]);
-                sh.pager.unref(pid);
-                offset = 0;
+                // SQLITE_DIRECT_OVERFLOW_READ: C reads a whole overflow
+                // page's worth straight from the file when it is safe (and
+                // its output buffer has four bytes before the target to
+                // hold the next-page number), leaving the cache untouched.
+                if !op.is_write() && offset == 0 && out >= 4 && sh.pager.direct_read_ok(next_page) {
+                    let mut tmp = vec![0u8; a as usize + 4];
+                    let off = i64::from(sh.params.page_size) * (i64::from(next_page) - 1);
+                    let r = sh.pager.read_direct(&mut tmp, off);
+                    next_page = get4(&tmp, 0);
+                    if let PayloadOp::Read(buf) = &mut op {
+                        buf[out..out + a as usize].copy_from_slice(&tmp[4..]);
+                    }
+                    r?;
+                } else {
+                    let flags = if op.is_write() {
+                        0
+                    } else {
+                        pager::GET_READONLY
+                    };
+                    let pid = sh.pager.get(next_page, flags)?;
+                    if op.is_write() && (sh.pager.page_ref_count(pid) != 1 || sh.mem(pid).is_init) {
+                        sh.pager.unref(pid);
+                        return Err(ErrorCode::CORRUPT);
+                    }
+                    next_page = get4(sh.pager.data(pid), 0);
+                    let r = copy_payload(sh, pid, offset as usize + 4, &mut op, out, a as usize);
+                    sh.pager.unref(pid);
+                    r?;
+                    offset = 0;
+                }
                 amt -= a;
                 if amt == 0 {
                     return Ok(());
