@@ -33,6 +33,8 @@ pub struct Frame {
     pub n_db_change: i64,
     /// `aOnce`: the `OP_Once` flags of the sub-program in this frame.
     pub once: Vec<u8>,
+    /// `pAuxData`: the caller's function aux data.
+    pub aux_data: Vec<super::func::AuxData>,
 }
 
 impl Vdbe {
@@ -50,6 +52,8 @@ impl Vdbe {
         db.last_rowid = frame.last_rowid;
         self.n_change = frame.n_change;
         db.n_change = frame.n_db_change;
+        // sqlite3VdbeDeleteAuxData(.., -1, 0), then the caller's.
+        self.aux_data = frame.aux_data;
         let rt = self.ops[frame.pc].p3 as usize;
         if let Some(MemObject::Frame(m)) = self.mem[rt].obj.as_deref_mut() {
             *m = child_mem;

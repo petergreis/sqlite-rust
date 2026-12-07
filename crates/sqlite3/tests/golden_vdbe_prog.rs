@@ -380,6 +380,7 @@ fn vdbe_programs_match_c() {
                     name,
                     n_arg: int(f[3]) as i16,
                     func_flags: 0,
+                    imp: Default::default(),
                 }));
                 out.push_str(lines[i - 1]);
             }

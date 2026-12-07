@@ -69,6 +69,7 @@ impl Vdbe {
         for m in &mut self.mem {
             *m = Mem::undefined();
         }
+        self.aux_data.clear();
     }
 
     /// `vdbeFkError`

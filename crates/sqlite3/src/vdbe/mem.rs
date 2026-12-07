@@ -117,13 +117,26 @@ pub struct Mem {
 }
 
 /// An object held by a register.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub enum MemObject {
     /// `sqlite3VdbeMemSetRowSet`: the register is a `RowSet`.
     RowSet(crate::rowset::RowSet),
     /// `sqlite3VdbeFrameMemDel`'s blob: the registers of a trigger
     /// sub-program between its runs (see `vdbe::frame`).
     Frame(Vec<Mem>),
+    /// `MEM_Agg`: an aggregate's state (`sqlite3_aggregate_context`).
+    Agg(Box<dyn super::func::AggState>),
+}
+
+impl PartialEq for MemObject {
+    /// Aggregate states are never equal (their types are opaque).
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (MemObject::RowSet(a), MemObject::RowSet(b)) => a == b,
+            (MemObject::Frame(a), MemObject::Frame(b)) => a == b,
+            _ => false,
+        }
+    }
 }
 
 impl Default for Mem {

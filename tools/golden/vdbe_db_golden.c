@@ -10,6 +10,8 @@
 **   scenario N ...          the settings
 **   cache N                 PRAGMA cache_size on main, if set
 **   tdepth N                SQLITE_LIMIT_TRIGGER_DEPTH, if set
+**   (P4 "funcdef NAME NARG" and "funcctx NAME NARG ARGC IOP" name one of
+**   the test functions below)
 **   sub ID NMEM NCSR TOK N  a trigger program and its N instructions,
 **                           printed before "ready" for the statement that
 **                           calls it (P4 "program ID")
@@ -80,24 +82,157 @@ static unsigned char *readFile(const char *zPath, i64 *pn){
 /* Which programs step 3b can run                                      */
 /* ------------------------------------------------------------------ */
 static const char *azNo[] = {
-  "Function", "PureFunc", "AggStep", "AggStep1", "AggFinal", "AggValue",
-  "AggInverse",
+
   "ParseSchema", "LoadAnalysis", "DropTable", "DropIndex", "DropTrigger",
   "SqlExec", "JournalMode", "Vacuum", "Checkpoint", "TypeCheck",
   "VOpen", "VFilter", "VColumn", "VNext", "VUpdate",
   "VBegin", "VCreate", "VDestroy", "VRename", "VCheck", "VInitIn",
   "IntegrityCk", 0
 };
+/* The test functions (registered on the connection and in the Rust
+** test); built-in functions come with Phase 7. */
+static const char *azFunc[] = { "half", "tag", "errf", "aux", "isum", "cat",
+  "aerr", 0 };
+static int funcOk(const FuncDef *p){
+  int i;
+  for(i=0; azFunc[i]; i++) if( strcmp(azFunc[i], p->zName)==0 ) return 1;
+  return 0;
+}
 static int opOk(const Op *pOp){
   int i;
   const char *z = sqlite3OpcodeName(pOp->opcode);
   for(i=0; azNo[i]; i++) if( strcmp(azNo[i], z)==0 ) return 0;
   switch( pOp->p4type ){
-    case P4_FUNCDEF: case P4_FUNCCTX: case P4_EXPR: case P4_VTAB:
+    case P4_FUNCDEF: return funcOk(pOp->p4.pFunc);
+    case P4_FUNCCTX: return funcOk(pOp->p4.pCtx->pFunc);
+    case P4_EXPR: case P4_VTAB:
     case P4_TABLEREF:
       return 0;
   }
   return 1;
+}
+
+/* ------------------------------------------------------------------ */
+/* Test functions                                                      */
+/* ------------------------------------------------------------------ */
+static void halfFunc(sqlite3_context *c, int n, sqlite3_value **a){
+  switch( sqlite3_value_type(a[0]) ){
+    case SQLITE_NULL: break;
+    case SQLITE_INTEGER: case SQLITE_FLOAT:
+      sqlite3_result_double(c, sqlite3_value_double(a[0])/2.0); break;
+    case SQLITE_TEXT: {
+      char *z = sqlite3_mprintf("%s/2", sqlite3_value_text(a[0]));
+      sqlite3_result_text(c, z, -1, SQLITE_TRANSIENT);
+      sqlite3_free(z);
+      break;
+    }
+    default: sqlite3_result_error_code(c, SQLITE_MISMATCH); break;
+  }
+}
+static void tagFunc(sqlite3_context *c, int n, sqlite3_value **a){
+  const char *x = (const char*)sqlite3_value_text(a[0]);
+  char *z = sqlite3_mprintf("%s:", x ? x : "null");
+  const char *y = (const char*)sqlite3_value_text(a[1]);
+  char *z2 = sqlite3_mprintf("%s%s", z, y ? y : "null");
+  sqlite3_result_text(c, z2, -1, SQLITE_TRANSIENT);
+  sqlite3_free(z); sqlite3_free(z2);
+}
+static void errfFunc(sqlite3_context *c, int n, sqlite3_value **a){
+  sqlite3_int64 x = sqlite3_value_int64(a[0]);
+  if( x==13 ) sqlite3_result_error(c, "unlucky 13", -1);
+  else if( x==7 ) sqlite3_result_error_code(c, SQLITE_CONSTRAINT);
+  else if( x==8 ) sqlite3_result_error_toobig(c);
+  else if( x==9 ){
+    /* An error code after a result: the result is the message. */
+    sqlite3_result_text(c, "nine", -1, SQLITE_STATIC);
+    sqlite3_result_error_code(c, SQLITE_CONSTRAINT);
+  }
+  else sqlite3_result_int64(c, x*x);
+}
+/* aux(x): "miss" the first time for this call site, then "hit N". */
+static void auxDel(void *p){ sqlite3_free(p); }
+static void auxFunc(sqlite3_context *c, int n, sqlite3_value **a){
+  int *p = (int*)sqlite3_get_auxdata(c, 0);
+  if( p ){
+    char z[30];
+    (*p)++;
+    sqlite3_snprintf(sizeof(z), z, "hit %d", *p);
+    sqlite3_result_text(c, z, -1, SQLITE_TRANSIENT);
+  }else{
+    p = sqlite3_malloc(sizeof(int));
+    *p = 0;
+    sqlite3_set_auxdata(c, 0, p, auxDel);
+    sqlite3_result_text(c, "miss", -1, SQLITE_STATIC);
+  }
+}
+typedef struct ISum { sqlite3_int64 sum; sqlite3_int64 n; } ISum;
+/* isum(x, ...): the sum of the non-NULL arguments of every row. */
+static void isumStep(sqlite3_context *c, int n, sqlite3_value **a){
+  ISum *p = (ISum*)sqlite3_aggregate_context(c, sizeof(ISum));
+  int i;
+  for(i=0; i<n; i++){
+    if( sqlite3_value_type(a[i])!=SQLITE_NULL ){
+      p->sum += sqlite3_value_int64(a[i]);
+      p->n++;
+    }
+  }
+}
+static void isumFinal(sqlite3_context *c){
+  ISum *p = (ISum*)sqlite3_aggregate_context(c, 0);
+  if( p && p->n ) sqlite3_result_int64(c, p->sum);
+}
+/* cat(x): the values as text, joined with ","; a window function. */
+typedef struct Cat { char *z; int n; } Cat;
+static void catStep(sqlite3_context *c, int n, sqlite3_value **a){
+  Cat *p = (Cat*)sqlite3_aggregate_context(c, sizeof(Cat));
+  const char *x = (const char*)sqlite3_value_text(a[0]);
+  char *z = sqlite3_mprintf("%s%s%s", p->z ? p->z : "", p->z ? "," : "", x ? x : "-");
+  sqlite3_free(p->z);
+  p->z = z;
+  p->n = (int)strlen(z);
+}
+static void catInverse(sqlite3_context *c, int n, sqlite3_value **a){
+  Cat *p = (Cat*)sqlite3_aggregate_context(c, sizeof(Cat));
+  char *e;
+  if( p->z==0 ) return;
+  e = strchr(p->z, ',');
+  if( e==0 ){ sqlite3_free(p->z); p->z = 0; p->n = 0; return; }
+  memmove(p->z, e+1, strlen(e+1)+1);
+  p->n = (int)strlen(p->z);
+}
+static void catValue(sqlite3_context *c){
+  Cat *p = (Cat*)sqlite3_aggregate_context(c, 0);
+  if( p && p->z ) sqlite3_result_text(c, p->z, p->n, SQLITE_TRANSIENT);
+}
+static void catFinal(sqlite3_context *c){
+  Cat *p = (Cat*)sqlite3_aggregate_context(c, 0);
+  if( p && p->z ){
+    sqlite3_result_text(c, p->z, p->n, SQLITE_TRANSIENT);
+    sqlite3_free(p->z);
+  }
+}
+/* aerr(x): fails in xStep on 13, in xFinal after exactly 5 rows. */
+static void aerrStep(sqlite3_context *c, int n, sqlite3_value **a){
+  sqlite3_int64 *p = (sqlite3_int64*)sqlite3_aggregate_context(c, 8);
+  (*p)++;
+  if( sqlite3_value_int64(a[0])==13 ) sqlite3_result_error(c, "step error", -1);
+}
+static void aerrFinal(sqlite3_context *c){
+  sqlite3_int64 *p = (sqlite3_int64*)sqlite3_aggregate_context(c, 0);
+  sqlite3_int64 n = p ? *p : 0;
+  if( n==5 ) sqlite3_result_error(c, "final error", -1);
+  else sqlite3_result_int64(c, n);
+}
+static void registerFuncs(sqlite3 *db){
+  int d = SQLITE_UTF8|SQLITE_DETERMINISTIC;
+  sqlite3_create_function(db, "half", 1, d, 0, halfFunc, 0, 0);
+  sqlite3_create_function(db, "tag", 2, d, 0, tagFunc, 0, 0);
+  sqlite3_create_function(db, "errf", 1, d, 0, errfFunc, 0, 0);
+  sqlite3_create_function(db, "aux", 1, SQLITE_UTF8, 0, auxFunc, 0, 0);
+  sqlite3_create_function(db, "isum", -1, d, 0, 0, isumStep, isumFinal);
+  sqlite3_create_window_function(db, "cat", 1, d, 0, catStep, catFinal,
+                                 catValue, catInverse, 0);
+  sqlite3_create_function(db, "aerr", 1, d, 0, 0, aerrStep, aerrFinal);
 }
 
 /* Trigger programs: each is printed once, before the first program that
@@ -216,6 +351,10 @@ static void printOps(VdbeOp *aOps, int nOps){
       case P4_SUBRTNSIG: printf(" sig %d ", pOp->p4.pSubrtnSig->selId);
         hexz(pOp->p4.pSubrtnSig->zAff); break;
       case P4_SUBPROGRAM: printf(" program %d", subId(pOp->p4.pProgram)); break;
+      case P4_FUNCDEF: printf(" funcdef %s %d", pOp->p4.pFunc->zName, pOp->p4.pFunc->nArg); break;
+      case P4_FUNCCTX: printf(" funcctx %s %d %d %d", pOp->p4.pCtx->pFunc->zName,
+                              pOp->p4.pCtx->pFunc->nArg, pOp->p4.pCtx->argc,
+                              pOp->p4.pCtx->iOp); break;
       default: printf(" unknown %d", pOp->p4type); break;
     }
     printf("\n");
@@ -404,6 +543,29 @@ static const Tmpl aTmpl[] = {
   { "UPDATE u SET x = ?1 WHERE x = ?2", 2, "66" },
   { "SELECT id, pid, pname FROM ch", 1, "" },
   { "SELECT a, b FROM ch2", 1, "" },
+  /* Function calls, aggregates and window functions (with the test
+  ** functions above). */
+  { "SELECT a, half(c), half(b), half(d) FROM t1 WHERE a < ?1", 2, "1" },
+  { "SELECT tag(a, b), tag(e, d), b FROM t1 WHERE a > ?1 LIMIT 5", 2, "1" },
+  { "SELECT errf(?1)", 3, "6" },
+  { "SELECT a, errf(e % 16) FROM t1 WHERE a < ?1", 2, "1" },
+  { "SELECT aux(b), aux('k'), aux(?1) FROM t1 WHERE a < ?1", 2, "6" },
+  { "SELECT e, isum(a), cat(b) FROM t1 GROUP BY e", 2, "" },
+  { "SELECT b, isum(DISTINCT e), cat(DISTINCT e) FROM t1 WHERE a > ?1 GROUP BY b", 2, "1" },
+  { "SELECT isum(a), cat(b), isum(e), isum(a, e, c) FROM t1 WHERE a > ?1", 2, "1" },
+  { "SELECT e, isum(a) FROM t1 GROUP BY e HAVING isum(a) > ?1 ORDER BY 2", 2, "1" },
+  { "SELECT aerr(e) FROM t1 WHERE a < ?1", 2, "6" },
+  { "SELECT e, aerr(a) FROM t1 GROUP BY e", 1, "" },
+  { "SELECT a, cat(b) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM t1 WHERE a < ?1", 2, "1" },
+  { "SELECT a, isum(e) OVER (PARTITION BY b ORDER BY a), cat(e) OVER w FROM t1 WINDOW w AS (ORDER BY a ROWS 2 PRECEDING)", 1, "" },
+  { "SELECT k, cat(v) OVER (ORDER BY k RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) FROM w", 1, "" },
+  { "UPDATE t1 SET c = half(c) WHERE a = ?1", 2, "1" },
+  { "INSERT INTO log(tag, v) SELECT tag(e, b), isum(a) FROM t1 GROUP BY e", 1, "" },
+  { "INSERT INTO chk(x) VALUES(?1)", 2, "0" },
+  { "UPDATE chk SET x = x + ?1", 1, "6" },
+  { "SELECT x, y FROM chk", 1, "" },
+  { "SELECT b, e, a FROM t1 ORDER BY b, e", 1, "" },
+  { "SELECT b, e FROM t1 WHERE b > ?1 ORDER BY b, e DESC", 1, "2" },
   /* For the opening script only. */
   { "INSERT INTO ch2 VALUES(99, 'z')", 0, "" },
   { "INSERT INTO ch2 VALUES(98, 'a'), (97, 'zz')", 0, "" },
@@ -522,6 +684,12 @@ static void build(sqlite3 *db, int nRow){
     "  INSERT INTO log(tag, v) VALUES('pa', new.name); END;"
     "CREATE TRIGGER ch_ins AFTER INSERT ON ch BEGIN"
     "  INSERT INTO ai(s) VALUES(new.pname); END;", 0, 0, 0);
+  /* Functions in a CHECK constraint and a generated column are called
+  ** with OP_PureFunc. */
+  registerFuncs(db);
+  sqlite3_exec(db,
+    "CREATE TABLE chk(x, y AS (tag(x, 'g')), CHECK(half(x) < 50));"
+    "INSERT INTO chk(x) VALUES(1), (2.5), (-7);", 0, 0, 0);
 }
 
 static void hashFiles(const char *zDir){
@@ -711,6 +879,7 @@ static void scenario(const char *zDir, int iScen){
     free(a);
   }
   sqlite3_open(zMain, &db);
+  registerFuncs(db);
   sqlite3_exec(db, "PRAGMA foreign_keys=ON", 0, 0, 0);
   if( iScen%4==3 ){
     /* Triggers may fire themselves; nesting is limited to 8. */

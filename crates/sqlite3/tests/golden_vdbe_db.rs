@@ -28,10 +28,13 @@ use std::sync::Arc;
 
 use sqlite3::btree::{Btree, DbConfig};
 use sqlite3::connection::{Connection, Db};
+use sqlite3::error::ErrorCode;
 use sqlite3::os::{FileName, OpenFlags};
 use sqlite3::utf::Encoding;
+use sqlite3::vdbe::func::{AggregateFunction, FuncContext, FuncImpl};
+use sqlite3::vdbe::mem::datatype;
 use sqlite3::vdbe::mem::{flags as mf, CollSeq, Mem};
-use sqlite3::vdbe::program::{SchemaObject, SubProgram, SubRef, SubrtnSig};
+use sqlite3::vdbe::program::{FuncCtx, FuncDef, SchemaObject, SubProgram, SubRef, SubrtnSig};
 use sqlite3::vdbe::record::KeyInfo;
 use sqlite3::vdbe::{Op, ReadyParams, Step, Vdbe, P4};
 use std::collections::HashMap;
@@ -125,6 +128,12 @@ fn parse_op(f: &[&str], enc: Encoding, subs: &HashMap<i32, Arc<SubProgram>>) -> 
             reg_return: 0,
         })),
         "program" => P4::SubProgram(SubRef::new(&subs[&n(7)])),
+        "funcdef" => P4::FuncDef(test_func(f[7], n(8))),
+        "funcctx" => P4::FuncCtx(Box::new(FuncCtx {
+            func: test_func(f[7], n(8)),
+            argc: n(9),
+            i_op: n(10),
+        })),
         x => panic!("p4 {x}"),
     };
     Op {
@@ -173,6 +182,175 @@ fn pm(m: &Mem, out: &mut String) {
         write!(out, " n{}", m.n_zero).unwrap();
     }
     out.push(']');
+}
+
+// ---------------------------------------------------------------------
+// The test functions, as the C harness defines them.
+// ---------------------------------------------------------------------
+
+/// A C string: the bytes up to the first NUL (`%s`, `strlen`).
+fn cstr(z: &[u8]) -> &[u8] {
+    &z[..z.iter().position(|&b| b == 0).unwrap_or(z.len())]
+}
+
+fn half(c: &mut FuncContext<'_>, a: &mut [Mem]) {
+    match a[0].value_type() {
+        datatype::NULL => {}
+        datatype::INTEGER | datatype::FLOAT => c.result_double(a[0].real_value() / 2.0),
+        datatype::TEXT => {
+            let mut z = cstr(a[0].value_text(Encoding::Utf8).unwrap_or_default()).to_vec();
+            z.extend_from_slice(b"/2");
+            c.result_text(&z);
+        }
+        _ => c.result_error_code(ErrorCode::MISMATCH),
+    }
+}
+
+fn tag(c: &mut FuncContext<'_>, a: &mut [Mem]) {
+    let mut z = a[0]
+        .value_text(Encoding::Utf8)
+        .map_or(b"null".to_vec(), |x| cstr(x).to_vec());
+    z.push(b':');
+    z.extend_from_slice(
+        &a[1]
+            .value_text(Encoding::Utf8)
+            .map_or(b"null".to_vec(), |x| cstr(x).to_vec()),
+    );
+    c.result_text(&z);
+}
+
+fn errf(c: &mut FuncContext<'_>, a: &mut [Mem]) {
+    let x = a[0].int_value();
+    match x {
+        13 => c.result_error(b"unlucky 13"),
+        7 => c.result_error_code(ErrorCode::CONSTRAINT),
+        8 => c.result_error_toobig(),
+        9 => {
+            c.result_text(b"nine");
+            c.result_error_code(ErrorCode::CONSTRAINT);
+        }
+        _ => c.result_int(x.wrapping_mul(x)),
+    }
+}
+
+fn aux(c: &mut FuncContext<'_>, _a: &mut [Mem]) {
+    if let Some(n) = c.get_auxdata(0).and_then(|d| d.downcast_mut::<i32>()) {
+        *n += 1;
+        let z = format!("hit {n}");
+        c.result_text(z.as_bytes());
+    } else {
+        c.set_auxdata(0, Box::new(0i32));
+        c.result_text(b"miss");
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ISum {
+    sum: i64,
+    n: i64,
+}
+
+struct ISumFn;
+impl AggregateFunction for ISumFn {
+    fn step(&self, c: &mut FuncContext<'_>, a: &mut [Mem]) {
+        let vals: Vec<Option<i64>> = a
+            .iter()
+            .map(|m| (m.value_type() != datatype::NULL).then(|| m.int_value()))
+            .collect();
+        let p = c.aggregate_context::<ISum>();
+        for v in vals.into_iter().flatten() {
+            p.sum = p.sum.wrapping_add(v);
+            p.n += 1;
+        }
+    }
+    fn finalize(&self, c: &mut FuncContext<'_>) {
+        if let Some(p) = c.existing_aggregate_context::<ISum>() {
+            if p.n != 0 {
+                let v = p.sum;
+                c.result_int(v);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct Cat(Option<Vec<u8>>);
+
+struct CatFn;
+impl AggregateFunction for CatFn {
+    fn step(&self, c: &mut FuncContext<'_>, a: &mut [Mem]) {
+        let x = a[0]
+            .value_text(Encoding::Utf8)
+            .map_or(b"-".to_vec(), |x| cstr(x).to_vec());
+        let p = c.aggregate_context::<Cat>();
+        let z = match p.0.take() {
+            Some(mut z) => {
+                z.push(b',');
+                z.extend_from_slice(&x);
+                z
+            }
+            None => x,
+        };
+        p.0 = Some(z);
+    }
+    fn inverse(&self, c: &mut FuncContext<'_>, _a: &mut [Mem]) {
+        let p = c.aggregate_context::<Cat>();
+        let Some(z) = p.0.as_mut() else { return };
+        match z.iter().position(|&b| b == b',') {
+            None => p.0 = None,
+            Some(i) => {
+                z.drain(..=i);
+            }
+        }
+    }
+    fn value(&self, c: &mut FuncContext<'_>) {
+        if let Some(Cat(Some(z))) = c.existing_aggregate_context::<Cat>() {
+            let z = z.clone();
+            c.result_text(&z);
+        }
+    }
+    fn finalize(&self, c: &mut FuncContext<'_>) {
+        self.value(c);
+    }
+}
+
+struct AerrFn;
+impl AggregateFunction for AerrFn {
+    fn step(&self, c: &mut FuncContext<'_>, a: &mut [Mem]) {
+        let v = a[0].int_value();
+        *c.aggregate_context::<i64>() += 1;
+        if v == 13 {
+            c.result_error(b"step error");
+        }
+    }
+    fn finalize(&self, c: &mut FuncContext<'_>) {
+        let n = c.existing_aggregate_context::<i64>().map_or(0, |p| *p);
+        if n == 5 {
+            c.result_error(b"final error");
+        } else {
+            c.result_int(n);
+        }
+    }
+}
+
+/// The test function `name` with `n_arg` arguments.
+fn test_func(name: &str, n_arg: i32) -> Arc<FuncDef> {
+    let imp = match name {
+        "half" => FuncImpl::Scalar(Arc::new(half)),
+        "tag" => FuncImpl::Scalar(Arc::new(tag)),
+        "errf" => FuncImpl::Scalar(Arc::new(errf)),
+        "aux" => FuncImpl::Scalar(Arc::new(aux)),
+        "isum" => FuncImpl::Aggregate(Arc::new(ISumFn)),
+        "cat" => FuncImpl::Aggregate(Arc::new(CatFn)),
+        "aerr" => FuncImpl::Aggregate(Arc::new(AerrFn)),
+        x => panic!("function {x}"),
+    };
+    Arc::new(FuncDef {
+        name: name.into(),
+        n_arg: n_arg as i16,
+        func_flags: 0,
+        imp,
+    })
 }
 
 /// A prepared template: what `sqlite3_prepare` would make again.

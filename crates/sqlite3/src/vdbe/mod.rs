@@ -8,6 +8,7 @@
 pub mod cursor;
 pub mod exec;
 pub mod frame;
+pub mod func;
 pub mod halt;
 pub mod mem;
 pub mod opcodes;

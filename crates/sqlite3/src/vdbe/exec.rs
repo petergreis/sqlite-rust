@@ -17,6 +17,7 @@ use super::cursor::{
     VdbeCursor, CACHE_STALE,
 };
 use super::frame::{take_frame_registers, Frame};
+use super::func::{delete_aux_data, FuncContext, FuncImpl};
 use super::halt::{SAVEPOINT_BEGIN, SAVEPOINT_RELEASE, SAVEPOINT_ROLLBACK};
 use super::mem::{aff, flags as mf, mem_compare, Mem, MemObject};
 use super::mem::{int_float_compare, real_to_i64};
@@ -2275,6 +2276,145 @@ impl Vdbe {
                         // for now only this one.
                         self.expired = (p2 + 1) as u8;
                     }
+                    // ---- Function calls ----
+                    op::PURE_FUNC | op::FUNCTION => {
+                        let (func, argc, i_op) = match &self.ops[pc].p4 {
+                            P4::FuncCtx(c) => (c.func.clone(), c.argc as usize, c.i_op),
+                            _ => break 'run Abort::Error(ErrorCode::INTERNAL),
+                        };
+                        let FuncImpl::Scalar(f) = func.imp.clone() else {
+                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                        };
+                        let mut out = std::mem::take(&mut self.mem[p3 as usize]);
+                        out.set_type_flag(mf::NULL);
+                        let mut ctx = FuncContext {
+                            out: &mut out,
+                            acc: None,
+                            func: &func,
+                            enc,
+                            limit: limit_length,
+                            is_error: 0,
+                            skip_flag: false,
+                            coll: coll_before(&self.ops, pc),
+                            i_op,
+                            aux: Some(&mut self.aux_data),
+                        };
+                        f(&mut ctx, &mut self.mem[p2 as usize..p2 as usize + argc]);
+                        let is_error = ctx.is_error;
+                        self.mem[p3 as usize] = out;
+                        if is_error != 0 {
+                            let mut rc = ErrorCode::OK;
+                            if is_error > 0 {
+                                let msg = self.mem[p3 as usize]
+                                    .value_text(Encoding::Utf8)
+                                    .unwrap_or_default()
+                                    .to_vec();
+                                self.set_error(msg);
+                                rc = ErrorCode(is_error);
+                            }
+                            delete_aux_data(&mut self.aux_data, i_op, p1);
+                            if rc != ErrorCode::OK {
+                                break 'run Abort::Error(rc);
+                            }
+                        }
+                    }
+                    op::AGG_INVERSE | op::AGG_STEP | op::AGG_STEP1 => {
+                        let (func, argc) = match &self.ops[pc].p4 {
+                            P4::FuncDef(f) => (f.clone(), p5 as usize),
+                            P4::FuncCtx(c) => (c.func.clone(), c.argc as usize),
+                            _ => break 'run Abort::Error(ErrorCode::INTERNAL),
+                        };
+                        let FuncImpl::Aggregate(a) = func.imp.clone() else {
+                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                        };
+                        let mut out = Mem::null();
+                        let mut acc = std::mem::take(&mut self.mem[p3 as usize]);
+                        let mut ctx = FuncContext {
+                            out: &mut out,
+                            acc: Some(&mut acc),
+                            func: &func,
+                            enc,
+                            limit: limit_length,
+                            is_error: 0,
+                            skip_flag: false,
+                            coll: coll_before(&self.ops, pc),
+                            i_op: pc as i32,
+                            aux: Some(&mut self.aux_data),
+                        };
+                        let args = &mut self.mem[p2 as usize..p2 as usize + argc];
+                        if p1 != 0 {
+                            a.inverse(&mut ctx, args);
+                        } else {
+                            a.step(&mut ctx, args);
+                        }
+                        let (is_error, skip) = (ctx.is_error, ctx.skip_flag);
+                        self.mem[p3 as usize] = acc;
+                        if is_error != 0 {
+                            let mut rc = ErrorCode::OK;
+                            if is_error > 0 {
+                                self.set_error(
+                                    out.value_text(Encoding::Utf8).unwrap_or_default().to_vec(),
+                                );
+                                rc = ErrorCode(is_error);
+                            }
+                            if skip && pc > 0 && self.ops[pc - 1].opcode == op::COLL_SEQ {
+                                let i = self.ops[pc - 1].p1;
+                                if i != 0 {
+                                    self.mem[i as usize].set_int(1);
+                                }
+                            }
+                            if rc != ErrorCode::OK {
+                                break 'run Abort::Error(rc);
+                            }
+                        }
+                    }
+                    op::AGG_VALUE | op::AGG_FINAL => {
+                        let func = match &self.ops[pc].p4 {
+                            P4::FuncDef(f) => f.clone(),
+                            P4::FuncCtx(c) => c.func.clone(),
+                            _ => break 'run Abort::Error(ErrorCode::INTERNAL),
+                        };
+                        let FuncImpl::Aggregate(a) = func.imp.clone() else {
+                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                        };
+                        let target = if p3 != 0 { p3 } else { p1 } as usize;
+                        let mut acc = std::mem::take(&mut self.mem[p1 as usize]);
+                        let mut out = Mem::null();
+                        let mut ctx = FuncContext {
+                            out: &mut out,
+                            acc: Some(&mut acc),
+                            func: &func,
+                            enc,
+                            limit: limit_length,
+                            is_error: 0,
+                            skip_flag: false,
+                            coll: None,
+                            i_op: 0,
+                            aux: None,
+                        };
+                        if p3 != 0 {
+                            // sqlite3VdbeMemAggValue
+                            a.value(&mut ctx);
+                        } else {
+                            // sqlite3VdbeMemFinalize
+                            a.finalize(&mut ctx);
+                        }
+                        let is_error = ctx.is_error;
+                        if p3 != 0 {
+                            self.mem[p1 as usize] = acc;
+                        }
+                        self.mem[target] = out;
+                        if is_error != 0 {
+                            let msg = self.mem[target]
+                                .value_text(Encoding::Utf8)
+                                .unwrap_or_default()
+                                .to_vec();
+                            self.set_error(msg);
+                            break 'run Abort::Error(ErrorCode(is_error));
+                        }
+                        self.mem[target].change_encoding(enc);
+                    }
+
                     // ---- Trigger sub-programs and foreign keys ----
                     op::PROGRAM => {
                         let Some(sp) = (match &self.ops[pc].p4 {
@@ -2309,6 +2449,7 @@ impl Vdbe {
                             n_change: self.n_change,
                             n_db_change: db.n_change,
                             once: vec![0; n_op.div_ceil(8)],
+                            aux_data: std::mem::take(&mut self.aux_data),
                         };
                         self.n_change = 0;
                         self.frames.push(frame);
@@ -2539,6 +2680,18 @@ impl Vdbe {
         self.counters[STMTSTATUS_VM_STEP] =
             self.counters[STMTSTATUS_VM_STEP].wrapping_add(n_vm_step as u32);
         ErrorCode::ERROR
+    }
+}
+
+/// The collating sequence of the `OP_CollSeq` just before `pc`, if any
+/// (`sqlite3GetFuncCollSeq`).
+fn coll_before(ops: &[super::program::Op], pc: usize) -> Option<Arc<super::mem::CollSeq>> {
+    if pc == 0 || ops[pc - 1].opcode != op::COLL_SEQ {
+        return None;
+    }
+    match &ops[pc - 1].p4 {
+        P4::CollSeq(c) => Some(c.clone()),
+        _ => None,
     }
 }
 

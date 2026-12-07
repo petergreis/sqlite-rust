@@ -56,8 +56,8 @@ pub const NC_SELF_REF: i32 = 0x2e;
 /// `OPFLAG_TYPEOFARG`: an `OP_Column` whose result only feeds `typeof()`.
 pub const OPFLAG_TYPEOFARG: u16 = 0x80;
 
-/// An SQL function as the program refers to it (the part of C's `FuncDef`
-/// that programs need; the function machinery itself comes in Phase 7).
+/// An SQL function (`FuncDef`): its name, argument count, flags and
+/// implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FuncDef {
     /// `zName`
@@ -66,6 +66,8 @@ pub struct FuncDef {
     pub n_arg: i16,
     /// `funcFlags`: `SQLITE_FUNC_*` bits.
     pub func_flags: u32,
+    /// What the function does (`xSFunc`, `xFinalize`, ...).
+    pub imp: super::func::FuncImpl,
 }
 
 /// The fixed part of a function call (`P4_FUNCCTX`, C's `sqlite3_context`
@@ -407,6 +409,8 @@ pub struct Vdbe {
     pub sorters: Vec<Option<super::sort::Sorter>>,
     /// `pProgram`: the trigger programs the statement owns.
     pub programs: Vec<Arc<SubProgram>>,
+    /// `pAuxData`: function aux data of the running frame.
+    pub aux_data: Vec<super::func::AuxData>,
     /// `pFrame` (innermost last): the running trigger sub-programs.
     pub frames: Vec<super::frame::Frame>,
     /// `changeCntOn`: count changes into `sqlite3_changes()`.
@@ -474,6 +478,7 @@ impl Vdbe {
             ephemerals: Vec::new(),
             sorters: Vec::new(),
             frames: Vec::new(),
+            aux_data: Vec::new(),
             programs: Vec::new(),
             change_cnt_on: false,
             n_stmt_def_cons: 0,
