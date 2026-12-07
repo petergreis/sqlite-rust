@@ -8,8 +8,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use crate::btree::Btree;
+use crate::error::ErrorCode;
 use crate::os::Vfs;
 use crate::utf::Encoding;
+use crate::vdbe::{Mem, Vdbe};
 
 /// `SQLITE_LIMIT_*`: indexes into [`Connection::limits`].
 pub mod limit {
@@ -93,6 +95,8 @@ pub struct Db {
     /// `pSchema->cache_size`: pages, or KiB if negative (`PRAGMA
     /// cache_size`).  The sorter sizes its memory from the main database's.
     pub cache_size: i32,
+    /// `DB_SchemaLoaded`: the schema has been read.
+    pub schema_loaded: bool,
 }
 
 impl Db {
@@ -106,7 +110,17 @@ impl Db {
             generation: 0,
             file_format: 4,
             cache_size: DEFAULT_CACHE_SIZE,
+            schema_loaded: false,
         }
+    }
+
+    /// `sqlite3SchemaClear`: forget the schema (the schema objects come
+    /// with Phase 6); programs made for it no longer match its generation.
+    pub fn schema_clear(&mut self) {
+        if self.schema_loaded {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        self.schema_loaded = false;
     }
 }
 
@@ -132,6 +146,7 @@ pub mod flags {
     pub const QUERY_ONLY: u64 = 0x0010_0000;
     pub const DEFER_FKS: u64 = 0x0008_0000;
     pub const CORRUPT_RD_ONLY: u64 = 0x0002 << 32;
+    pub const TRIGGER_EQP: u64 = 0x0100_0000;
 }
 
 /// A database connection (the part of C's `sqlite3` ported so far).
@@ -189,6 +204,50 @@ pub struct Connection {
     pub sorter_pma_pages: u32,
     /// `nSpill`: bytes the sorter wrote to temporary files.
     pub n_spill: u64,
+    /// `errCode`: the result of the last API call (primary or extended).
+    pub err_code: ErrorCode,
+    /// `pErr`: the error message, once there has been one (`None` until
+    /// then; a NULL value when cleared).
+    pub err: Option<Mem>,
+    /// `errMask`: `0xff`, or all bits with extended result codes on.
+    pub err_mask: u32,
+    /// `errByteOffset`: where in the SQL the last error was, or -1.
+    pub err_byte_offset: i32,
+    /// How many times `sqlite3ExpirePreparedStatements` has run.  C walks
+    /// the connection's list of statements and marks each; here each
+    /// statement remembers the count it last saw ([`Vdbe::expire_seen`])
+    /// and marks itself when it is next used.
+    pub expire_gen: u64,
+    /// The `iCode` of the last `sqlite3ExpirePreparedStatements`.
+    pub expire_code: u8,
+    /// What prepares SQL again for `sqlite3Reprepare`: the compiler, from
+    /// Phase 6 on.
+    pub preparer: Option<PreparerHook>,
+}
+
+/// Compiles SQL into a program (`sqlite3LockAndPrepare`).  An error is
+/// left in the connection (`sqlite3ErrorWithMsg`) and its code returned.
+pub trait Preparer: Send + Sync {
+    /// Prepare `sql` with `prep_flags` (`SQLITE_PREPARE_*`, including
+    /// `SAVESQL`).  `old` is the statement being prepared again (C's
+    /// `pReprepare`): its bound values may shape the new program.
+    fn prepare(
+        &self,
+        db: &mut Connection,
+        sql: &[u8],
+        prep_flags: u8,
+        old: Option<&Vdbe>,
+    ) -> Result<Vdbe, ErrorCode>;
+}
+
+/// The connection's [`Preparer`].
+#[derive(Clone)]
+pub struct PreparerHook(pub Arc<dyn Preparer>);
+
+impl std::fmt::Debug for PreparerHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PreparerHook")
+    }
 }
 
 /// `SQLITE_DEFAULT_CACHE_SIZE`
@@ -231,6 +290,13 @@ impl Connection {
             n_vdbe_exec: 0,
             sorter_pma_pages: SORTER_PMASZ,
             n_spill: 0,
+            err_code: ErrorCode::OK,
+            err: None,
+            err_mask: 0xff,
+            err_byte_offset: -1,
+            expire_gen: 0,
+            expire_code: 0,
+            preparer: None,
         }
     }
 
@@ -250,10 +316,31 @@ impl Connection {
                 let _ = bt.rollback(trip, !schema_change);
             }
         }
-        // (Schemas are reloaded after a schema change from Phase 6 on.)
+        if schema_change {
+            self.expire_prepared_statements(0);
+            self.reset_all_schemas();
+        }
         self.n_deferred_cons = 0;
         self.n_deferred_imm_cons = 0;
         self.flags &= !(flags::DEFER_FKS | flags::CORRUPT_RD_ONLY);
+    }
+
+    /// `sqlite3ResetAllSchemasOfConnection`: forget every schema, so the
+    /// next statement prepared reads it again.
+    pub fn reset_all_schemas(&mut self) {
+        for d in &mut self.dbs {
+            d.schema_clear();
+        }
+        self.m_db_flags &= !DBFLAG_SCHEMA_CHANGE;
+    }
+
+    /// `sqlite3ResetOneSchema`: forget the schema of database `i_db` and
+    /// of TEMP (whose triggers may refer to it).
+    pub fn reset_one_schema(&mut self, i_db: usize) {
+        self.dbs[i_db].schema_clear();
+        if i_db != 1 && self.dbs.len() > 1 {
+            self.dbs[1].schema_clear();
+        }
     }
 
     /// `sqlite3CloseSavepoints`
@@ -278,5 +365,128 @@ impl Connection {
             bt.db.n_savepoint = n_savepoint;
             bt.db.other_readers = other_readers;
         }
+    }
+}
+
+/// Error state (`sqlite3Error` and friends in `main.c` and `util.c`) and
+/// the error interface.
+impl Connection {
+    /// `sqlite3Error`: set the error code and clear the message.
+    pub fn error(&mut self, code: ErrorCode) {
+        self.err_code = code;
+        if code != ErrorCode::OK || self.err.is_some() {
+            // sqlite3ErrorFinish
+            if let Some(e) = &mut self.err {
+                e.set_null();
+            }
+        } else {
+            self.err_byte_offset = -1;
+        }
+    }
+
+    /// `sqlite3ErrorWithMsg`: set the error code and message.
+    pub fn error_with_msg(&mut self, code: ErrorCode, msg: impl AsRef<[u8]>) {
+        self.err_code = code;
+        let e = self.err.get_or_insert_with(Mem::null);
+        e.set_str(msg.as_ref(), Some(Encoding::Utf8));
+        e.flags |= crate::vdbe::mem::flags::TERM;
+    }
+
+    /// `sqlite3ErrorClear`
+    pub fn error_clear(&mut self) {
+        self.err_code = ErrorCode::OK;
+        self.err_byte_offset = -1;
+        if let Some(e) = &mut self.err {
+            e.set_null();
+        }
+    }
+
+    /// `sqlite3ApiExit`: the code an API call returns for `rc`, masked
+    /// unless extended result codes are on.
+    pub fn api_exit(&mut self, rc: ErrorCode) -> ErrorCode {
+        if rc == ErrorCode::OK {
+            return rc;
+        }
+        // apiHandleError
+        if rc == ErrorCode::IOERR_NOMEM {
+            self.error(ErrorCode::NOMEM);
+            return ErrorCode::NOMEM;
+        }
+        self.mask(rc)
+    }
+
+    /// `rc & db->errMask`
+    pub fn mask(&self, rc: ErrorCode) -> ErrorCode {
+        ErrorCode((rc.0 as u32 & self.err_mask) as i32)
+    }
+
+    /// `sqlite3_errcode`
+    pub fn errcode(&self) -> ErrorCode {
+        self.mask(self.err_code)
+    }
+
+    /// `sqlite3_extended_errcode`
+    pub fn extended_errcode(&self) -> ErrorCode {
+        self.err_code
+    }
+
+    /// `sqlite3_errmsg`: the message of the last error, in UTF-8.
+    pub fn errmsg(&self) -> Vec<u8> {
+        if self.err_code != ErrorCode::OK {
+            if let Some(e) = &self.err {
+                let mut e = e.clone();
+                if let Some(z) = e.value_text(Encoding::Utf8) {
+                    return z.to_vec();
+                }
+            }
+        }
+        self.err_code.errstr().as_bytes().to_vec()
+    }
+
+    /// `sqlite3_errmsg16`: the message in native-order UTF-16.  Unlike
+    /// [`errmsg`](Self::errmsg) this reports a message left behind after
+    /// the code was cleared, and it stores the English text as the
+    /// message when there is none, as C does.
+    pub fn errmsg16(&mut self) -> Vec<u8> {
+        let has_msg = self
+            .err
+            .as_ref()
+            .is_some_and(|e| e.flags & crate::vdbe::mem::flags::NULL == 0);
+        if !has_msg {
+            let c = self.err_code;
+            self.error_with_msg(c, c.errstr());
+        }
+        let e = self.err.as_mut().expect("set above");
+        e.value_text(Encoding::UTF16_NATIVE)
+            .map(<[u8]>::to_vec)
+            .unwrap_or_default()
+    }
+
+    /// `sqlite3_errstr`
+    pub fn errstr(rc: ErrorCode) -> &'static str {
+        rc.errstr()
+    }
+
+    /// `sqlite3_extended_result_codes`
+    pub fn extended_result_codes(&mut self, on: bool) {
+        self.err_mask = if on { 0xffff_ffff } else { 0xff };
+    }
+
+    /// `sqlite3_error_offset`: the byte offset of the last error in its
+    /// SQL, or -1.
+    pub fn error_offset(&self) -> i32 {
+        if self.err_code != ErrorCode::OK {
+            self.err_byte_offset
+        } else {
+            -1
+        }
+    }
+
+    /// `sqlite3ExpirePreparedStatements`: mark every statement of the
+    /// connection to be prepared again — at once (`code` 0) or when
+    /// convenient (1).
+    pub fn expire_prepared_statements(&mut self, code: u8) {
+        self.expire_gen += 1;
+        self.expire_code = code;
     }
 }

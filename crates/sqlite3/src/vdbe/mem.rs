@@ -126,6 +126,26 @@ pub enum MemObject {
     Frame(Vec<Mem>),
     /// `MEM_Agg`: an aggregate's state (`sqlite3_aggregate_context`).
     Agg(Box<dyn super::func::AggState>),
+    /// `sqlite3VdbeMemSetPointer`: a pointer value (`sqlite3_bind_pointer`,
+    /// `sqlite3_result_pointer`).
+    Pointer(PointerValue),
+}
+
+/// A pointer passed through SQL: a value of any type, tagged with a type
+/// name that the reader must give to get it back
+/// (`sqlite3_value_pointer`).
+#[derive(Clone)]
+pub struct PointerValue {
+    /// `u.zPType`
+    pub ptype: String,
+    /// The object (`z`, released by `xDel` in C).
+    pub value: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+}
+
+impl std::fmt::Debug for PointerValue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PointerValue({:?})", self.ptype)
+    }
 }
 
 impl PartialEq for MemObject {
@@ -134,6 +154,13 @@ impl PartialEq for MemObject {
         match (self, other) {
             (MemObject::RowSet(a), MemObject::RowSet(b)) => a == b,
             (MemObject::Frame(a), MemObject::Frame(b)) => a == b,
+            (MemObject::Pointer(a), MemObject::Pointer(b)) => {
+                a.ptype == b.ptype
+                    && std::ptr::eq(
+                        std::sync::Arc::as_ptr(&a.value) as *const u8,
+                        std::sync::Arc::as_ptr(&b.value) as *const u8,
+                    )
+            }
             _ => false,
         }
     }

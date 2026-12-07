@@ -5,6 +5,7 @@
 //! table; and programs ([`Vdbe`]): building, patching and `EXPLAIN`
 //! listings.
 
+pub mod api;
 pub mod cursor;
 pub mod exec;
 pub mod frame;
@@ -16,6 +17,7 @@ pub mod program;
 pub mod record;
 pub mod sort;
 
+pub use api::Statement;
 pub use exec::{ReadyParams, Step};
 pub use mem::{mem_compare, CollSeq, Mem};
 pub use program::{display_comment, display_p4, ListRow, Lister, Op, Vdbe, P4};

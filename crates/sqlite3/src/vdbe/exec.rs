@@ -199,6 +199,7 @@ impl Vdbe {
         self.min_write_file_format = 255;
         self.i_statement = 0;
         self.n_fk_constraint = 0;
+        self.lister = None;
     }
 
     /// `sqlite3VdbeError`: set the error message.
@@ -1152,7 +1153,12 @@ impl Vdbe {
                         };
                         if p5 != 0 && (i_meta != i64::from(p3) || db.dbs[i_db].generation != gen) {
                             self.set_error("database schema has changed");
-                            // (Phase 6 reloads the schema here when the cookie differs.)
+                            // The schema changed under this connection: read it
+                            // again before the next statement is prepared.
+                            if i64::from(db.dbs[i_db].schema_cookie) != i_meta {
+                                db.reset_one_schema(i_db);
+                            }
+                            self.sync_expiry(db);
                             self.expired = 1;
                             self.change_cnt_on = false;
                             break 'run Abort::Error(ErrorCode::SCHEMA);
@@ -1175,7 +1181,13 @@ impl Vdbe {
                         } else if p2 as usize == meta::FILE_FORMAT {
                             d.file_format = p3 as u8;
                         }
-                        // (Expiring other statements comes with sqlite3_stmt in step 4.)
+                        if p1 == 1 {
+                            // Invalidate all prepared statements whenever the
+                            // TEMP schema changes (ticket #1644), but not this one.
+                            db.expire_prepared_statements(0);
+                            self.sync_expiry(db);
+                            self.expired = 0;
+                        }
                         tri!('run, rc);
                     }
 
@@ -1189,6 +1201,7 @@ impl Vdbe {
                             btree(&mut db.dbs, &mut self.ephemerals, src).clear_cursor(bc);
                             (src, bc)
                         } else {
+                            self.sync_expiry(db);
                             if self.expired == 1 {
                                 break 'run Abort::Error(ErrorCode::ABORT_ROLLBACK);
                             }
@@ -2271,10 +2284,14 @@ impl Vdbe {
                         }
                     }
                     op::EXPIRE => {
-                        // P1 0 expires every statement of the connection; the
-                        // statement list comes with sqlite3_stmt in step 4, so
-                        // for now only this one.
-                        self.expired = (p2 + 1) as u8;
+                        // P1 0 expires every statement of the connection.
+                        if p1 == 0 {
+                            db.expire_prepared_statements(p2 as u8);
+                            self.sync_expiry(db);
+                        } else {
+                            self.sync_expiry(db);
+                            self.expired = (p2 + 1) as u8;
+                        }
                     }
                     // ---- Function calls ----
                     op::PURE_FUNC | op::FUNCTION => {

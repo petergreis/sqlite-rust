@@ -420,6 +420,33 @@ pub struct Vdbe {
     pub n_stmt_def_cons: i64,
     /// `nStmtDefImmCons`
     pub n_stmt_def_imm_cons: i64,
+
+    // ---- The statement interface (vdbeapi.c) ----
+    /// `zSql`: the SQL text, kept for `sqlite3_sql` and re-preparing.
+    pub sql: Option<Vec<u8>>,
+    /// `prepFlags`: `SQLITE_PREPARE_*`.
+    pub prep_flags: u8,
+    /// `expmask`: parameters whose new values expire the statement (the
+    /// query planner looked at them).  Bit 31 stands for parameters 32 on.
+    pub expmask: u32,
+    /// `smimask`: of those, the ones that matter only when the value moves
+    /// into or out of the integers 0 and 1.
+    pub smimask: u32,
+    /// `aColName`: `COLNAME_N` names for each of `n_res_alloc` columns
+    /// (all names, then all declared types, ...), in UTF-8.
+    pub col_names: Vec<Option<Vec<u8>>>,
+    /// `nResAlloc`: the columns `col_names` was sized for.
+    pub n_res_alloc: u16,
+    /// `pVList`: the names of named parameters, with their numbers.
+    pub var_names: Vec<(i32, Vec<u8>)>,
+    /// The connection's expiry count this statement last saw (see
+    /// `Connection::expire_gen`).
+    pub expire_seen: u64,
+    /// `haveEqpOps`: the program has `OP_Explain` instructions.
+    pub have_eqp_ops: bool,
+    /// The listing of a running `EXPLAIN` (C keeps its place in `pc` and
+    /// its trigger programs in register 9).
+    pub lister: Option<Lister>,
 }
 
 /// `VDBE_*_STATE`: where a statement is in its life.
@@ -483,6 +510,16 @@ impl Vdbe {
             change_cnt_on: false,
             n_stmt_def_cons: 0,
             n_stmt_def_imm_cons: 0,
+            sql: None,
+            prep_flags: 0,
+            expmask: 0,
+            smimask: 0,
+            col_names: Vec::new(),
+            n_res_alloc: 0,
+            var_names: Vec::new(),
+            expire_seen: 0,
+            have_eqp_ops: false,
+            lister: None,
         };
         v.add_op2(op::INIT, 0, 1);
         v
