@@ -12,13 +12,51 @@
 //! reads a shallow copy after its source changes (debug builds of C check
 //! this), so the results are the same.
 
+use super::cursor::{
+    btree, column, cursor_restore, finish_moveto, BtSrc, ColumnArgs, ColumnErr, CurKind, EphBtree,
+    VdbeCursor, CACHE_STALE,
+};
+use super::halt::{SAVEPOINT_BEGIN, SAVEPOINT_RELEASE, SAVEPOINT_ROLLBACK};
 use super::mem::{aff, flags as mf, mem_compare, Mem};
+use super::mem::{int_float_compare, real_to_i64};
 use super::opcodes::op;
 use super::program::{State, Vdbe, P4};
+use super::record::{idx_rowid, SharedKeyInfo, UnpackedRecord};
 use super::record::{make_record, KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC};
+use crate::btree::{self as btree_c, meta, Btree, BtreePayload};
+use crate::connection::{flags as cflags, Savepoint, DBFLAG_SCHEMA_CHANGE};
 use crate::connection::{limit, Connection};
 use crate::error::ErrorCode;
+use crate::os::OpenFlags;
+use crate::utf::Encoding;
+use crate::util::logest::log_est;
 use crate::util::num::{add_int64, mul_int64, sub_int64};
+use std::sync::Arc;
+
+/// `OPFLAG_*` bits of P5 (and of P2 for `OP_Delete`).
+pub const OPFLAG_NCHANGE: u16 = 0x01;
+/// `OPFLAG_SAVEPOSITION`
+pub const OPFLAG_SAVEPOSITION: u16 = 0x02;
+/// `OPFLAG_ISUPDATE`
+pub const OPFLAG_ISUPDATE: u16 = 0x04;
+/// `OPFLAG_APPEND`
+pub const OPFLAG_APPEND: u16 = 0x08;
+/// `OPFLAG_USESEEKRESULT`
+pub const OPFLAG_USESEEKRESULT: u16 = 0x10;
+/// `OPFLAG_LASTROWID`
+pub const OPFLAG_LASTROWID: u16 = 0x20;
+/// `OPFLAG_ISNOOP`
+pub const OPFLAG_ISNOOP: u16 = 0x40;
+/// `OPFLAG_PREFORMAT`
+pub const OPFLAG_PREFORMAT: u16 = 0x80;
+/// `OPFLAG_BULKCSR`
+pub const OPFLAG_BULKCSR: u16 = 0x01;
+/// `OPFLAG_SEEKEQ`
+pub const OPFLAG_SEEKEQ: u16 = 0x02;
+/// `OPFLAG_P2ISREG`
+pub const OPFLAG_P2ISREG: u16 = 0x10;
+/// `BTREE_SEEK_EQ`
+pub const BTREE_SEEK_EQ: u32 = 0x02;
 
 /// `OE_*`: what to do about a constraint violation or error.
 pub mod oe {
@@ -47,6 +85,10 @@ pub const AFF_MASK: u16 = 0x47;
 pub const OPFLAG_PERMUTE: u16 = 0x01;
 /// `SQLITE_STMTSTATUS_VM_STEP`
 pub const STMTSTATUS_VM_STEP: usize = 4;
+/// `SQLITE_STMTSTATUS_FILTER_MISS`
+pub const STMTSTATUS_FILTER_MISS: usize = 7;
+/// `SQLITE_STMTSTATUS_FILTER_HIT`
+pub const STMTSTATUS_FILTER_HIT: usize = 8;
 /// `SQLITE_STMTSTATUS_RUN`
 pub const STMTSTATUS_RUN: usize = 6;
 /// `sqlite3GlobalConfig.iOnceResetThreshold`
@@ -72,6 +114,8 @@ enum Abort {
     NoMem,
     /// `abort_due_to_interrupt`
     Interrupt,
+    /// `vdbe_return` with this code (no error handling).
+    Return(ErrorCode),
 }
 
 /// The parameters `sqlite3VdbeMakeReady` takes from the parser.
@@ -133,6 +177,8 @@ impl Vdbe {
         self.expired = 0;
         self.n_cursor = p.n_tab;
         self.vars = vec![Mem::null(); p.n_var.max(0) as usize];
+        self.cursors = (0..p.n_tab.max(0)).map(|_| None).collect();
+        self.ephemerals.clear();
         self.mem = vec![Mem::undefined(); n_mem.max(0) as usize];
         self.rewind();
     }
@@ -190,20 +236,12 @@ impl Vdbe {
         self.vars[i - 1] = v;
     }
 
-    /// `sqlite3VdbeHalt`, as far as programs without cursors or
-    /// transactions need it (step 3b adds the rest).
-    pub fn halt(&mut self, db: &mut Connection) {
-        if self.state != State::Run {
-            return;
-        }
-        let _ = db;
-        self.state = State::Halt;
-    }
-
     /// `sqlite3VdbeReset` (the part that does not report to the
     /// connection): halt, keep the error, and rewind.
     pub fn reset(&mut self, db: &mut Connection) {
-        self.halt(db);
+        if self.state == State::Run {
+            self.halt(db);
+        }
         self.err_msg = None;
         self.result_row = None;
         self.rewind();
@@ -217,12 +255,29 @@ impl Vdbe {
             self.reset(db);
         }
         if self.state == State::Ready {
+            if self.expired != 0 {
+                self.rc = ErrorCode::SCHEMA;
+                return Err(self.rc);
+            }
+            if db.n_vdbe_active == 0 {
+                db.interrupt.clear();
+            }
+            db.n_vdbe_active += 1;
+            if !self.read_only {
+                db.n_vdbe_write += 1;
+            }
+            if self.is_reader {
+                db.n_vdbe_read += 1;
+            }
             self.state = State::Run;
             self.pc = 0;
         }
         db.n_vdbe_exec += 1;
         let rc = self.exec(db);
         db.n_vdbe_exec -= 1;
+        if rc != ErrorCode::ROW {
+            self.result_row = None;
+        }
         match rc {
             ErrorCode::ROW => Ok(Step::Row),
             ErrorCode::DONE => Ok(Step::Done),
@@ -242,11 +297,19 @@ impl Vdbe {
         self.rc = ErrorCode::OK;
         self.result_row = None;
 
+        macro_rules! tri {
+            ($l:lifetime, $e:expr) => {
+                match $e {
+                    Ok(v) => v,
+                    Err(e) => break $l Abort::Error(e),
+                }
+            };
+        }
         let abort: Abort = 'run: {
             if db.interrupt.is_interrupted() {
                 break 'run Abort::Interrupt;
             }
-            loop {
+            'ops: loop {
                 n_vm_step += 1;
                 let (opcode, p1, p2, p3, p5) = {
                     let o = &self.ops[pc];
@@ -333,8 +396,10 @@ impl Vdbe {
                             self.err_msg = Some(msg);
                         }
                         self.pc = pc as i32;
-                        self.halt(db);
-                        let rc = if self.rc != ErrorCode::OK {
+                        let rc = if self.halt(db) == ErrorCode::BUSY {
+                            self.rc = ErrorCode::BUSY;
+                            ErrorCode::BUSY
+                        } else if self.rc != ErrorCode::OK {
                             ErrorCode::ERROR
                         } else {
                             ErrorCode::DONE
@@ -868,6 +933,1325 @@ impl Vdbe {
                             }
                         }
                     }
+                    // ---- Transactions (step 3b) ----
+                    op::SAVEPOINT => {
+                        let name = match &self.ops[pc].p4 {
+                            P4::Str(z) => cut_nul(z).to_vec(),
+                            _ => Vec::new(),
+                        };
+                        if p1 == SAVEPOINT_BEGIN {
+                            if db.n_vdbe_write > 0 {
+                                self.set_error(
+                                    "cannot open savepoint - SQL statements in progress",
+                                );
+                                break 'run Abort::Error(ErrorCode::BUSY);
+                            }
+                            if db.auto_commit {
+                                db.auto_commit = false;
+                                db.is_transaction_savepoint = true;
+                            } else {
+                                db.n_savepoint += 1;
+                            }
+                            db.savepoints.push(Savepoint {
+                                name,
+                                n_deferred_cons: db.n_deferred_cons,
+                                n_deferred_imm_cons: db.n_deferred_imm_cons,
+                            });
+                        } else {
+                            // Innermost first, as C walks its list.
+                            let found = db
+                                .savepoints
+                                .iter()
+                                .rev()
+                                .position(|s| s.name.eq_ignore_ascii_case(&name));
+                            let Some(i_newer) = found else {
+                                let mut m = b"no such savepoint: ".to_vec();
+                                m.extend_from_slice(&name);
+                                self.set_error(m);
+                                break 'run Abort::Error(ErrorCode::ERROR);
+                            };
+                            if db.n_vdbe_write > 0 && p1 == SAVEPOINT_RELEASE {
+                                self.set_error(
+                                    "cannot release savepoint - SQL statements in progress",
+                                );
+                                break 'run Abort::Error(ErrorCode::BUSY);
+                            }
+                            let target = db.savepoints.len() - 1 - i_newer;
+                            let is_transaction = target == 0 && db.is_transaction_savepoint;
+                            let mut rc = ErrorCode::OK;
+                            if is_transaction && p1 == SAVEPOINT_RELEASE {
+                                let frc = self.check_fk_deferred(db);
+                                if frc != ErrorCode::OK {
+                                    break 'run Abort::Return(frc);
+                                }
+                                db.auto_commit = true;
+                                if self.halt(db) == ErrorCode::BUSY {
+                                    self.pc = pc as i32;
+                                    db.auto_commit = false;
+                                    self.rc = ErrorCode::BUSY;
+                                    break 'run Abort::Return(ErrorCode::BUSY);
+                                }
+                                rc = self.rc;
+                                if rc != ErrorCode::OK {
+                                    db.auto_commit = false;
+                                } else {
+                                    db.is_transaction_savepoint = false;
+                                }
+                            } else {
+                                let i_sp = db.n_savepoint - i_newer as i32 - 1;
+                                if p1 == SAVEPOINT_ROLLBACK {
+                                    let schema_change = db.m_db_flags & DBFLAG_SCHEMA_CHANGE != 0;
+                                    for d in &mut db.dbs {
+                                        if let Some(bt) = d.bt.as_mut() {
+                                            tri!('run, bt.trip_all_cursors(ErrorCode::ABORT_ROLLBACK, !schema_change));
+                                        }
+                                    }
+                                }
+                                for d in &mut db.dbs {
+                                    if let Some(bt) = d.bt.as_mut() {
+                                        tri!('run, bt.savepoint(p1, i_sp));
+                                    }
+                                }
+                            }
+                            if rc != ErrorCode::OK {
+                                break 'run Abort::Error(rc);
+                            }
+                            while db.savepoints.len() > target + 1 {
+                                db.savepoints.pop();
+                                db.n_savepoint -= 1;
+                            }
+                            if p1 == SAVEPOINT_RELEASE {
+                                db.savepoints.pop();
+                                if !is_transaction {
+                                    db.n_savepoint -= 1;
+                                }
+                            } else {
+                                let sp = &db.savepoints[target];
+                                db.n_deferred_cons = sp.n_deferred_cons;
+                                db.n_deferred_imm_cons = sp.n_deferred_imm_cons;
+                            }
+                        }
+                        if self.state == State::Halt {
+                            break 'run Abort::Return(ErrorCode::DONE);
+                        }
+                    }
+                    op::AUTO_COMMIT => {
+                        let desired = p1 != 0;
+                        let rollback = p2 != 0;
+                        if desired != db.auto_commit {
+                            if rollback {
+                                db.rollback_all(ErrorCode::ABORT_ROLLBACK);
+                                db.auto_commit = true;
+                            } else if desired && db.n_vdbe_write > 0 {
+                                self.set_error(
+                                    "cannot commit transaction - SQL statements in progress",
+                                );
+                                break 'run Abort::Error(ErrorCode::BUSY);
+                            } else {
+                                let frc = self.check_fk_deferred(db);
+                                if frc != ErrorCode::OK {
+                                    break 'run Abort::Return(frc);
+                                }
+                                db.auto_commit = desired;
+                            }
+                            if self.halt(db) == ErrorCode::BUSY {
+                                self.pc = pc as i32;
+                                db.auto_commit = !desired;
+                                self.rc = ErrorCode::BUSY;
+                                break 'run Abort::Return(ErrorCode::BUSY);
+                            }
+                            db.close_savepoints();
+                            let rc = if self.rc == ErrorCode::OK {
+                                ErrorCode::DONE
+                            } else {
+                                ErrorCode::ERROR
+                            };
+                            break 'run Abort::Return(rc);
+                        }
+                        self.set_error(if !desired {
+                            "cannot start a transaction within a transaction"
+                        } else if rollback {
+                            "cannot rollback - no transaction is active"
+                        } else {
+                            "cannot commit - no transaction is active"
+                        });
+                        break 'run Abort::Error(ErrorCode::ERROR);
+                    }
+                    op::TRANSACTION => {
+                        if p2 != 0 && db.flags & (cflags::QUERY_ONLY | cflags::CORRUPT_RD_ONLY) != 0
+                        {
+                            let rc = if db.flags & cflags::QUERY_ONLY != 0 {
+                                ErrorCode::READONLY
+                            } else {
+                                ErrorCode::CORRUPT
+                            };
+                            break 'run Abort::Error(rc);
+                        }
+                        let i_db = p1 as usize;
+                        let mut i_meta: i64 = 0;
+                        db.sync_btree_config(i_db);
+                        let auto_commit = db.auto_commit;
+                        let n_vdbe_read = db.n_vdbe_read;
+                        if let Some(bt) = db.dbs[i_db].bt.as_mut() {
+                            match bt.begin_trans(p2) {
+                                Ok(m) => i_meta = i64::from(m as i32),
+                                Err(e) if e.0 & 0xff == ErrorCode::BUSY.0 => {
+                                    self.pc = pc as i32;
+                                    self.rc = e;
+                                    break 'run Abort::Return(e);
+                                }
+                                Err(e) => break 'run Abort::Error(e),
+                            }
+                            if self.uses_stmt_journal
+                                && p2 != 0
+                                && (!auto_commit || n_vdbe_read > 1)
+                            {
+                                if self.i_statement == 0 {
+                                    db.n_statement += 1;
+                                    self.i_statement = db.n_savepoint + db.n_statement;
+                                }
+                                let bt = db.dbs[i_db].bt.as_mut().expect("open");
+                                tri!('run, bt.begin_stmt(self.i_statement as usize));
+                                self.n_stmt_def_cons = db.n_deferred_cons;
+                                self.n_stmt_def_imm_cons = db.n_deferred_imm_cons;
+                            }
+                        }
+                        let gen = match self.ops[pc].p4 {
+                            P4::Int32(g) => g,
+                            _ => 0,
+                        };
+                        if p5 != 0 && (i_meta != i64::from(p3) || db.dbs[i_db].generation != gen) {
+                            self.set_error("database schema has changed");
+                            // (Phase 6 reloads the schema here when the cookie differs.)
+                            self.expired = 1;
+                            self.change_cnt_on = false;
+                            break 'run Abort::Error(ErrorCode::SCHEMA);
+                        }
+                    }
+                    op::READ_COOKIE => {
+                        let bt = db.dbs[p1 as usize].bt.as_ref().expect("open");
+                        let v = bt.get_meta(p3 as usize) as i32;
+                        self.mem[p2 as usize].set_int(v.into());
+                    }
+                    op::SET_COOKIE => {
+                        let d = &mut db.dbs[p1 as usize];
+                        let rc =
+                            d.bt.as_mut()
+                                .expect("open")
+                                .update_meta(p2 as usize, p3 as u32);
+                        if p2 as usize == meta::SCHEMA_VERSION {
+                            d.schema_cookie = (p3 as u32).wrapping_sub(u32::from(p5)) as i32;
+                            db.m_db_flags |= DBFLAG_SCHEMA_CHANGE;
+                        } else if p2 as usize == meta::FILE_FORMAT {
+                            d.file_format = p3 as u8;
+                        }
+                        // (Expiring other statements comes with sqlite3_stmt in step 4.)
+                        tri!('run, rc);
+                    }
+
+                    // ---- Opening and closing cursors ----
+                    op::REOPEN_IDX | op::OPEN_READ | op::OPEN_WRITE => {
+                        let reuse = opcode == op::REOPEN_IDX
+                            && matches!(&self.cursors[p1 as usize], Some(c) if c.pgno_root == p2 as u32);
+                        let (src, bc) = if reuse {
+                            let c = self.cursors[p1 as usize].as_mut().expect("open");
+                            let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                            btree(&mut db.dbs, &mut self.ephemerals, src).clear_cursor(bc);
+                            (src, bc)
+                        } else {
+                            if self.expired == 1 {
+                                break 'run Abort::Error(ErrorCode::ABORT_ROLLBACK);
+                            }
+                            let i_db = p3 as usize;
+                            let mut root = p2 as u32;
+                            let wr = if opcode == op::OPEN_WRITE {
+                                let ff = db.dbs[i_db].file_format;
+                                if ff < self.min_write_file_format {
+                                    self.min_write_file_format = ff;
+                                }
+                                if p5 & OPFLAG_P2ISREG != 0 {
+                                    self.mem[p2 as usize].integerify();
+                                    root = self.mem[p2 as usize].i as u32;
+                                }
+                                btree_c::WRCSR | (u32::from(p5) & btree_c::FORDELETE)
+                            } else {
+                                0
+                            };
+                            let (ki, n_field) = match &self.ops[pc].p4 {
+                                P4::KeyInfo(k) => (Some(k.clone()), k.n_all_field as usize),
+                                P4::Int32(n) => (None, *n as usize),
+                                _ => (None, 0),
+                            };
+                            self.free_cursor(p1 as usize, db);
+                            let bt = db.dbs[i_db].bt.as_mut().expect("open");
+                            let dyn_ki = ki.clone().map(|k| {
+                                Arc::new(SharedKeyInfo(k)) as Arc<dyn crate::btree::KeyInfo>
+                            });
+                            let bc = tri!('run, bt.cursor(root, wr, dyn_ki));
+                            let mut c = VdbeCursor::new(
+                                CurKind::Btree {
+                                    src: BtSrc::Db(i_db),
+                                    cur: bc,
+                                },
+                                n_field,
+                            );
+                            c.i_db = i_db as i32;
+                            c.null_row = true;
+                            c.is_ordered = true;
+                            c.pgno_root = root;
+                            c.wr_flag = wr;
+                            c.is_table = ki.is_none();
+                            c.key_info = ki;
+                            self.cursors[p1 as usize] = Some(c);
+                            (BtSrc::Db(i_db), bc)
+                        };
+                        btree(&mut db.dbs, &mut self.ephemerals, src).cursor_hint_flags(
+                            bc,
+                            u32::from(p5 & (OPFLAG_BULKCSR | OPFLAG_SEEKEQ)),
+                        );
+                    }
+                    op::OPEN_DUP => {
+                        let orig = self.cursors[p2 as usize].as_ref().expect("cursor");
+                        let (src, _) = orig.bt_cursor().expect("a b-tree cursor");
+                        let (n_field, ki, is_table, root, ordered) = (
+                            orig.n_field,
+                            orig.key_info.clone(),
+                            orig.is_table,
+                            orig.pgno_root,
+                            orig.is_ordered,
+                        );
+                        self.cursors[p2 as usize].as_mut().expect("cursor").no_reuse = true;
+                        self.free_cursor(p1 as usize, db);
+                        let BtSrc::Eph(k) = src else {
+                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                        };
+                        let e = self.ephemerals[k].as_mut().expect("open");
+                        let dyn_ki = ki
+                            .clone()
+                            .map(|k| Arc::new(SharedKeyInfo(k)) as Arc<dyn crate::btree::KeyInfo>);
+                        let bc = tri!('run, e.bt.cursor(root, btree_c::WRCSR, dyn_ki));
+                        e.refs += 1;
+                        let mut c = VdbeCursor::new(CurKind::Btree { src, cur: bc }, n_field);
+                        c.null_row = true;
+                        c.is_ephemeral = true;
+                        c.key_info = ki;
+                        c.is_table = is_table;
+                        c.pgno_root = root;
+                        c.is_ordered = ordered;
+                        c.no_reuse = true;
+                        self.cursors[p1 as usize] = Some(c);
+                    }
+                    op::OPEN_AUTOINDEX | op::OPEN_EPHEMERAL => {
+                        if p3 > 0 {
+                            self.mem[p3 as usize].z.clear();
+                        }
+                        let reuse = matches!(&self.cursors[p1 as usize],
+                            Some(c) if !c.no_reuse && p2 as usize <= c.n_field);
+                        if reuse {
+                            let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                            c.seq_count = 0;
+                            c.cache_status = CACHE_STALE;
+                            let (src, _) = c.bt_cursor().expect("a b-tree cursor");
+                            let root = c.pgno_root;
+                            tri!('run, btree(&mut db.dbs, &mut self.ephemerals, src).clear_table(root, None));
+                        } else {
+                            self.free_cursor(p1 as usize, db);
+                            let vfs_flags = OpenFlags::READWRITE
+                                | OpenFlags::CREATE
+                                | OpenFlags::EXCLUSIVE
+                                | OpenFlags::DELETEONCLOSE
+                                | OpenFlags::TRANSIENT_DB;
+                            let mut bt = tri!('run, Btree::open(
+                                db.vfs.clone(),
+                                None,
+                                crate::btree::DbConfig::default(),
+                                btree_c::OMIT_JOURNAL | btree_c::SINGLE | u32::from(p5),
+                                vfs_flags,
+                            ));
+                            tri!('run, bt.begin_trans(1));
+                            let ki = match &self.ops[pc].p4 {
+                                P4::KeyInfo(k) => Some(k.clone()),
+                                _ => None,
+                            };
+                            let (root, bc) = if let Some(k) = &ki {
+                                let root =
+                                    tri!('run, bt.create_table(btree_c::BLOBKEY | u32::from(p5)));
+                                let dyn_ki = Arc::new(SharedKeyInfo(k.clone()))
+                                    as Arc<dyn crate::btree::KeyInfo>;
+                                (
+                                    root,
+                                    tri!('run, bt.cursor(root, btree_c::WRCSR, Some(dyn_ki))),
+                                )
+                            } else {
+                                (1, tri!('run, bt.cursor(1, btree_c::WRCSR, None)))
+                            };
+                            let slot = match self.ephemerals.iter().position(Option::is_none) {
+                                Some(k) => k,
+                                None => {
+                                    self.ephemerals.push(None);
+                                    self.ephemerals.len() - 1
+                                }
+                            };
+                            self.ephemerals[slot] = Some(EphBtree { bt, refs: 1 });
+                            let mut c = VdbeCursor::new(
+                                CurKind::Btree {
+                                    src: BtSrc::Eph(slot),
+                                    cur: bc,
+                                },
+                                p2 as usize,
+                            );
+                            c.is_ephemeral = true;
+                            c.is_table = ki.is_none();
+                            c.key_info = ki;
+                            c.pgno_root = root;
+                            c.is_ordered = p5 as u32 != btree_c::UNORDERED;
+                            self.cursors[p1 as usize] = Some(c);
+                        }
+                        self.cursors[p1 as usize].as_mut().expect("cursor").null_row = true;
+                    }
+                    op::SEQUENCE_TEST => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        c.seq_count += 1;
+                        if c.seq_count == 1 {
+                            next = to_p2;
+                        }
+                    }
+                    op::OPEN_PSEUDO => {
+                        self.free_cursor(p1 as usize, db);
+                        let mut c = VdbeCursor::new(CurKind::Pseudo, p3 as usize);
+                        c.null_row = true;
+                        c.seek_result = p2;
+                        c.is_table = true;
+                        self.cursors[p1 as usize] = Some(c);
+                    }
+                    op::CLOSE => self.free_cursor(p1 as usize, db),
+                    op::COLUMNS_USED => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        c.mask_used = ((p3 as u32 as u64) << 32) | u64::from(p2 as u32);
+                    }
+
+                    // ---- Seeking ----
+                    op::SEEK_LT | op::SEEK_LE | op::SEEK_GE | op::SEEK_GT => {
+                        let mut oc = opcode;
+                        let mut eq_only = false;
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        c.null_row = false;
+                        c.seek_op = opcode;
+                        c.deferred_moveto = false;
+                        c.cache_status = CACHE_STALE;
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let mut res: i32;
+                        'seek: {
+                            if c.is_table {
+                                let mut x = self.mem[p3 as usize].clone();
+                                if x.flags & (mf::INT | mf::REAL | mf::INT_REAL | mf::STR)
+                                    == mf::STR
+                                {
+                                    x.apply_numeric_affinity(false);
+                                }
+                                let i_key = x.int_value();
+                                let new_type = x.flags;
+                                if new_type & (mf::INT | mf::INT_REAL) == 0 {
+                                    if new_type & mf::REAL == 0 {
+                                        if new_type & mf::NULL != 0 || oc >= op::SEEK_GE {
+                                            pc = to_p2;
+                                            continue 'ops;
+                                        }
+                                        let empty = tri!('run, bt.last(bc));
+                                        res = i32::from(empty);
+                                        break 'seek;
+                                    }
+                                    let cmp = int_float_compare(i_key, x.r);
+                                    if cmp > 0 {
+                                        if oc & 1 == op::SEEK_GT & 1 {
+                                            oc -= 1;
+                                        }
+                                    } else if cmp < 0 && oc & 1 == op::SEEK_LT & 1 {
+                                        oc += 1;
+                                    }
+                                }
+                                res = tri!('run, bt.table_moveto(bc, i_key, false));
+                                c.moveto_target = i_key;
+                            } else {
+                                if bt.cursor_has_hint(bc, BTREE_SEEK_EQ) {
+                                    eq_only = true;
+                                }
+                                let n = match self.ops[pc].p4 {
+                                    P4::Int32(n) => n as usize,
+                                    _ => 0,
+                                };
+                                let ki = c.key_info.clone().expect("an index cursor");
+                                let dflt = if (oc - op::SEEK_LT) & 1 != 0 { -1 } else { 1 };
+                                let vals = self.mem[p3 as usize..p3 as usize + n].to_vec();
+                                let mut r = UnpackedRecord::from_mems(ki, vals, n as u16, dflt);
+                                r.eq_seen = false;
+                                res = tri!('run, bt.index_moveto(bc, &mut r));
+                                if eq_only && !r.eq_seen {
+                                    res = 1;
+                                    break 'seek;
+                                }
+                            }
+                            if oc >= op::SEEK_GE {
+                                if res < 0 || (res == 0 && oc == op::SEEK_GT) {
+                                    res = 0;
+                                    match bt.next(bc) {
+                                        Ok(()) => {}
+                                        Err(ErrorCode::DONE) => res = 1,
+                                        Err(e) => break 'run Abort::Error(e),
+                                    }
+                                } else {
+                                    res = 0;
+                                }
+                            } else if res > 0 || (res == 0 && oc == op::SEEK_LT) {
+                                res = 0;
+                                match bt.previous(bc) {
+                                    Ok(()) => {}
+                                    Err(ErrorCode::DONE) => res = 1,
+                                    Err(e) => break 'run Abort::Error(e),
+                                }
+                            } else {
+                                res = i32::from(bt.eof(bc));
+                            }
+                        }
+                        if res != 0 {
+                            next = to_p2;
+                        } else if eq_only {
+                            next = pc + 2;
+                        }
+                    }
+                    op::SEEK_SCAN => {
+                        let (np1, np3, nf) = {
+                            let o = &self.ops[pc + 1];
+                            (
+                                o.p1,
+                                o.p3,
+                                match o.p4 {
+                                    P4::Int32(n) => n,
+                                    _ => 0,
+                                },
+                            )
+                        };
+                        let c = self.cursors[np1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        if bt.cursor_is_valid(bc) {
+                            let mut n_step = p1;
+                            let ki = c.key_info.clone().expect("an index cursor");
+                            let vals = self.mem[np3 as usize..(np3 + nf) as usize].to_vec();
+                            let mut r = UnpackedRecord::from_mems(ki, vals, nf as u16, 0);
+                            loop {
+                                let res = tri!('run, idx_key_compare(bt, bc, &mut r));
+                                if res > 0 && p5 == 0 {
+                                    // seekscan_search_fail
+                                    next = to_p2 + 1;
+                                    break;
+                                }
+                                if res >= 0 {
+                                    next = to_p2;
+                                    break;
+                                }
+                                if n_step <= 0 {
+                                    break;
+                                }
+                                n_step -= 1;
+                                c.cache_status = CACHE_STALE;
+                                match bt.next(bc) {
+                                    Ok(()) => {}
+                                    Err(ErrorCode::DONE) => {
+                                        next = to_p2 + 1;
+                                        break;
+                                    }
+                                    Err(e) => break 'run Abort::Error(e),
+                                }
+                            }
+                        }
+                    }
+                    op::SEEK_HIT => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        if i32::from(c.seek_hit) < p2 {
+                            c.seek_hit = p2 as u16;
+                        } else if i32::from(c.seek_hit) > p3 {
+                            c.seek_hit = p3 as u16;
+                        }
+                    }
+                    op::IF_NO_HOPE | op::NO_CONFLICT | op::NOT_FOUND | op::FOUND => {
+                        let n_field = match self.ops[pc].p4 {
+                            P4::Int32(n) => n,
+                            _ => 0,
+                        };
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        if opcode == op::IF_NO_HOPE && i32::from(c.seek_hit) >= n_field {
+                            pc = next;
+                            continue;
+                        }
+                        c.seek_op = opcode;
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let ki = c.key_info.clone().expect("an index cursor");
+                        let mut r = if n_field > 0 {
+                            let vals = self.mem[p3 as usize..(p3 + n_field) as usize].to_vec();
+                            UnpackedRecord::from_mems(ki, vals, n_field as u16, 0)
+                        } else {
+                            self.mem[p3 as usize].expand_blob();
+                            let mut r = UnpackedRecord::from_record(ki, &self.mem[p3 as usize].z);
+                            r.default_rc = 0;
+                            r
+                        };
+                        c.seek_result = tri!('run, bt.index_moveto(bc, &mut r));
+                        let exists = c.seek_result == 0;
+                        c.null_row = !exists;
+                        c.deferred_moveto = false;
+                        c.cache_status = CACHE_STALE;
+                        if opcode == op::FOUND {
+                            if exists {
+                                next = to_p2;
+                            }
+                        } else if !exists {
+                            next = to_p2;
+                        } else {
+                            if opcode == op::NO_CONFLICT
+                                && (0..n_field.max(0) as usize)
+                                    .any(|i| self.mem[p3 as usize + i].flags & mf::NULL != 0)
+                            {
+                                next = to_p2;
+                            }
+                            if next != to_p2 && opcode == op::IF_NO_HOPE {
+                                c.seek_hit = n_field as u16;
+                            }
+                        }
+                    }
+                    op::SEEK_ROWID | op::NOT_EXISTS => {
+                        let i_key;
+                        let m = &self.mem[p3 as usize];
+                        if opcode == op::SEEK_ROWID && m.flags & (mf::INT | mf::INT_REAL) == 0 {
+                            let mut x = m.clone();
+                            if x.flags & mf::STR != 0 {
+                                x.apply_numeric_affinity(true);
+                            }
+                            if x.flags & mf::INT != 0 {
+                                i_key = x.i;
+                            } else if x.flags & mf::REAL == 0
+                                || x.r < -9_223_372_036_854_775_808.0
+                                || x.r > 9_223_372_036_854_774_784.0
+                                || real_to_i64(x.r) as f64 != x.r
+                            {
+                                pc = to_p2;
+                                continue;
+                            } else {
+                                i_key = real_to_i64(x.r);
+                            }
+                        } else {
+                            i_key = m.i;
+                        }
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        if opcode == op::SEEK_ROWID {
+                            c.seek_op = op::SEEK_ROWID;
+                        }
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let r = bt.table_moveto(bc, i_key, false);
+                        c.moveto_target = i_key;
+                        c.null_row = false;
+                        c.cache_status = CACHE_STALE;
+                        c.deferred_moveto = false;
+                        let res = *r.as_ref().unwrap_or(&0);
+                        c.seek_result = res;
+                        if res != 0 {
+                            if p2 == 0 {
+                                break 'run Abort::Error(ErrorCode::CORRUPT);
+                            }
+                            next = to_p2;
+                        }
+                        if let Err(e) = r {
+                            break 'run Abort::Error(e);
+                        }
+                    }
+                    op::SEQUENCE => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let v = c.seq_count;
+                        c.seq_count += 1;
+                        self.mem[p2 as usize].set_int(v);
+                    }
+                    op::NEW_ROWID => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let mut v: i64 = 0;
+                        if !c.use_random_rowid {
+                            let empty = tri!('run, bt.last(bc));
+                            if empty {
+                                v = 1;
+                            } else {
+                                v = bt.integer_key(bc);
+                                if v == i64::MAX {
+                                    c.use_random_rowid = true;
+                                } else {
+                                    v += 1;
+                                }
+                            }
+                        }
+                        if p3 != 0 {
+                            // (Inside a trigger this is the outermost frame's register: step 3c.)
+                            let m = &mut self.mem[p3 as usize];
+                            m.integerify();
+                            if m.i == i64::MAX || c.use_random_rowid {
+                                break 'run Abort::Error(ErrorCode::FULL);
+                            }
+                            if v < m.i + 1 {
+                                v = m.i + 1;
+                            }
+                            m.i = v;
+                        }
+                        if c.use_random_rowid {
+                            let mut cnt = 0;
+                            loop {
+                                let mut b = [0u8; 8];
+                                crate::random::randomness(&mut b);
+                                v = i64::from_le_bytes(b) & (i64::MAX >> 1);
+                                v += 1;
+                                let res = tri!('run, bt.table_moveto(bc, v, false));
+                                cnt += 1;
+                                if res != 0 {
+                                    break;
+                                }
+                                if cnt >= 100 {
+                                    break 'run Abort::Error(ErrorCode::FULL);
+                                }
+                            }
+                        }
+                        c.deferred_moveto = false;
+                        c.cache_status = CACHE_STALE;
+                        self.mem[p2 as usize].set_int(v);
+                    }
+                    op::INSERT => {
+                        // (Update and pre-update hooks come with Phase 7.)
+                        if p5 & OPFLAG_ISNOOP != 0 {
+                            pc = next;
+                            continue;
+                        }
+                        let n_key = self.mem[p3 as usize].i;
+                        if p5 & OPFLAG_NCHANGE != 0 {
+                            self.n_change += 1;
+                            if p5 & OPFLAG_LASTROWID != 0 {
+                                db.last_rowid = n_key;
+                            }
+                        }
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let data = &self.mem[p2 as usize];
+                        let x = BtreePayload {
+                            key: None,
+                            n_key,
+                            data: &data.z,
+                            n_zero: if data.flags & mf::ZERO != 0 {
+                                data.n_zero
+                            } else {
+                                0
+                            },
+                        };
+                        let seek = if p5 & OPFLAG_USESEEKRESULT != 0 {
+                            c.seek_result
+                        } else {
+                            0
+                        };
+                        let r = bt.insert(
+                            bc,
+                            &x,
+                            (p5 & (OPFLAG_APPEND | OPFLAG_SAVEPOSITION | OPFLAG_PREFORMAT)) as u8,
+                            seek,
+                            None,
+                        );
+                        c.deferred_moveto = false;
+                        c.cache_status = CACHE_STALE;
+                        tri!('run, r);
+                    }
+                    op::ROW_CELL => {
+                        let (dsrc, dc) = self.cursors[p1 as usize]
+                            .as_ref()
+                            .expect("cursor")
+                            .bt_cursor()
+                            .expect("b-tree");
+                        let (ssrc, sc) = self.cursors[p2 as usize]
+                            .as_ref()
+                            .expect("cursor")
+                            .bt_cursor()
+                            .expect("b-tree");
+                        let i_key = if p3 != 0 { self.mem[p3 as usize].i } else { 0 };
+                        let r = if dsrc == ssrc {
+                            btree(&mut db.dbs, &mut self.ephemerals, dsrc)
+                                .transfer_row(dc, None, sc, i_key)
+                        } else {
+                            let (dbt, sbt) =
+                                two_btrees(&mut db.dbs, &mut self.ephemerals, dsrc, ssrc);
+                            dbt.transfer_row(dc, Some(sbt), sc, i_key)
+                        };
+                        tri!('run, r);
+                    }
+                    op::DELETE => {
+                        // (Hooks come with Phase 7.)
+                        if p2 & i32::from(OPFLAG_ISNOOP) != 0 {
+                            pc = next;
+                            continue;
+                        }
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let r = bt.delete(bc, p5 as u8);
+                        c.cache_status = CACHE_STALE;
+                        c.seek_result = 0;
+                        tri!('run, r);
+                        if p2 & i32::from(OPFLAG_NCHANGE) != 0 {
+                            self.n_change += 1;
+                        }
+                    }
+                    op::RESET_COUNT => {
+                        db.set_changes(self.n_change);
+                        self.n_change = 0;
+                    }
+                    op::ROW_DATA => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let n = bt.payload_size(bc);
+                        if i64::from(n) > limit_length {
+                            break 'run Abort::TooBig;
+                        }
+                        let mut buf = vec![0u8; n as usize];
+                        tri!('run, bt.payload(bc, 0, &mut buf));
+                        let mut m = Mem::from_blob(&buf);
+                        m.enc = self.mem[p2 as usize].enc;
+                        self.mem[p2 as usize] = m;
+                    }
+                    op::ROWID => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let v;
+                        if c.null_row {
+                            self.mem[p2 as usize].set_null();
+                            pc = next;
+                            continue;
+                        } else if c.deferred_moveto {
+                            v = c.moveto_target;
+                        } else {
+                            let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                            let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                            tri!('run, cursor_restore(c, bt));
+                            if c.null_row {
+                                self.mem[p2 as usize].set_null();
+                                pc = next;
+                                continue;
+                            }
+                            v = bt.integer_key(bc);
+                        }
+                        self.mem[p2 as usize].set_int(v);
+                    }
+                    op::NULL_ROW => {
+                        if self.cursors[p1 as usize].is_none() {
+                            let mut c = VdbeCursor::new(CurKind::Pseudo, 1);
+                            c.seek_result = 0;
+                            c.is_table = true;
+                            c.no_reuse = true;
+                            self.cursors[p1 as usize] = Some(c);
+                        }
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        c.null_row = p2 == 0;
+                        c.cache_status = CACHE_STALE;
+                        if let Some((src, bc)) = c.bt_cursor() {
+                            btree(&mut db.dbs, &mut self.ephemerals, src).clear_cursor(bc);
+                        }
+                        if c.seek_op == 0 {
+                            c.seek_op = op::NULL_ROW;
+                        }
+                    }
+                    op::SEEK_END | op::LAST => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        c.seek_op = opcode;
+                        if opcode == op::SEEK_END {
+                            c.seek_result = -1;
+                            if bt.cursor_is_valid(bc) {
+                                pc = next;
+                                continue;
+                            }
+                        }
+                        let r = bt.last(bc);
+                        let empty = *r.as_ref().unwrap_or(&false);
+                        c.null_row = empty;
+                        c.deferred_moveto = false;
+                        c.cache_status = CACHE_STALE;
+                        tri!('run, r);
+                        if p2 > 0 && empty {
+                            next = to_p2;
+                        }
+                    }
+                    op::IF_SIZE_BETWEEN => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let empty = tri!('run, bt.first(bc));
+                        let sz: i64 = if empty {
+                            -1
+                        } else {
+                            i64::from(log_est(bt.row_count_est(bc) as u64))
+                        };
+                        let p4 = match self.ops[pc].p4 {
+                            P4::Int32(n) => i64::from(n),
+                            _ => 0,
+                        };
+                        if sz >= i64::from(p3) && sz <= p4 {
+                            next = to_p2;
+                        }
+                    }
+                    op::REWIND => {
+                        // (Sorter cursors: step 3c.)
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        c.seek_op = op::REWIND;
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let r = bt.first(bc);
+                        c.deferred_moveto = false;
+                        c.cache_status = CACHE_STALE;
+                        let empty = tri!('run, r);
+                        c.null_row = empty;
+                        if p2 > 0 && empty {
+                            next = to_p2;
+                        }
+                    }
+                    op::IF_EMPTY => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        if tri!('run, bt.is_empty(bc)) {
+                            next = to_p2;
+                        }
+                    }
+                    op::NEXT | op::PREV => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let r = if opcode == op::NEXT {
+                            bt.next(bc)
+                        } else {
+                            bt.previous(bc)
+                        };
+                        c.cache_status = CACHE_STALE;
+                        match r {
+                            Ok(()) => {
+                                c.null_row = false;
+                                let k = p5 as usize;
+                                if k < self.counters.len() {
+                                    self.counters[k] = self.counters[k].wrapping_add(1);
+                                }
+                                next = to_p2;
+                            }
+                            Err(ErrorCode::DONE) => c.null_row = true,
+                            Err(e) => break 'run Abort::Error(e),
+                        }
+                        if db.interrupt.is_interrupted() {
+                            break 'run Abort::Interrupt;
+                        }
+                    }
+                    op::IDX_INSERT => {
+                        if p5 & OPFLAG_NCHANGE != 0 {
+                            self.n_change += 1;
+                        }
+                        self.mem[p2 as usize].expand_blob();
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let n_mem = match self.ops[pc].p4 {
+                            P4::Int32(n) => n.max(0) as usize,
+                            _ => 0,
+                        };
+                        let key = &self.mem[p2 as usize].z;
+                        let x = BtreePayload {
+                            key: Some(key),
+                            n_key: key.len() as i64,
+                            data: &[],
+                            n_zero: 0,
+                        };
+                        let mut r = (n_mem > 0).then(|| {
+                            let vals = self.mem[p3 as usize..p3 as usize + n_mem].to_vec();
+                            UnpackedRecord::from_mems(
+                                c.key_info.clone().expect("an index cursor"),
+                                vals,
+                                n_mem as u16,
+                                0,
+                            )
+                        });
+                        let seek = if p5 & OPFLAG_USESEEKRESULT != 0 {
+                            c.seek_result
+                        } else {
+                            0
+                        };
+                        let res = bt.insert(
+                            bc,
+                            &x,
+                            (p5 & (OPFLAG_APPEND | OPFLAG_SAVEPOSITION | OPFLAG_PREFORMAT)) as u8,
+                            seek,
+                            r.as_mut().map(|r| r as &mut dyn crate::btree::UnpackedKey),
+                        );
+                        c.cache_status = CACHE_STALE;
+                        tri!('run, res);
+                    }
+                    op::IDX_DELETE => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let n = p5 as usize;
+                        let vals = self.mem[p2 as usize..p2 as usize + n].to_vec();
+                        let mut r = UnpackedRecord::from_mems(
+                            c.key_info.clone().expect("an index cursor"),
+                            vals,
+                            n as u16,
+                            0,
+                        );
+                        let res = tri!('run, bt.index_moveto(bc, &mut r));
+                        if res != 0 {
+                            // (C first retries with sqlite3VdbeFindIndexKey, which
+                            // needs the Index of Phase 6.)
+                            self.set_error("index corruption");
+                            break 'run Abort::Error(ErrorCode::CORRUPT_INDEX);
+                        }
+                        if p3 != 0 {
+                            let m = &self.mem[p3 as usize];
+                            let n_key = bt.payload_size(bc);
+                            if n_key as usize == m.z.len() && m.flags & mf::BLOB != 0 {
+                                let mut buf = vec![0u8; n_key as usize];
+                                let rc = bt.payload(bc, 0, &mut buf);
+                                if rc.is_err() || buf == m.z {
+                                    tri!('run, rc);
+                                    self.mem[p3 as usize].set_null();
+                                    pc = next;
+                                    continue;
+                                }
+                            }
+                        }
+                        tri!('run, bt.delete(bc, btree_c::AUXDELETE));
+                        c.cache_status = CACHE_STALE;
+                        c.seek_result = 0;
+                    }
+                    op::DEFERRED_SEEK | op::IDX_ROWID => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        tri!('run, cursor_restore(c, bt));
+                        if !c.null_row {
+                            let n = bt.payload_size(bc);
+                            let mut buf = vec![0u8; n as usize];
+                            tri!('run, bt.payload(bc, 0, &mut buf));
+                            let rowid = tri!('run, idx_rowid(&buf));
+                            if opcode == op::DEFERRED_SEEK {
+                                let map = match &self.ops[pc].p4 {
+                                    P4::IntArray(a) => Some(a.clone()),
+                                    _ => None,
+                                };
+                                let t = self.cursors[p3 as usize].as_mut().expect("cursor");
+                                t.null_row = false;
+                                t.moveto_target = rowid;
+                                t.deferred_moveto = true;
+                                t.cache_status = CACHE_STALE;
+                                t.alt_map = map;
+                                t.alt_cursor = Some(p1 as usize);
+                            } else {
+                                self.mem[p2 as usize].set_int(rowid);
+                            }
+                        } else {
+                            self.mem[p2 as usize].set_null();
+                        }
+                    }
+                    op::FINISH_SEEK => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        if c.deferred_moveto {
+                            let (src, _) = c.bt_cursor().expect("a b-tree cursor");
+                            tri!('run, finish_moveto(c, btree(&mut db.dbs, &mut self.ephemerals, src)));
+                        }
+                    }
+                    op::IDX_LE | op::IDX_GT | op::IDX_LT | op::IDX_GE => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let n = match self.ops[pc].p4 {
+                            P4::Int32(n) => n as usize,
+                            _ => 0,
+                        };
+                        let dflt = if opcode < op::IDX_LT { -1 } else { 0 };
+                        let vals = self.mem[p3 as usize..p3 as usize + n].to_vec();
+                        let mut r = UnpackedRecord::from_mems(
+                            c.key_info.clone().expect("an index cursor"),
+                            vals,
+                            n as u16,
+                            dflt,
+                        );
+                        let n_cell = bt.payload_size(bc);
+                        if n_cell == 0 || n_cell > 0x7fff_ffff {
+                            break 'run Abort::Error(ErrorCode::CORRUPT);
+                        }
+                        let mut buf = vec![0u8; n_cell as usize];
+                        tri!('run, bt.payload(bc, 0, &mut buf));
+                        let mut res = r.compare_with_skip(&buf, false);
+                        if opcode & 1 == op::IDX_LT & 1 {
+                            res = -res;
+                        } else {
+                            res += 1;
+                        }
+                        if res > 0 {
+                            next = to_p2;
+                        }
+                    }
+                    op::DESTROY => {
+                        self.mem[p2 as usize].set_null();
+                        if db.n_vdbe_read > db.n_v_destroy + 1 {
+                            self.error_action = oe::ABORT;
+                            break 'run Abort::Error(ErrorCode::LOCKED);
+                        }
+                        let bt = db.dbs[p3 as usize].bt.as_mut().expect("open");
+                        let r = bt.drop_table(p1 as u32);
+                        self.mem[p2 as usize].set_int(i64::from(*r.as_ref().unwrap_or(&0)));
+                        // (Moved root pages are recorded in the schema from Phase 6 on.)
+                        tri!('run, r);
+                    }
+                    op::CLEAR => {
+                        let mut n_change: i64 = 0;
+                        let bt = db.dbs[p2 as usize].bt.as_mut().expect("open");
+                        let r = bt.clear_table(p1 as u32, Some(&mut n_change));
+                        if p3 != 0 {
+                            self.n_change += n_change;
+                            if p3 > 0 {
+                                let m = &mut self.mem[p3 as usize];
+                                m.i = m.i.wrapping_add(n_change);
+                            }
+                        }
+                        tri!('run, r);
+                    }
+                    op::RESET_SORTER => {
+                        // (Sorter cursors: step 3c.)
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        tri!('run, btree(&mut db.dbs, &mut self.ephemerals, src).clear_table_of_cursor(bc));
+                    }
+                    op::CREATE_BTREE => {
+                        let bt = db.dbs[p1 as usize].bt.as_mut().expect("open");
+                        let pgno = tri!('run, bt.create_table(p3 as u32));
+                        self.mem[p2 as usize].set_int(i64::from(pgno));
+                    }
+                    op::INTEGRITY_CK => {
+                        let roots: Vec<u32> = match &self.ops[pc].p4 {
+                            P4::IntArray(a) => a.clone(),
+                            _ => Vec::new(),
+                        };
+                        let mx_err = (self.mem[p1 as usize].i + 1) as i32;
+                        let bt = db.dbs[p5 as usize].bt.as_mut().expect("open");
+                        let rep = bt.integrity_check(
+                            &roots[..(p2.max(0) as usize).min(roots.len())],
+                            mx_err,
+                        );
+                        for (i, n) in rep.n_row.iter().enumerate() {
+                            self.mem[p3 as usize + i].set_int(*n);
+                        }
+                        self.mem[p1 as usize + 1].set_null();
+                        if rep.n_err != 0 {
+                            if let Err(e) = rep.rc {
+                                break 'run Abort::Error(e);
+                            }
+                            self.mem[p1 as usize].i -= i64::from(rep.n_err) - 1;
+                            let msg = rep.msg.unwrap_or_default();
+                            self.mem[p1 as usize + 1] =
+                                Mem::from_text(msg.as_bytes(), Encoding::Utf8);
+                        }
+                        self.mem[p1 as usize + 1].change_encoding(enc);
+                        if db.interrupt.is_interrupted() {
+                            break 'run Abort::Interrupt;
+                        }
+                    }
+                    op::INCR_VACUUM => {
+                        let bt = db.dbs[p1 as usize].bt.as_mut().expect("open");
+                        match bt.incr_vacuum() {
+                            Ok(()) => {}
+                            Err(ErrorCode::DONE) => next = to_p2,
+                            Err(e) => break 'run Abort::Error(e),
+                        }
+                    }
+                    op::MAX_PGCNT => {
+                        let bt = db.dbs[p1 as usize].bt.as_mut().expect("open");
+                        let mut new_max = 0u32;
+                        if p3 != 0 {
+                            new_max = bt.last_page().max(p3 as u32);
+                        }
+                        let v = bt.max_page_count(new_max);
+                        self.mem[p2 as usize].set_int(i64::from(v));
+                    }
+                    op::PAGECOUNT => {
+                        let v = db.dbs[p1 as usize].bt.as_ref().expect("open").last_page();
+                        self.mem[p2 as usize].set_int(i64::from(v));
+                    }
+                    op::TABLE_LOCK => {
+                        // Table locks only matter with shared cache, which the
+                        // port leaves out (PORTING.md, decision 5).
+                    }
+                    op::CURSOR_LOCK | op::CURSOR_UNLOCK => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        if opcode == op::CURSOR_LOCK {
+                            bt.cursor_pin(bc);
+                        } else {
+                            bt.cursor_unpin(bc);
+                        }
+                    }
+                    op::IS_TYPE => {
+                        let c = self.cursors[p1 as usize].as_ref().expect("cursor");
+                        let mask: u16 = if (p3 as u32) < c.n_hdr_parsed {
+                            let t = c.a_type[p3 as usize];
+                            if t >= 12 {
+                                if t & 1 != 0 {
+                                    0x04
+                                } else {
+                                    0x08
+                                }
+                            } else {
+                                const M: [u16; 12] = [
+                                    0x10, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x01, 0x01,
+                                    0x10, 0x10,
+                                ];
+                                M[t as usize]
+                            }
+                        } else {
+                            let p4 = match self.ops[pc].p4 {
+                                P4::Int32(n) => n,
+                                _ => 1,
+                            };
+                            1u16 << (p4 - 1)
+                        };
+                        if mask & p5 != 0 {
+                            next = to_p2;
+                        }
+                    }
+                    op::IF_NULL_ROW => {
+                        if matches!(&self.cursors[p1 as usize], Some(c) if c.null_row) {
+                            self.mem[p3 as usize].set_null();
+                            next = to_p2;
+                        }
+                    }
+                    op::OFFSET => match self.cursors[p1 as usize].as_mut() {
+                        Some(c) if c.bt_cursor().is_some() => {
+                            let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                            let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                            if c.deferred_moveto {
+                                tri!('run, finish_moveto(c, bt));
+                            }
+                            if bt.eof(bc) {
+                                self.mem[p3 as usize].set_null();
+                            } else {
+                                let o = bt.offset(bc);
+                                self.mem[p3 as usize].set_int(o);
+                            }
+                        }
+                        _ => self.mem[p3 as usize].set_null(),
+                    },
+                    op::COLUMN => {
+                        // A deferred seek may read the column from the index.
+                        let mut ci = p1 as usize;
+                        let mut col = p2 as usize;
+                        loop {
+                            let c = self.cursors[ci].as_ref().expect("cursor");
+                            if c.cache_status != self.cache_ctr && !c.null_row && c.deferred_moveto
+                            {
+                                if let (Some(map), Some(alt)) = (&c.alt_map, c.alt_cursor) {
+                                    let i_map = map.get(col).copied().unwrap_or(0);
+                                    if i_map > 0 {
+                                        ci = alt;
+                                        col = i_map as usize - 1;
+                                        continue;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        let default = match &self.ops[pc].p4 {
+                            P4::Mem(m) => Some(&**m),
+                            _ => None,
+                        };
+                        let args = ColumnArgs {
+                            p2: col,
+                            p5,
+                            default,
+                            cache_ctr: self.cache_ctr,
+                            enc,
+                            limit: limit_length,
+                        };
+                        let c = self.cursors[ci].as_mut().expect("cursor");
+                        let pseudo = match c.kind {
+                            CurKind::Pseudo if c.seek_result > 0 => {
+                                Some(self.mem[c.seek_result as usize].z.clone())
+                            }
+                            _ => None,
+                        };
+                        let bt = c
+                            .bt_cursor()
+                            .map(|(src, _)| btree(&mut db.dbs, &mut self.ephemerals, src));
+                        match column(c, bt, pseudo.as_deref(), &args) {
+                            Ok(m) => self.mem[p3 as usize] = m,
+                            Err(ColumnErr::Error(e)) => break 'run Abort::Error(e),
+                            Err(ColumnErr::TooBig) => break 'run Abort::TooBig,
+                            Err(ColumnErr::Corrupt) => {
+                                if self.ops[0].p3 > 0 {
+                                    next = self.ops[0].p3 as usize;
+                                } else {
+                                    break 'run Abort::Error(ErrorCode::CORRUPT);
+                                }
+                            }
+                        }
+                    }
+                    op::COUNT => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let n = if p3 != 0 {
+                            bt.row_count_est(bc)
+                        } else {
+                            tri!('run, bt.count(bc))
+                        };
+                        self.mem[p2 as usize].set_int(n);
+                        if db.interrupt.is_interrupted() {
+                            break 'run Abort::Interrupt;
+                        }
+                    }
+                    op::EXPIRE => {
+                        // P1 0 expires every statement of the connection; the
+                        // statement list comes with sqlite3_stmt in step 4, so
+                        // for now only this one.
+                        self.expired = (p2 + 1) as u8;
+                    }
+                    op::FK_CHECK => {
+                        let rc = self.check_fk_immediate();
+                        if rc != ErrorCode::OK {
+                            break 'run Abort::Error(rc);
+                        }
+                    }
+                    op::FILTER_ADD | op::FILTER => {
+                        let n_key = match self.ops[pc].p4 {
+                            P4::Int32(n) => n.max(0) as usize,
+                            _ => 0,
+                        };
+                        let mut h = filter_hash(&self.mem[p3 as usize..p3 as usize + n_key]);
+                        let f = &mut self.mem[p1 as usize];
+                        let bits = (f.z.len() * 8) as u64;
+                        h %= bits;
+                        let (byte, bit) = ((h / 8) as usize, 1u8 << (h & 7));
+                        if opcode == op::FILTER_ADD {
+                            f.z[byte] |= bit;
+                        } else if f.z[byte] & bit == 0 {
+                            self.counters[STMTSTATUS_FILTER_HIT] =
+                                self.counters[STMTSTATUS_FILTER_HIT].wrapping_add(1);
+                            next = to_p2;
+                        } else {
+                            self.counters[STMTSTATUS_FILTER_MISS] =
+                                self.counters[STMTSTATUS_FILTER_MISS].wrapping_add(1);
+                        }
+                    }
                     op::NOOP | op::EXPLAIN | op::ABORTABLE | op::CURSOR_HINT => {}
                     _ => {
                         self.set_error(format!(
@@ -883,7 +2267,14 @@ impl Vdbe {
 
         // abort_due_to_error
         let rc = match abort {
+            Abort::Error(ErrorCode::IOERR_CORRUPTFS) => ErrorCode::CORRUPT,
             Abort::Error(rc) => rc,
+            Abort::Return(rc) => {
+                // vdbe_return without abort_due_to_error.
+                self.counters[STMTSTATUS_VM_STEP] =
+                    self.counters[STMTSTATUS_VM_STEP].wrapping_add(n_vm_step as u32);
+                return rc;
+            }
             Abort::TooBig => {
                 self.set_error("string or blob too big");
                 ErrorCode::TOOBIG
@@ -901,6 +2292,9 @@ impl Vdbe {
         self.pc = pc as i32;
         if self.state == State::Run {
             self.halt(db);
+        }
+        if rc == ErrorCode::CORRUPT && !db.auto_commit {
+            db.flags |= crate::connection::flags::CORRUPT_RD_ONLY;
         }
         self.counters[STMTSTATUS_VM_STEP] =
             self.counters[STMTSTATUS_VM_STEP].wrapping_add(n_vm_step as u32);
@@ -1081,4 +2475,108 @@ fn bit_op(opcode: u8, mut a: i64, mut b: i64) -> i64 {
         a = u as i64;
     }
     a
+}
+
+/// `sqlite3VdbeIdxKeyCompare`: compare the index entry under the cursor
+/// with `r`.
+fn idx_key_compare(
+    bt: &mut Btree,
+    c: crate::btree::CursorId,
+    r: &mut UnpackedRecord,
+) -> crate::error::Result<i32> {
+    let n = bt.payload_size(c);
+    if n == 0 || n > 0x7fff_ffff {
+        return Err(ErrorCode::CORRUPT);
+    }
+    let mut buf = vec![0u8; n as usize];
+    bt.payload(c, 0, &mut buf)?;
+    Ok(r.compare_with_skip(&buf, false))
+}
+
+/// Two different b-trees at once (for `OP_RowCell`).
+fn two_btrees<'a>(
+    dbs: &'a mut [crate::connection::Db],
+    eph: &'a mut [Option<EphBtree>],
+    a: BtSrc,
+    b: BtSrc,
+) -> (&'a mut Btree, &'a mut Btree) {
+    fn db_pair(dbs: &mut [crate::connection::Db], i: usize, j: usize) -> (&mut Btree, &mut Btree) {
+        if i < j {
+            let (x, y) = dbs.split_at_mut(j);
+            (
+                x[i].bt.as_mut().expect("open"),
+                y[0].bt.as_mut().expect("open"),
+            )
+        } else {
+            let (x, y) = dbs.split_at_mut(i);
+            (
+                y[0].bt.as_mut().expect("open"),
+                x[j].bt.as_mut().expect("open"),
+            )
+        }
+    }
+    fn eph_pair(eph: &mut [Option<EphBtree>], i: usize, j: usize) -> (&mut Btree, &mut Btree) {
+        if i < j {
+            let (x, y) = eph.split_at_mut(j);
+            (
+                &mut x[i].as_mut().expect("open").bt,
+                &mut y[0].as_mut().expect("open").bt,
+            )
+        } else {
+            let (x, y) = eph.split_at_mut(i);
+            (
+                &mut y[0].as_mut().expect("open").bt,
+                &mut x[j].as_mut().expect("open").bt,
+            )
+        }
+    }
+    match (a, b) {
+        (BtSrc::Db(i), BtSrc::Db(j)) => db_pair(dbs, i, j),
+        (BtSrc::Eph(i), BtSrc::Eph(j)) => eph_pair(eph, i, j),
+        (BtSrc::Db(i), BtSrc::Eph(j)) => (
+            dbs[i].bt.as_mut().expect("open"),
+            &mut eph[j].as_mut().expect("open").bt,
+        ),
+        (BtSrc::Eph(i), BtSrc::Db(j)) => (
+            &mut eph[i].as_mut().expect("open").bt,
+            dbs[j].bt.as_mut().expect("open"),
+        ),
+    }
+}
+
+/// `filterHash`: the Bloom-filter hash of some registers.  (C copies bytes
+/// into an integer in the machine's byte order; so does this.)
+fn filter_hash(regs: &[Mem]) -> u64 {
+    let word = |z: &[u8]| {
+        let mut b = [0u8; 8];
+        b[..z.len().min(8)].copy_from_slice(&z[..z.len().min(8)]);
+        u64::from_ne_bytes(b)
+    };
+    let mut h: u64 = 0;
+    for p in regs {
+        if p.flags & (mf::INT | mf::INT_REAL) != 0 {
+            h = h.wrapping_add(p.i as u64);
+        } else if p.flags & mf::REAL != 0 {
+            h = h.wrapping_add(p.int_value() as u64);
+        } else if p.flags & mf::STR != 0 {
+            let n = p.z.len();
+            h = h.wrapping_add(n as u64);
+            if n >= 8 {
+                h = h.wrapping_add(word(&p.z[..8]));
+                h = h.wrapping_add(word(&p.z[n - 8..]));
+            } else {
+                h = h.wrapping_add(word(&p.z));
+            }
+        } else if p.flags & mf::BLOB != 0 {
+            let n = p.z.len();
+            if n > 0 {
+                h = h.wrapping_add(word(&p.z));
+            }
+            h = h.wrapping_add(n as u64);
+            if p.flags & mf::ZERO != 0 {
+                h = h.wrapping_add(p.n_zero as u64);
+            }
+        }
+    }
+    h
 }

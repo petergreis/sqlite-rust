@@ -14,6 +14,7 @@
 #                                          (tools/golden/vdbe_prog_golden.c)
 #   crates/sqlite3/tests/data/vdbe_exec.txt
 #                                          (tools/golden/vdbe_exec_golden.c)
+#   crates/sqlite3/tests/data/vdbe_db.txt  (tools/golden/vdbe_db_golden.c)
 #
 # Each harness #includes the amalgamation (sqlite3.c), which makes the
 # internal functions (sqlite3PcacheFetch, sqlite3PagerWrite, ...) callable.
@@ -46,7 +47,7 @@ else
     amal="$work/src"
 fi
 
-for h in pcache pager btree btree_write btree_check vdbe_mem vdbe_prog vdbe_exec; do
+for h in pcache pager btree btree_write btree_check vdbe_mem vdbe_prog vdbe_exec vdbe_db; do
     echo "compiling ${h}_golden ..."
     $cc -O1 -w -I"$amal" "$here/${h}_golden.c" -o "$work/${h}_golden" -lm -lpthread
 done
@@ -77,6 +78,9 @@ echo "vdbe_prog.txt ..."
 "$work/vdbe_prog_golden" > "$data/vdbe_prog.txt"
 echo "vdbe_exec.txt ..."
 "$work/vdbe_exec_golden" > "$data/vdbe_exec.txt"
+echo "vdbe_db.txt (14 scenarios) ..."
+mkdir "$work/scratch5"
+"$work/vdbe_db_golden" "$work/scratch5" > "$data/vdbe_db.txt"
 wc -l "$data/pcache.txt" "$data/pager.txt" "$data/btree.txt" \
     "$data/btree_write.txt" "$data/btree_check.txt" "$data/vdbe_mem.txt" \
-    "$data/vdbe_prog.txt" "$data/vdbe_exec.txt"
+    "$data/vdbe_prog.txt" "$data/vdbe_exec.txt" "$data/vdbe_db.txt"

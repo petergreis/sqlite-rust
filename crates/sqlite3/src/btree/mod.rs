@@ -1739,6 +1739,11 @@ impl Btree {
         self.parts(c).1.hints = x as u8;
     }
 
+    /// `sqlite3BtreeCursorHasHint`: whether hint `mask` is set.
+    pub fn cursor_has_hint(&mut self, c: CursorId, mask: u32) -> bool {
+        u32::from(self.parts(c).1.hints) & mask != 0
+    }
+
     /// `sqlite3BtreeCursorPin`
     pub fn cursor_pin(&mut self, c: CursorId) {
         self.parts(c).1.cur_flags |= btcf::PINNED;

@@ -312,6 +312,21 @@ impl UnpackedRecord {
         }
     }
 
+    /// A search key made of `values` (C points `aMem` at registers), of
+    /// which the first `n_field` take part.
+    pub fn from_mems(
+        key_info: Arc<KeyInfo>,
+        values: Vec<Mem>,
+        n_field: u16,
+        default_rc: i8,
+    ) -> UnpackedRecord {
+        let mut p = UnpackedRecord::new(key_info);
+        p.mem = values;
+        p.n_field = n_field;
+        p.default_rc = default_rc;
+        p
+    }
+
     /// A new record holding `key` unpacked.
     pub fn from_record(key_info: Arc<KeyInfo>, key: &[u8]) -> UnpackedRecord {
         let mut p = UnpackedRecord::new(key_info);

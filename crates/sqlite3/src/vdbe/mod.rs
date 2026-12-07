@@ -5,7 +5,9 @@
 //! table; and programs ([`Vdbe`]): building, patching and `EXPLAIN`
 //! listings.
 
+pub mod cursor;
 pub mod exec;
+pub mod halt;
 pub mod mem;
 pub mod opcodes;
 pub mod program;

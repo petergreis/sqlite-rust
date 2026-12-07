@@ -98,6 +98,17 @@ pub struct SubrtnSig {
     pub reg_return: i32,
 }
 
+/// A table or index as an instruction refers to it (`P4_TABLE`,
+/// `P4_INDEX`): the parts of C's `Table` and `Index` the VDBE reads.  The
+/// schema objects themselves come with the code generator in Phase 6.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaObject {
+    /// `zName`
+    pub name: String,
+    /// `HasRowid(pTab)` (tables).
+    pub has_rowid: bool,
+}
+
 /// A trigger program (`SubProgram`), run by `OP_Program`.
 #[derive(Debug)]
 pub struct SubProgram {
@@ -137,6 +148,10 @@ pub enum P4 {
     SubProgram(Arc<SubProgram>),
     /// `P4_SUBRTNSIG`
     SubrtnSig(Box<SubrtnSig>),
+    /// `P4_TABLE`
+    Table(Arc<SchemaObject>),
+    /// `P4_INDEX`
+    Index(Arc<SchemaObject>),
 }
 
 impl P4 {
@@ -154,6 +169,8 @@ impl P4 {
             P4::IntArray(_) => p4type::INTARRAY,
             P4::SubProgram(_) => p4type::SUBPROGRAM,
             P4::SubrtnSig(_) => p4type::SUBRTNSIG,
+            P4::Table(_) => p4type::TABLE,
+            P4::Index(_) => p4type::INDEX,
         }
     }
 
@@ -313,6 +330,18 @@ pub struct Vdbe {
     pub uses_stmt_journal: bool,
     /// `expired`: 1 to re-prepare, 2 to re-prepare after the run.
     pub expired: u8,
+    /// `apCsr`: the cursors.
+    pub cursors: Vec<Option<super::cursor::VdbeCursor>>,
+    /// The ephemeral b-trees of `OP_OpenEphemeral` (C keeps each in its
+    /// cursor, shared with `OP_OpenDup` copies).
+    pub ephemerals: Vec<Option<super::cursor::EphBtree>>,
+    /// `changeCntOn`: count changes into `sqlite3_changes()`.
+    pub change_cnt_on: bool,
+    /// `nStmtDefCons`: deferred constraints when the statement
+    /// transaction began.
+    pub n_stmt_def_cons: i64,
+    /// `nStmtDefImmCons`
+    pub n_stmt_def_imm_cons: i64,
 }
 
 /// `VDBE_*_STATE`: where a statement is in its life.
@@ -367,6 +396,11 @@ impl Vdbe {
             n_res_column: 0,
             uses_stmt_journal: false,
             expired: 0,
+            cursors: Vec::new(),
+            ephemerals: Vec::new(),
+            change_cnt_on: false,
+            n_stmt_def_cons: 0,
+            n_stmt_def_imm_cons: 0,
         };
         v.add_op2(op::INIT, 0, 1);
         v
@@ -873,6 +907,7 @@ pub fn display_p4(o: &Op) -> Option<Vec<u8>> {
             );
         }
         P4::Str(s) => z = Some(s),
+        P4::Table(t) | P4::Index(t) => z = Some(t.name.as_bytes()),
         P4::NotUsed => {}
     }
     if let Some(z) = z {
