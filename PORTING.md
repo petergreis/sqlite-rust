@@ -181,9 +181,10 @@ systems take its name from the PRNG, which would make the data
 platform-dependent.
 
 Totals at the end of Phase 3: 153 test functions, all passing.  After
-Phase 4 step 1: 163.
+Phase 4 step 1: 163.  After step 2: 167 (the write-path test alone
+replays 80,800 lines).
 
-### Phase 4: b-tree (step 1 of 3 done: the read path)
+### Phase 4: b-tree (steps 1 and 2 of 3 done: reading and writing)
 
 `btree.c` (11658), `btmutex.c` (309), `dbpage.c` (505), `dbstat.c` (906).
 Acceptance: Rust-written database files open in C `sqlite3` and pass
@@ -196,8 +197,8 @@ integrity check, and the rest.
 | C source | Rust | Status | Notes |
 |---|---|---|---|
 | `btree.c`, `btreeInt.h`, `btree.h`: page format, read path | `btree.rs` | ✅ | `decodeFlags`, `btreeInitPage`, the four cell parsers and cell sizers (with C's clipping of oversized payload varints), `btreeComputeFreeSpace`, `btreeCellSizeCheck`, `zeroPage`, ptrmap lookup, `sqlite3BtreeOpen`, `lockBtree` (header checks, page-size change, switching to WAL), `newDatabase`, `sqlite3BtreeBeginTrans`, ending read transactions and rollback, cursors (`moveToRoot`/`Child`/`Parent`/`Leftmost`/`Rightmost`, First, Last, Next, Previous, `TableMoveto`, `IndexMoveto`), payload access through overflow chains with the overflow-page cache and the auto-vacuum ptrmap shortcut, `Count`, `RowCountEst`, `GetMeta`, saving and restoring cursor positions (`CURSOR_SKIPNEXT`). |
-| `btree.c`: write path | | ⬜ | Step 2. |
-| `btree.c`: auto-vacuum, integrity check, incremental blob I/O, shared cache | | ⬜ | Step 3.  Shared cache may stay out (see open decisions). |
+| `btree.c`: write path | `btree/write.rs`, `btree/balance.rs` | ✅ | Free space on a page (`defragmentPage`, `pageFindSlot`, `allocateSpace`, `freeSpace`, `dropCell`), page allocation and the freelist (`allocateBtreePage`, `freePage2`), the pointer map, `fillInCell`, `insertCell`, `clearCellOverflow`, all of balancing (`balance`, `balance_quick`, `balance_deeper`, `balance_nonroot` with `editPage`, `rebuildPage`, `pageInsertArray`, `pageFreeArray`, `copyNodeContent`), `sqlite3BtreeInsert` (including in-place overwrite), `sqlite3BtreeDelete`, create/clear/drop table, `UpdateMeta`, auto-vacuum (`relocatePage`, `incrVacuumStep`, `autoVacuumCommit`, `IncrVacuum`), commit, statement savepoints. |
+| `btree.c`: integrity check, incremental blob I/O, `BTREE_PREFORMAT`, shared cache | | ⬜ | Step 3.  Shared cache may stay out (see open decisions). |
 | `btmutex.c` | | ⬜ | With shared cache. |
 | `dbpage.c`, `dbstat.c` | | ⬜ | Virtual tables; need Phase 5. |
 
@@ -252,6 +253,54 @@ How step 1 is checked:
   page is never a leaf), the minimum cell size of 4 (no SQL record is that
   small), and a recomputation of the usable size that only runs when the
   page size changes after the file is opened.
+
+How step 2 is checked:
+
+* **Every operation, every page, every file, against C**
+  (`golden_btree_write.rs`): `tools/golden/btree_write_golden.c` runs 300
+  random scripts directly on C's b-tree: inserts and deletes in tables and
+  indexes, in-place overwrites, overflow chains, inserts and deletes that
+  keep the cursor position, a second cursor that must survive changes,
+  deletes through a cursor whose position was saved, bulk fills and
+  purges that grow and shrink trees several levels deep, bulk-load
+  inserts, create/clear/drop table, incremental vacuum, meta values,
+  statement savepoints, commits and rollbacks.  Page sizes 512 to 65536,
+  reserved bytes, all three auto-vacuum modes and both secure-delete
+  modes.  The 80,800 lines record each result, a hash of every page held
+  by the pager after each operation, and the size and hash of the file
+  after each commit; the Rust replay must match them all.  The scripts
+  run 89% of the lines of C's write-path functions; nearly all the rest
+  is error handling, plus features of step 3 and later phases
+  (incremental blob I/O, keys unpacked by the VDBE, the auto-vacuum
+  callback).
+* **Acceptance** (`btree_interop.rs`): Rust writes real SQL databases (a
+  schema, a table and an index, with overflow rows, overwrites and
+  deletes) through the b-tree alone; C SQLite's `PRAGMA integrity_check`
+  passes on them (plain, full auto-vacuum with 512-byte pages, and
+  incremental vacuum), C's index lookups agree with its table scans, and
+  Rust reads back the changes C then makes with SQL.
+* Planted bugs: 36.  Thirty-two made a test fail.  The four survivors
+  cannot change a file: a fragmentation limit off by one (it needs
+  exactly 58 fragmented bytes on a page), always re-writing an unchanged
+  overwrite (the page is dirtied but the bytes are the same), a lower
+  threshold for when delete saves the cursor key (both paths leave the
+  cursor on the same row), and an off-by-one in the auto-vacuum size
+  estimate (it only matters across many pointer-map pages).
+
+Two details had to follow C exactly for the files to match:
+
+* **The scratch buffer for new cells** (`pTmpSpace`) lives as long as C's,
+  from the first write cursor until the page size changes.  A cell
+  shorter than four bytes is padded to four, and C sets only one of the
+  padding bytes, so the other keeps whatever the previous cell left in
+  the buffer, and that byte reaches the file.
+* **The cache's page budget.**  A negative cache size is a budget in KiB,
+  divided by the page size plus the per-page extra space.  The b-tree
+  passes C's `sizeof(MemPage)` (136 bytes on 64-bit builds), not the size
+  of the Rust struct, so the cache holds as many pages as C's and spills
+  dirty pages to the file at the same moments.  Freed pages that were
+  spilled keep their old content in the file; freed pages that were not
+  are never written.
 
 Not ported in step 1: `SQLITE_DIRECT_OVERFLOW_READ` (C reads overflow
 pages straight from the file, bypassing the cache, when it is safe; the

@@ -5,6 +5,8 @@
 #   crates/sqlite3/tests/data/pager.txt    (tools/golden/pager_golden.c)
 #   crates/sqlite3/tests/data/btree/*.db, btree.txt
 #                                          (tools/golden/btree_golden.c)
+#   crates/sqlite3/tests/data/btree_write.txt
+#                                          (tools/golden/btree_write_golden.c)
 #
 # Each harness #includes the amalgamation (sqlite3.c), which makes the
 # internal functions (sqlite3PcacheFetch, sqlite3PagerWrite, ...) callable.
@@ -37,7 +39,7 @@ else
     amal="$work/src"
 fi
 
-for h in pcache pager btree; do
+for h in pcache pager btree btree_write; do
     echo "compiling ${h}_golden ..."
     $cc -O1 -w -I"$amal" "$here/${h}_golden.c" -o "$work/${h}_golden" -lm -lpthread
 done
@@ -54,4 +56,7 @@ cp "$work/btree/"*.db "$work/btree/"*-wal "$data/btree/"
 (cd "$data/btree" && "$work/btree_golden" walk "$work/scratch2" \
     badcount.db legacy.db p1024_wal.db p4096.db p512_av.db p65536.db \
     p8192_res_incr.db) > "$data/btree.txt"
-wc -l "$data/pcache.txt" "$data/pager.txt" "$data/btree.txt"
+echo "btree_write.txt (300 scenarios) ..."
+mkdir "$work/scratch3"
+"$work/btree_write_golden" "$work/scratch3" 300 > "$data/btree_write.txt"
+wc -l "$data/pcache.txt" "$data/pager.txt" "$data/btree.txt" "$data/btree_write.txt"

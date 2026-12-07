@@ -2259,6 +2259,11 @@ impl<E: Default + Send + 'static> Pager<E> {
         self.pcache.page(id).pgno()
     }
 
+    /// The page's `PGHDR_*` flags (C reads `pDbPage->flags` directly).
+    pub fn page_flags(&self, id: PageId) -> u16 {
+        self.pcache.page(id).flags()
+    }
+
     /// `sqlite3PagerPageRefcount`
     pub fn page_ref_count(&self, id: PageId) -> i64 {
         self.pcache.page(id).ref_count()

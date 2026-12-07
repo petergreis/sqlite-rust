@@ -13,9 +13,11 @@ processes, the WAL-index shared memory, journals in memory or on disk),
 the page cache, the pager (rollback journals, crash recovery,
 savepoints) and the write-ahead log.  The Rust pager produces
 byte-identical database, journal and WAL files to C's and shares live
-databases with C SQLite processes.  The b-tree reads every kind of database file C writes (all page sizes,
-reserved bytes, auto-vacuum, WAL) with the same results as C, entry by
-entry and seek by seek; writing comes next.  There is no SQL engine yet.
+databases with C SQLite processes.  The b-tree reads and writes database files exactly as C does: after
+every operation of 300 random scripts the pages, and after every commit
+the files, are byte-identical to C's, and C SQLite's `PRAGMA
+integrity_check` passes on SQL databases the Rust b-tree builds.  There
+is no SQL engine yet.
 
 The comparison with C turned up a bug in SQLite 3.54.1's `printf.c`; it is
 fixed here, and `upstream/` has a report and patch for the SQLite

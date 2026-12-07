@@ -34,7 +34,12 @@
 //! buffer in C, so damaged files cannot cause a panic.
 
 use std::fmt;
+
+mod balance;
+mod write;
+
 use std::sync::{Arc, Mutex};
+pub use write::{BtreePayload, APPEND, AUXDELETE, SAVEPOSITION};
 
 use crate::error::{ErrorCode, Result};
 use crate::os::{FileName, OpenFlags, Vfs};
@@ -181,6 +186,13 @@ pub mod ptrmap {
 
 /// `zMagicHeader`: the first 16 bytes of every database file.
 pub const MAGIC_HEADER: &[u8; 16] = b"SQLite format 3\0";
+
+/// `sizeof(MemPage)` in C (64-bit builds).  The pager's extra space per
+/// page counts toward the cache's byte budget (a negative cache size is
+/// KiB, divided by page size plus extra), so passing C's figure rather
+/// than the size of the Rust struct keeps the number of cached pages, and
+/// with it when dirty pages spill to the file, the same as C's.
+pub const C_MEMPAGE_SIZE: usize = 136;
 
 /// `SQLITE_DEFAULT_CACHE_SIZE`
 pub const DEFAULT_CACHE_SIZE: i32 = -2000;
@@ -331,8 +343,10 @@ pub struct MemPage {
     pub child_ptr_size: u8,
     /// `max1bytePayload`
     pub max1byte_payload: u8,
-    /// `nOverflow`
-    pub n_overflow: u8,
+    /// Cells that did not fit on the page (`apOvfl`/`aiOvfl`, with
+    /// `nOverflow` their number): the index each would have, and a copy
+    /// of the cell.  Only [`balance`](Btree) clears them.
+    pub ovfl: Vec<(u16, Vec<u8>)>,
     /// `maxLocal`
     pub max_local: u16,
     /// `minLocal`
@@ -588,7 +602,7 @@ impl MemPage {
         self.decode_flags(rd(d, hdr))?;
         let bt = self.bt;
         self.mask_page = (bt.page_size - 1) as u16;
-        self.n_overflow = 0;
+        self.ovfl.clear();
         self.cell_offset = (hdr + 8 + self.child_ptr_size as usize) as u16;
         self.n_cell = get2(d, hdr + 3) as u16;
         if u32::from(self.n_cell) > (bt.page_size - 8) / 6 {
@@ -682,7 +696,7 @@ impl MemPage {
         self.n_free = i32::from((bt.usable_size as usize - first) as u16);
         let _ = self.decode_flags(flags);
         self.cell_offset = first as u16;
-        self.n_overflow = 0;
+        self.ovfl.clear();
         self.mask_page = (bt.page_size - 1) as u16;
         self.n_cell = 0;
         self.is_init = true;
@@ -832,6 +846,16 @@ struct Shared {
     n_reserve_wanted: u8,
     n_transaction: i32,
     n_page: Pgno,
+    /// `pHasContent`: pages freed in this transaction whose old content
+    /// may still be needed (they must not be fetched "no content").
+    has_content: Option<crate::bitvec::Bitvec>,
+    /// `bDoTruncate`: truncate the file to `n_page` at commit.
+    do_truncate: bool,
+    /// `pTmpSpace`: the scratch buffer new cells are built in.  It lives
+    /// as long as C's (from the first write cursor until the page size
+    /// changes), because bytes a short cell does not set keep what the
+    /// previous cell left there, and those bytes reach the file.
+    tmp_space: Option<Vec<u8>>,
 }
 
 /// `Btree` (with its `BtShared`): an open database file.
@@ -1054,13 +1078,7 @@ impl Btree {
         if vfs_flags.contains(OpenFlags::MAIN_DB) && (is_memdb || is_temp_db) {
             vfs_flags = OpenFlags((vfs_flags.0 & !OpenFlags::MAIN_DB.0) | OpenFlags::TEMP_DB.0);
         }
-        let mut pager = Pager::open(
-            vfs,
-            filename,
-            std::mem::size_of::<MemPage>(),
-            flags,
-            vfs_flags,
-        )?;
+        let mut pager = Pager::open(vfs, filename, C_MEMPAGE_SIZE, flags, vfs_flags)?;
         pager.set_mmap_limit(db.mmap_size);
         let hdr = pager.read_file_header(100)?;
         let mut sh = Shared {
@@ -1075,6 +1093,9 @@ impl Btree {
             n_reserve_wanted: 0,
             n_transaction: 0,
             n_page: 0,
+            has_content: None,
+            do_truncate: false,
+            tmp_space: None,
         };
         if sh.pager.is_readonly() {
             sh.bts_flags |= bts::READ_ONLY;
@@ -1346,6 +1367,7 @@ impl Btree {
                 self.sh.params.usable_size = usable_size;
                 self.sh.params.page_size = page_size;
                 self.sh.bts_flags |= bts::PAGESIZE_FIXED;
+                self.sh.tmp_space = None;
                 let mut ps = page_size;
                 let rc = self
                     .sh
@@ -1471,6 +1493,7 @@ impl Btree {
 
     /// `btreeEndTransaction`
     fn end_transaction(&mut self) {
+        self.sh.do_truncate = false;
         if self.in_trans > trans::NONE && self.db.other_readers {
             self.in_trans = trans::READ;
         } else {
@@ -1499,6 +1522,7 @@ impl Btree {
             }
             self.i_b_data_version = self.i_b_data_version.wrapping_sub(1);
             self.sh.in_transaction = trans::READ;
+            self.sh.has_content = None;
         }
         self.end_transaction();
         Ok(())
@@ -1586,6 +1610,7 @@ impl Btree {
                 self.sh.release_page_one(p1);
             }
             self.sh.in_transaction = trans::READ;
+            self.sh.has_content = None;
         }
         self.end_transaction();
         rc
@@ -1662,6 +1687,11 @@ impl Btree {
         if wr_flag != 0 {
             cur.cur_flags |= btcf::WRITE_FLAG;
             cur.cur_pager_flags = 0;
+            if self.sh.tmp_space.is_none() {
+                // allocateTempSpace (C zeroes the first 8 bytes of the
+                // allocation, 4 before and 4 after `pTmpSpace`).
+                self.sh.tmp_space = Some(vec![0u8; self.sh.params.page_size as usize]);
+            }
         } else {
             cur.cur_pager_flags = pager::GET_READONLY;
         }
