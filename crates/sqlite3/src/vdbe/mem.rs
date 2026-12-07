@@ -121,6 +121,9 @@ pub struct Mem {
 pub enum MemObject {
     /// `sqlite3VdbeMemSetRowSet`: the register is a `RowSet`.
     RowSet(crate::rowset::RowSet),
+    /// `sqlite3VdbeFrameMemDel`'s blob: the registers of a trigger
+    /// sub-program between its runs (see `vdbe::frame`).
+    Frame(Vec<Mem>),
 }
 
 impl Default for Mem {

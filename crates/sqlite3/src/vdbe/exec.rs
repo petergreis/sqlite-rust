@@ -16,6 +16,7 @@ use super::cursor::{
     btree, column, cursor_restore, finish_moveto, BtSrc, ColumnArgs, ColumnErr, CurKind, EphBtree,
     VdbeCursor, CACHE_STALE,
 };
+use super::frame::{take_frame_registers, Frame};
 use super::halt::{SAVEPOINT_BEGIN, SAVEPOINT_RELEASE, SAVEPOINT_ROLLBACK};
 use super::mem::{aff, flags as mf, mem_compare, Mem, MemObject};
 use super::mem::{int_float_compare, real_to_i64};
@@ -369,7 +370,19 @@ impl Vdbe {
                             pc = next;
                             continue;
                         }
-                        // (Trigger frames: step 3c.)
+                        if p1 == 0 && !self.frames.is_empty() {
+                            // Return from the sub-program to its caller.
+                            let frame = self.frames.pop().expect("a frame");
+                            db.set_changes(self.n_change);
+                            let mut pcx = self.frame_restore(frame, db);
+                            if p2 == i32::from(oe::IGNORE) {
+                                // RAISE(IGNORE): go on at the P2 of the
+                                // calling OP_Program.
+                                pcx = (self.ops[pcx].p2 - 1) as usize;
+                            }
+                            pc = pcx + 1;
+                            continue;
+                        }
                         self.rc = ErrorCode(p1);
                         self.error_action = p2 as u8;
                         if p1 != 0 {
@@ -763,8 +776,15 @@ impl Vdbe {
                             out.i = !v;
                         }
                     }
+                    op::ONCE if !self.frames.is_empty() => {
+                        let f = self.frames.last_mut().expect("a frame");
+                        if f.once[pc / 8] & (1 << (pc & 7)) != 0 {
+                            next = to_p2;
+                        } else {
+                            f.once[pc / 8] |= 1 << (pc & 7);
+                        }
+                    }
                     op::ONCE => {
-                        // (Trigger frames keep their own flags: step 3c.)
                         let first = self.ops[0].p1;
                         if first == p1 {
                             next = to_p2;
@@ -849,11 +869,17 @@ impl Vdbe {
                         mem[p3 as usize] = rec;
                     }
                     op::MEM_MAX => {
-                        // (The outermost frame's register: step 3c.)
-                        mem[p1 as usize].integerify();
+                        // P1 is a register of the statement's own program,
+                        // even inside a trigger.
                         mem[p2 as usize].integerify();
-                        if mem[p1 as usize].i < mem[p2 as usize].i {
-                            mem[p1 as usize].i = mem[p2 as usize].i;
+                        let v2 = mem[p2 as usize].i;
+                        let m1 = match self.frames.first_mut() {
+                            Some(f) => &mut f.mem[p1 as usize],
+                            None => &mut self.mem[p1 as usize],
+                        };
+                        m1.integerify();
+                        if m1.i < v2 {
+                            m1.i = v2;
                         }
                     }
                     op::IF_POS => {
@@ -1595,8 +1621,12 @@ impl Vdbe {
                             }
                         }
                         if p3 != 0 {
-                            // (Inside a trigger this is the outermost frame's register: step 3c.)
-                            let m = &mut self.mem[p3 as usize];
+                            // The AUTOINCREMENT register is in the statement's
+                            // own program, even inside a trigger.
+                            let m = match self.frames.first_mut() {
+                                Some(f) => &mut f.mem[p3 as usize],
+                                None => &mut self.mem[p3 as usize],
+                            };
                             m.integerify();
                             if m.i == i64::MAX || c.use_random_rowid {
                                 break 'run Abort::Error(ErrorCode::FULL);
@@ -2245,6 +2275,74 @@ impl Vdbe {
                         // for now only this one.
                         self.expired = (p2 + 1) as u8;
                     }
+                    // ---- Trigger sub-programs and foreign keys ----
+                    op::PROGRAM => {
+                        let Some(sp) = (match &self.ops[pc].p4 {
+                            P4::SubProgram(s) => s.get(),
+                            _ => None,
+                        }) else {
+                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                        };
+                        // With P5, a trigger already running does not fire
+                        // again (recursive triggers are off).
+                        if p5 != 0 && self.frames.iter().any(|f| f.token == sp.token) {
+                            pc = next;
+                            continue;
+                        }
+                        if self.frames.len() >= db.limit(limit::TRIGGER_DEPTH) as usize {
+                            self.set_error("triggers nested too deep");
+                            break 'run Abort::Error(ErrorCode::ERROR);
+                        }
+                        let (n_csr, n_op) = (sp.n_csr(), sp.ops().len());
+                        let n_mem = (sp.n_mem() + n_csr + i32::from(n_csr == 0)) as usize;
+                        let child = take_frame_registers(&mut self.mem[p3 as usize], n_mem);
+                        let frame = Frame {
+                            ops: std::mem::replace(&mut self.ops, sp.ops().to_vec()),
+                            mem: std::mem::replace(&mut self.mem, child),
+                            cursors: std::mem::replace(
+                                &mut self.cursors,
+                                (0..n_csr).map(|_| None).collect(),
+                            ),
+                            pc,
+                            token: sp.token,
+                            last_rowid: db.last_rowid,
+                            n_change: self.n_change,
+                            n_db_change: db.n_change,
+                            once: vec![0; n_op.div_ceil(8)],
+                        };
+                        self.n_change = 0;
+                        self.frames.push(frame);
+                        if db.interrupt.is_interrupted() {
+                            break 'run Abort::Interrupt;
+                        }
+                        pc = 0;
+                        continue;
+                    }
+                    op::PARAM => {
+                        let f = self.frames.last().expect("OP_Param runs in a sub-program");
+                        let v = f.mem[(p1 + f.ops[f.pc].p1) as usize].clone();
+                        self.mem[p2 as usize] = v;
+                    }
+                    op::FK_COUNTER => {
+                        if p1 != 0 {
+                            db.n_deferred_cons += i64::from(p2);
+                        } else if db.flags & cflags::DEFER_FKS != 0 {
+                            db.n_deferred_imm_cons += i64::from(p2);
+                        } else {
+                            self.n_fk_constraint += i64::from(p2);
+                        }
+                    }
+                    op::FK_IF_ZERO => {
+                        let zero = if p1 != 0 {
+                            db.n_deferred_cons == 0 && db.n_deferred_imm_cons == 0
+                        } else {
+                            self.n_fk_constraint == 0 && db.n_deferred_imm_cons == 0
+                        };
+                        if zero {
+                            next = to_p2;
+                        }
+                    }
+
                     // ---- The sorter ----
                     op::SORTER_OPEN => {
                         self.free_cursor(p1 as usize, db);

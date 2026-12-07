@@ -9,6 +9,10 @@
 **   pmasz N                 SQLITE_CONFIG_PMASZ (once, first)
 **   scenario N ...          the settings
 **   cache N                 PRAGMA cache_size on main, if set
+**   tdepth N                SQLITE_LIMIT_TRIGGER_DEPTH, if set
+**   sub ID NMEM NCSR TOK N  a trigger program and its N instructions,
+**                           printed before "ready" for the statement that
+**                           calls it (P4 "program ID")
 **   file I HEX              each database file as it is before the run
 **   schema I COOKIE GEN FF  what the VDBE checks against for database I
 **   stmt K SQL              each statement template, prepared once, with
@@ -77,7 +81,7 @@ static unsigned char *readFile(const char *zPath, i64 *pn){
 /* ------------------------------------------------------------------ */
 static const char *azNo[] = {
   "Function", "PureFunc", "AggStep", "AggStep1", "AggFinal", "AggValue",
-  "AggInverse", "Program", "Param", "FkCounter", "FkIfZero",
+  "AggInverse",
   "ParseSchema", "LoadAnalysis", "DropTable", "DropIndex", "DropTrigger",
   "SqlExec", "JournalMode", "Vacuum", "Checkpoint", "TypeCheck",
   "VOpen", "VFilter", "VColumn", "VNext", "VUpdate",
@@ -90,10 +94,68 @@ static int opOk(const Op *pOp){
   for(i=0; azNo[i]; i++) if( strcmp(azNo[i], z)==0 ) return 0;
   switch( pOp->p4type ){
     case P4_FUNCDEF: case P4_FUNCCTX: case P4_EXPR: case P4_VTAB:
-    case P4_SUBPROGRAM: case P4_TABLEREF:
+    case P4_TABLEREF:
       return 0;
   }
   return 1;
+}
+
+/* Trigger programs: each is printed once, before the first program that
+** calls it, as "sub ID NMEM NCSR TOKEN NOP" and its instructions.  A
+** program can call itself (a trigger on the table it changes), so the
+** id is given before the body is printed. */
+static SubProgram *aSub[400];
+static int nSub = 0;
+static void *aTok[400];
+static int nTok = 0;
+static int subId(SubProgram *p){
+  int i;
+  for(i=0; i<nSub; i++) if( aSub[i]==p ) return i;
+  return -1;
+}
+static int tokId(void *t){
+  int i;
+  for(i=0; i<nTok; i++) if( aTok[i]==t ) return i;
+  aTok[nTok] = t;
+  return nTok++;
+}
+/* True if the instructions, and those of every program they call, can
+** be run by this step.  Each program is checked once (aSeen). */
+static SubProgram *aSeen[400];
+static int nSeen = 0;
+static int opsOk(VdbeOp *aOp, int nOp){
+  int i, j;
+  for(i=0; i<nOp; i++){
+    if( !opOk(&aOp[i]) ){
+      printf("skip %s\n", sqlite3OpcodeName(aOp[i].opcode));
+      return 0;
+    }
+    if( aOp[i].p4type==P4_SUBPROGRAM ){
+      SubProgram *pS = aOp[i].p4.pProgram;
+      for(j=0; j<nSeen && aSeen[j]!=pS; j++){}
+      if( j==nSeen ){
+        aSeen[nSeen++] = pS;
+        if( !opsOk(pS->aOp, pS->nOp) ) return 0;
+      }
+    }
+  }
+  return 1;
+}
+static void printOps(VdbeOp *aOp, int nOp);
+static void printSubs(VdbeOp *aOp, int nOp){
+  int i;
+  for(i=0; i<nOp; i++){
+    if( aOp[i].p4type==P4_SUBPROGRAM ){
+      SubProgram *pS = aOp[i].p4.pProgram;
+      if( subId(pS)<0 ){
+        aSub[nSub++] = pS;
+        printSubs(pS->aOp, pS->nOp);
+        printf("sub %d %d %d %d %d\n", subId(pS), pS->nMem, pS->nCsr,
+               tokId(pS->token), pS->nOp);
+        printOps(pS->aOp, pS->nOp);
+      }
+    }
+  }
 }
 
 static void printMemP4(Mem *p){
@@ -106,18 +168,22 @@ static void printMemP4(Mem *p){
 
 static int printProgram(sqlite3_stmt *pStmt){
   Vdbe *v = (Vdbe*)pStmt;
-  int i, j, nMem;
-  for(i=0; i<v->nOp; i++){
-    if( !opOk(&v->aOp[i]) ){
-      printf("skip %s\n", sqlite3OpcodeName(v->aOp[i].opcode));
-      return 0;
-    }
-  }
+  int nMem;
+  nSeen = 0;
+  if( !opsOk(v->aOp, v->nOp) ) return 0;
+  nSub = 0;
+  printSubs(v->aOp, v->nOp);
   nMem = v->nMem - v->nCursor - ((v->nCursor==0 && v->nMem>0) ? 1 : 0);
   printf("ready %d %d %d %d %d %d\n", nMem, v->nCursor, v->nVar, v->nOp,
          v->changeCntOn, v->usesStmtJournal);
-  for(i=0; i<v->nOp; i++){
-    Op *pOp = &v->aOp[i];
+  printOps(v->aOp, v->nOp);
+  return 1;
+}
+
+static void printOps(VdbeOp *aOps, int nOps){
+  int i, j;
+  for(i=0; i<nOps; i++){
+    Op *pOp = &aOps[i];
     printf("op %d %d %d %d %d", pOp->opcode, pOp->p1, pOp->p2, pOp->p3, pOp->p5);
     switch( pOp->p4type ){
       case P4_NOTUSED: printf(" none"); break;
@@ -149,11 +215,11 @@ static int printProgram(sqlite3_stmt *pStmt){
       case P4_INDEX: printf(" index %s", pOp->p4.pIdx->zName); break;
       case P4_SUBRTNSIG: printf(" sig %d ", pOp->p4.pSubrtnSig->selId);
         hexz(pOp->p4.pSubrtnSig->zAff); break;
+      case P4_SUBPROGRAM: printf(" program %d", subId(pOp->p4.pProgram)); break;
       default: printf(" unknown %d", pOp->p4type); break;
     }
     printf("\n");
   }
-  return 1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -321,6 +387,26 @@ static const Tmpl aTmpl[] = {
   { "INSERT INTO ai(s) VALUES(?1)", 3, "0" },
   { "INSERT INTO ai VALUES(?1, ?2)", 2, "10" },
   { "DELETE FROM ai WHERE id > ?1", 2, "6" },
+  /* Triggers and foreign keys. */
+  { "INSERT INTO pa(name) VALUES(?1)", 2, "2" },
+  { "INSERT INTO ch(pid, pname) VALUES(?1, ?2)", 3, "62" },
+  { "DELETE FROM pa WHERE id = ?1", 2, "6" },
+  { "UPDATE pa SET name = ?2 WHERE id = ?1", 2, "62" },
+  { "UPDATE pa SET id = ?2 WHERE id = ?1", 1, "66" },
+  { "INSERT OR REPLACE INTO pa VALUES(?1, ?2)", 1, "62" },
+  { "INSERT INTO ch2 VALUES(?1, ?2)", 2, "62" },
+  { "DELETE FROM ch2 WHERE a = ?1", 1, "6" },
+  { "UPDATE ch2 SET a = ?2 WHERE a = ?1", 1, "66" },
+  { "INSERT INTO vw VALUES(?1, ?2)", 2, "12" },
+  { "SELECT n, tag, v FROM log WHERE n > ?1", 2, "1" },
+  { "DELETE FROM log WHERE n < ?1", 1, "1" },
+  { "INSERT INTO u(x, z) VALUES(?1, ?2)", 2, "66" },
+  { "UPDATE u SET x = ?1 WHERE x = ?2", 2, "66" },
+  { "SELECT id, pid, pname FROM ch", 1, "" },
+  { "SELECT a, b FROM ch2", 1, "" },
+  /* For the opening script only. */
+  { "INSERT INTO ch2 VALUES(99, 'z')", 0, "" },
+  { "INSERT INTO ch2 VALUES(98, 'a'), (97, 'zz')", 0, "" },
   { "DELETE FROM t1 WHERE e IN (SELECT v FROM w WHERE k > ?1)", 1, "2" },
   { "DELETE FROM t2 WHERE b IN (SELECT k FROM w WHERE v < ?1)", 1, "0" },
   { "UPDATE t1 SET e = e + 1 WHERE b = ?1 OR c = ?2", 2, "20" },
@@ -395,6 +481,47 @@ static void build(sqlite3 *db, int nRow){
     sqlite3_step(p); sqlite3_reset(p);
   }
   sqlite3_finalize(p);
+  /* Triggers (with RAISE, WHEN, INSTEAD OF, and triggers that fire each
+  ** other or themselves) and foreign keys (immediate and deferred, with
+  ** CASCADE and SET NULL actions). */
+  sqlite3_exec(db,
+    "CREATE TABLE log(n INTEGER PRIMARY KEY, tag TEXT, v);"
+    "CREATE TABLE pa(id INTEGER PRIMARY KEY, name TEXT UNIQUE);"
+    "CREATE TABLE ch(id INTEGER PRIMARY KEY,"
+    "  pid INTEGER REFERENCES pa(id) ON DELETE CASCADE,"
+    "  pname TEXT REFERENCES pa(name) ON UPDATE CASCADE ON DELETE SET NULL);"
+    "CREATE TABLE ch2(a INTEGER REFERENCES pa(id) DEFERRABLE INITIALLY DEFERRED, b);"
+    "CREATE VIEW vw AS SELECT a, b FROM t1;"
+    "INSERT INTO pa VALUES(1,'a'),(2,'b'),(3,'c'),(4,'kiwi'),(5,'m');"
+    "INSERT INTO ch(pid,pname) VALUES(1,'a'),(2,'b'),(2,'c'),(5,'kiwi'),(NULL,'m');"
+    "INSERT INTO ch2 VALUES(1,'x'),(3,'y');"
+    "CREATE TRIGGER t1_ins AFTER INSERT ON t1 WHEN new.e > 40 BEGIN"
+    "  INSERT INTO log(tag, v) VALUES('t1ins', new.a); END;"
+    "CREATE TRIGGER t1_upd BEFORE UPDATE OF b ON t1 WHEN new.b = 'x' BEGIN"
+    "  SELECT RAISE(IGNORE); END;"
+    "CREATE TRIGGER t1_del AFTER DELETE ON t1 WHEN old.e < 3 BEGIN"
+    "  INSERT INTO log(tag, v) VALUES('t1del', old.b); END;"
+    "CREATE TRIGGER w_del AFTER DELETE ON w BEGIN"
+    "  UPDATE u SET y = y + 1 WHERE x = old.v; END;"
+    "CREATE TRIGGER u_ins BEFORE INSERT ON u WHEN new.z = 7 BEGIN"
+    "  SELECT RAISE(ABORT, 'seven'); END;"
+    "CREATE TRIGGER u_upd BEFORE UPDATE ON u WHEN new.x = 13 BEGIN"
+    "  SELECT RAISE(FAIL, 'thirteen'); END;"
+    "CREATE TRIGGER log_ins AFTER INSERT ON log WHEN new.tag = 't1ins' BEGIN"
+    "  INSERT INTO log(tag, v) VALUES('again', 0);"
+    "  INSERT INTO ai(s) VALUES(new.v); END;"
+    "CREATE TRIGGER log_rec AFTER INSERT ON log WHEN new.tag = 'again' AND new.v < 12 BEGIN"
+    "  INSERT INTO log(tag, v) VALUES('again', new.v + 1); END;"
+    "CREATE TRIGGER ch2_ins BEFORE INSERT ON ch2 WHEN new.b = 'q' BEGIN"
+    "  SELECT RAISE(ROLLBACK, 'rolled back'); END;"
+    "CREATE TRIGGER ch2_abort BEFORE INSERT ON ch2 WHEN new.b = 'zz' BEGIN"
+    "  SELECT RAISE(ABORT, 'zz'); END;"
+    "CREATE TRIGGER vw_ins INSTEAD OF INSERT ON vw BEGIN"
+    "  INSERT INTO log(tag, v) VALUES('vw', new.b); END;"
+    "CREATE TRIGGER pa_upd AFTER UPDATE ON pa BEGIN"
+    "  INSERT INTO log(tag, v) VALUES('pa', new.name); END;"
+    "CREATE TRIGGER ch_ins AFTER INSERT ON ch BEGIN"
+    "  INSERT INTO ai(s) VALUES(new.pname); END;", 0, 0, 0);
 }
 
 static void hashFiles(const char *zDir){
@@ -431,7 +558,7 @@ static int sameProgram(sqlite3_stmt *pA, sqlite3_stmt *pB){
 
 /* Each scenario starts with these statements (savepoint nesting and
 ** release, AUTOINCREMENT after deleting the newest rows).  A leading '+'
-** holds the statement part-way through. */
+** holds the statement part-way through; "-" releases the held statement. */
 static const char *azScript[] = {
   "BEGIN", "SAVEPOINT s1", "INSERT INTO w VALUES(?1, ?2)", "RELEASE s1",
   "SAVEPOINT s1", "INSERT INTO t1(b,c,d,e) VALUES(?1,?2,?3,?4)",
@@ -447,6 +574,18 @@ static const char *azScript[] = {
   "INSERT INTO ai(s) VALUES(?1)", "INSERT INTO ai(s) VALUES(?1)",
   "DELETE FROM ai WHERE id > 3", "INSERT INTO ai(s) VALUES(?1)",
   "SELECT id, s FROM ai WHERE id > ?1",
+  /* A deferred foreign key: violated at COMMIT, then mended in a
+  ** savepoint that is rolled back. */
+  "-", "ROLLBACK", "BEGIN", "INSERT INTO ch2 VALUES(?1, ?2)", "COMMIT", "ROLLBACK",
+  "BEGIN", "SAVEPOINT s1", "INSERT INTO ch2 VALUES(?1, ?2)", "ROLLBACK TO s1",
+  "RELEASE s1", "COMMIT",
+  "INSERT INTO t1 VALUES(?1,?2,?3,?4,?5,?6)", "DELETE FROM pa WHERE id = ?1",
+  /* A violation from before a savepoint survives ROLLBACK TO; one made by
+  ** a statement that fails is undone with the statement. */
+  "-", "ROLLBACK", "BEGIN", "INSERT INTO ch2 VALUES(99, 'z')", "SAVEPOINT s1",
+  "ROLLBACK TO s1",
+  "RELEASE s1", "COMMIT", "ROLLBACK",
+  "BEGIN", "INSERT INTO ch2 VALUES(98, 'a'), (97, 'zz')", "COMMIT",
 };
 #define NSCRIPT (int)(sizeof(azScript)/sizeof(azScript[0]))
 
@@ -572,6 +711,13 @@ static void scenario(const char *zDir, int iScen){
     free(a);
   }
   sqlite3_open(zMain, &db);
+  sqlite3_exec(db, "PRAGMA foreign_keys=ON", 0, 0, 0);
+  if( iScen%4==3 ){
+    /* Triggers may fire themselves; nesting is limited to 8. */
+    sqlite3_exec(db, "PRAGMA recursive_triggers=ON", 0, 0, 0);
+    sqlite3_limit(db, SQLITE_LIMIT_TRIGGER_DEPTH, 8);
+    printf("tdepth 8\n");
+  }
   if( iScen & 1 ){
     /* A sorter memory threshold of a page or two, so sorts spill. */
     sqlite3_exec(db, "PRAGMA cache_size=-1", 0, 0, 0);
@@ -604,6 +750,10 @@ static void scenario(const char *zDir, int iScen){
     int r = rndN(nW), j, rc, nVar, x = rndN(16);
     sqlite3_stmt *p;
     for(k=0; r>=aTmpl[k].w; k++) r -= aTmpl[k].w;
+    if( i<NSCRIPT && azScript[i][0]=='-' ){
+      if( iHeld>=0 ) releaseHeld(db, apStmt);
+      continue;
+    }
     if( i<NSCRIPT ){
       const char *z = azScript[i];
       x = z[0]=='+' ? 0 : 15;

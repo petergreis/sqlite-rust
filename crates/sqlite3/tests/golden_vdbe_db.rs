@@ -4,6 +4,7 @@
 //! `tools/golden/vdbe_db_golden.c` builds a database and an attached one
 //! with SQL, prints both files, prepares about 100 statement templates
 //! (queries over tables and indexes, joins, DISTINCT, IN subqueries,
+//! tables with triggers and foreign keys,
 //! inserts, upserts, updates, deletes, RETURNING, the transfer
 //! optimisation, overflow rows, BEGIN/COMMIT/ROLLBACK, savepoints, pragmas)
 //! and prints their programs, then makes 300 executions with random bound
@@ -30,9 +31,10 @@ use sqlite3::connection::{Connection, Db};
 use sqlite3::os::{FileName, OpenFlags};
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::mem::{flags as mf, CollSeq, Mem};
-use sqlite3::vdbe::program::{SchemaObject, SubrtnSig};
+use sqlite3::vdbe::program::{SchemaObject, SubProgram, SubRef, SubrtnSig};
 use sqlite3::vdbe::record::KeyInfo;
 use sqlite3::vdbe::{Op, ReadyParams, Step, Vdbe, P4};
+use std::collections::HashMap;
 
 fn unhex(s: &str) -> Vec<u8> {
     if s == "-" || s == "N" {
@@ -70,7 +72,7 @@ fn coll(name: &str, enc: Encoding) -> Option<Arc<CollSeq>> {
     }
 }
 
-fn parse_op(f: &[&str], enc: Encoding) -> Op {
+fn parse_op(f: &[&str], enc: Encoding, subs: &HashMap<i32, Arc<SubProgram>>) -> Op {
     let n = |i: usize| f[i].parse::<i32>().unwrap();
     let p4 = match f[6] {
         "none" => P4::NotUsed,
@@ -122,6 +124,7 @@ fn parse_op(f: &[&str], enc: Encoding) -> Op {
             i_addr: 0,
             reg_return: 0,
         })),
+        "program" => P4::SubProgram(SubRef::new(&subs[&n(7)])),
         x => panic!("p4 {x}"),
     };
     Op {
@@ -175,6 +178,8 @@ fn pm(m: &Mem, out: &mut String) {
 /// A prepared template: what `sqlite3_prepare` would make again.
 struct Template {
     ops: Vec<Op>,
+    /// The trigger programs the statement owns.
+    programs: Vec<Arc<SubProgram>>,
     params: ReadyParams,
     change_cnt_on: bool,
 }
@@ -183,6 +188,9 @@ impl Template {
     fn prepare(&self) -> Vdbe {
         let mut v = Vdbe::new();
         v.ops = self.ops.clone();
+        for p in &self.programs {
+            v.link_sub_program(p.clone());
+        }
         v.change_cnt_on = self.change_cnt_on;
         v.make_ready(self.params);
         v
@@ -377,6 +385,8 @@ fn vdbe_database_programs_match_c() {
     // The statement left part-way through, with its bound values.
     let mut held: Option<(usize, Vec<Mem>)> = None;
     let mut pma_pages = sqlite3::connection::SORTER_PMASZ;
+    // The trigger programs of the statement being read, by id.
+    let mut subs: HashMap<i32, Arc<SubProgram>> = HashMap::new();
     let echo = |out: &mut String, l: &str| {
         out.push_str(l);
         out.push('\n');
@@ -420,8 +430,39 @@ fn vdbe_database_programs_match_c() {
                     ];
                 }
             }
+            "sub" => {
+                // The statement's trigger programs: make them all first
+                // (they can call each other and themselves), then read
+                // each body.
+                if subs.is_empty() {
+                    let mut j = i - 1;
+                    while lines[j].starts_with("sub ") {
+                        let g: Vec<&str> = lines[j].split(' ').collect();
+                        let (id, tok): (i32, usize) =
+                            (g[1].parse().unwrap(), g[4].parse().unwrap());
+                        subs.insert(id, Arc::new(SubProgram::new(tok + 1)));
+                        j += 1 + g[5].parse::<usize>().unwrap();
+                    }
+                }
+                echo(&mut out, l);
+                let n = |k: usize| f[k].parse::<i32>().unwrap();
+                let mut ops = Vec::new();
+                for _ in 0..n(5) {
+                    let o: Vec<&str> = lines[i].split(' ').collect();
+                    ops.push(parse_op(&o, db.enc, &subs));
+                    echo(&mut out, lines[i]);
+                    i += 1;
+                }
+                subs[&n(1)].set_body(ops, n(2), n(3));
+            }
+            "tdepth" => {
+                // sqlite3_limit(SQLITE_LIMIT_TRIGGER_DEPTH)
+                echo(&mut out, l);
+                db.limits[sqlite3::connection::limit::TRIGGER_DEPTH] = f[1].parse().unwrap();
+            }
             "stmt" | "skip" | "prepare" => {
                 echo(&mut out, l);
+                subs.clear();
                 if f[0] == "stmt" {
                     templates.push(None);
                     stmts.push(None);
@@ -433,7 +474,7 @@ fn vdbe_database_programs_match_c() {
                 let mut ops = Vec::new();
                 for _ in 0..n(4) {
                     let o: Vec<&str> = lines[i].split(' ').collect();
-                    ops.push(parse_op(&o, db.enc));
+                    ops.push(parse_op(&o, db.enc, &subs));
                     echo(&mut out, lines[i]);
                     i += 1;
                 }
@@ -446,6 +487,7 @@ fn vdbe_database_programs_match_c() {
                 };
                 let t = Template {
                     ops,
+                    programs: std::mem::take(&mut subs).into_values().collect(),
                     params,
                     change_cnt_on: n(5) != 0,
                 };

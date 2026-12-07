@@ -110,16 +110,84 @@ pub struct SchemaObject {
 }
 
 /// A trigger program (`SubProgram`), run by `OP_Program`.
+///
+/// A trigger that changes its own table (or a table whose triggers change
+/// it back) calls its own program: C makes the `SubProgram` before coding
+/// its body, which may refer to it.  So the body is set once after the
+/// program is made, the statement owns its programs
+/// ([`Vdbe::link_sub_program`], C's `pProgram` list) and `P4_SUBPROGRAM`
+/// operands refer to them weakly ([`SubRef`]), which leaves no reference
+/// cycles.
 #[derive(Debug)]
 pub struct SubProgram {
+    /// `token`: identifies the trigger, for recursive-trigger checks.
+    pub token: usize,
+    body: std::sync::OnceLock<SubBody>,
+}
+
+/// The body of a [`SubProgram`].
+#[derive(Debug)]
+pub struct SubBody {
     /// `aOp`
     pub ops: Vec<Op>,
     /// `nMem`: registers the program needs.
     pub n_mem: i32,
     /// `nCsr`: cursors the program needs.
     pub n_csr: i32,
-    /// `token`: identifies the trigger, for recursive-trigger checks.
-    pub token: usize,
+}
+
+impl SubProgram {
+    /// A program whose body is set later with [`set_body`](Self::set_body).
+    pub fn new(token: usize) -> SubProgram {
+        SubProgram {
+            token,
+            body: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// A program with its body.
+    pub fn with_body(ops: Vec<Op>, n_mem: i32, n_csr: i32, token: usize) -> SubProgram {
+        let p = SubProgram::new(token);
+        p.set_body(ops, n_mem, n_csr);
+        p
+    }
+
+    /// Set the body (once; later calls are ignored).
+    pub fn set_body(&self, ops: Vec<Op>, n_mem: i32, n_csr: i32) {
+        let _ = self.body.set(SubBody { ops, n_mem, n_csr });
+    }
+
+    /// `aOp` (empty until the body is set).
+    pub fn ops(&self) -> &[Op] {
+        self.body.get().map_or(&[], |b| b.ops.as_slice())
+    }
+
+    /// `nMem`
+    pub fn n_mem(&self) -> i32 {
+        self.body.get().map_or(0, |b| b.n_mem)
+    }
+
+    /// `nCsr`
+    pub fn n_csr(&self) -> i32 {
+        self.body.get().map_or(0, |b| b.n_csr)
+    }
+}
+
+/// A `P4_SUBPROGRAM` operand: a weak reference to a program the statement
+/// owns.
+#[derive(Debug, Clone)]
+pub struct SubRef(std::sync::Weak<SubProgram>);
+
+impl SubRef {
+    /// A reference to `p`.
+    pub fn new(p: &Arc<SubProgram>) -> SubRef {
+        SubRef(Arc::downgrade(p))
+    }
+
+    /// The program, while its statement holds it.
+    pub fn get(&self) -> Option<Arc<SubProgram>> {
+        self.0.upgrade()
+    }
 }
 
 /// The fourth operand of an instruction (C's `p4` union and `p4type`).
@@ -145,7 +213,7 @@ pub enum P4 {
     /// `P4_INTARRAY`: the elements (C keeps the count in element 0).
     IntArray(Vec<u32>),
     /// `P4_SUBPROGRAM`
-    SubProgram(Arc<SubProgram>),
+    SubProgram(SubRef),
     /// `P4_SUBRTNSIG`
     SubrtnSig(Box<SubrtnSig>),
     /// `P4_TABLE`
@@ -337,6 +405,10 @@ pub struct Vdbe {
     pub ephemerals: Vec<Option<super::cursor::EphBtree>>,
     /// The sorters of sorter cursors (`CurKind::Sorter`).
     pub sorters: Vec<Option<super::sort::Sorter>>,
+    /// `pProgram`: the trigger programs the statement owns.
+    pub programs: Vec<Arc<SubProgram>>,
+    /// `pFrame` (innermost last): the running trigger sub-programs.
+    pub frames: Vec<super::frame::Frame>,
     /// `changeCntOn`: count changes into `sqlite3_changes()`.
     pub change_cnt_on: bool,
     /// `nStmtDefCons`: deferred constraints when the statement
@@ -401,6 +473,8 @@ impl Vdbe {
             cursors: Vec::new(),
             ephemerals: Vec::new(),
             sorters: Vec::new(),
+            frames: Vec::new(),
+            programs: Vec::new(),
             change_cnt_on: false,
             n_stmt_def_cons: 0,
             n_stmt_def_imm_cons: 0,
@@ -441,6 +515,14 @@ impl Vdbe {
         let i = self.add_op3(opcode, p1, p2, p3);
         self.ops[i as usize].p4 = P4::Int32(p4);
         i
+    }
+
+    /// `sqlite3VdbeLinkSubProgram`: the statement takes ownership of a
+    /// trigger program its instructions refer to.
+    pub fn link_sub_program(&mut self, p: Arc<SubProgram>) {
+        if !self.programs.iter().any(|q| Arc::ptr_eq(q, &p)) {
+            self.programs.push(p);
+        }
     }
 
     /// `sqlite3VdbeAddOp4`: append an instruction with a P4 operand.
@@ -1129,7 +1211,7 @@ impl Lister {
     /// instructions.  `None` at the end.
     pub fn next_opcode(&mut self, main: &[Op], eqp: bool) -> Option<(usize, i32)> {
         let mut n_row: i64 =
-            main.len() as i64 + self.subs.iter().map(|s| s.ops.len() as i64).sum::<i64>();
+            main.len() as i64 + self.subs.iter().map(|s| s.ops().len() as i64).sum::<i64>();
         loop {
             let mut i = self.pc as i64;
             self.pc += 1;
@@ -1140,8 +1222,8 @@ impl Lister {
             if i >= main.len() as i64 {
                 i -= main.len() as i64;
                 let mut j = 0;
-                while i >= self.subs[j].ops.len() as i64 {
-                    i -= self.subs[j].ops.len() as i64;
+                while i >= self.subs[j].ops().len() as i64 {
+                    i -= self.subs[j].ops().len() as i64;
                     j += 1;
                 }
                 prog = j + 1;
@@ -1149,12 +1231,12 @@ impl Lister {
             let o = if prog == 0 {
                 &main[i as usize]
             } else {
-                &self.subs[prog - 1].ops[i as usize]
+                &self.subs[prog - 1].ops()[i as usize]
             };
             let (opcode, is_sub) = (
                 o.opcode,
                 if let P4::SubProgram(sp) = &o.p4 {
-                    Some(sp.clone())
+                    sp.get()
                 } else {
                     None
                 },
@@ -1162,7 +1244,7 @@ impl Lister {
             if self.list_subprogs {
                 if let Some(sp) = is_sub {
                     if !self.subs.iter().any(|s| Arc::ptr_eq(s, &sp)) {
-                        n_row += sp.ops.len() as i64;
+                        n_row += sp.ops().len() as i64;
                         self.subs.push(sp);
                     }
                 }
@@ -1179,7 +1261,7 @@ impl Lister {
         let o = if prog == 0 {
             &main[i as usize]
         } else {
-            &self.subs[prog - 1].ops[i as usize]
+            &self.subs[prog - 1].ops()[i as usize]
         };
         let p4 = display_p4(o);
         if self.mode == 2 {

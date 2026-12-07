@@ -15,7 +15,9 @@ use sqlite3::vdbe::mem::{CollSeq, Mem};
 use sqlite3::vdbe::opcodes::{
     op, opcode_name, opcode_property, opcode_synopsis, MX_JUMP_OPCODE, N_OPCODE,
 };
-use sqlite3::vdbe::program::{print_op, FuncDef, Load, OpTemplate, SubProgram, SubrtnSig, P4};
+use sqlite3::vdbe::program::{
+    print_op, FuncDef, Load, OpTemplate, SubProgram, SubRef, SubrtnSig, P4,
+};
 use sqlite3::vdbe::record::KeyInfo;
 use sqlite3::vdbe::{ListRow, Lister, Vdbe};
 
@@ -111,7 +113,10 @@ fn parse_p4(f: &[&str], pools: &Pools) -> (P4, usize) {
                 2 + n,
             )
         }
-        "sub" => (P4::SubProgram(pools.subs[int(f[1]) as usize].clone()), 2),
+        "sub" => (
+            P4::SubProgram(SubRef::new(&pools.subs[int(f[1]) as usize])),
+            2,
+        ),
         "sig" => {
             let s = SubrtnSig {
                 sel_id: int(f[1]),
@@ -270,8 +275,15 @@ fn replay(v: &mut Vdbe, f: &[&str], pools: &Pools) -> Option<i64> {
         }
         "program" => {
             let sp = pools.subs[n(4) as usize].clone();
-            v.add_op4(op::PROGRAM, n(1), n(2), n(3), P4::SubProgram(sp))
-                .into()
+            v.link_sub_program(sp.clone());
+            v.add_op4(
+                op::PROGRAM,
+                n(1),
+                n(2),
+                n(3),
+                P4::SubProgram(SubRef::new(&sp)),
+            )
+            .into()
         }
         x => panic!("unknown call {x}"),
     };
@@ -384,12 +396,12 @@ fn vdbe_programs_match_c() {
                 let (ops, n_max) = v.take_op_array(0);
                 let flags = i32::from(v.read_only) * 2 + i32::from(v.is_reader);
                 writeln!(out, "endsub {} {n_max} {flags}", ops.len()).unwrap();
-                pools.subs.push(Arc::new(SubProgram {
+                pools.subs.push(Arc::new(SubProgram::with_body(
                     ops,
-                    n_mem: 0,
-                    n_csr: 0,
-                    token: pools.subs.len() + 1,
-                }));
+                    0,
+                    0,
+                    pools.subs.len() + 1,
+                )));
             }
             "resolve2" => {
                 let n_max = v.resolve_p2_values(int(f[1]));

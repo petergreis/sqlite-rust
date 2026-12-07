@@ -762,6 +762,8 @@ pub struct CursorId(u32);
 
 /// `BtCursor`
 struct BtCursor {
+    /// When the cursor was opened: C's cursor list has the newest first.
+    seq: u64,
     e_state: u8,
     cur_flags: u8,
     cur_pager_flags: u32,
@@ -870,6 +872,8 @@ struct Shared {
 pub struct Btree {
     sh: Shared,
     cursors: Vec<Option<BtCursor>>,
+    /// The sequence number of the next cursor opened.
+    next_cursor_seq: u64,
     /// `Btree.inTrans`
     in_trans: u8,
     /// `iBDataVersion`
@@ -1136,6 +1140,7 @@ impl Btree {
         Ok(Btree {
             sh,
             cursors: Vec::new(),
+            next_cursor_seq: 0,
             in_trans: trans::NONE,
             i_b_data_version: 0,
             has_incrblob_cur: false,
@@ -1149,10 +1154,8 @@ impl Btree {
     /// Open cursors are closed too.
     pub fn close(mut self) -> Result<()> {
         let _ = self.rollback(ErrorCode::OK, false);
-        for i in 0..self.cursors.len() {
-            if self.cursors[i].is_some() {
-                self.close_cursor(CursorId(i as u32));
-            }
+        for i in self.cursor_list() {
+            self.close_cursor(CursorId(i as u32));
         }
         let ckpt = !self.db.no_ckpt_on_close;
         let Btree { sh, .. } = self;
@@ -1546,7 +1549,7 @@ impl Btree {
     /// `sqlite3BtreeTripAllCursors`
     pub fn trip_all_cursors(&mut self, err: ErrorCode, write_only: bool) -> Result<()> {
         let mut rc = Ok(());
-        for i in 0..self.cursors.len() {
+        for i in self.cursor_list() {
             let Some(cur) = self.cursors[i].as_mut() else {
                 continue;
             };
@@ -1568,11 +1571,26 @@ impl Btree {
         rc
     }
 
+    /// The open cursors in C's list order (`pBt->pCursor`: the most
+    /// recently opened first).
+    fn cursor_list(&self) -> Vec<usize> {
+        let mut v: Vec<(u64, usize)> = self
+            .cursors
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.as_ref().map(|c| (c.seq, i)))
+            .collect();
+        v.sort_unstable_by_key(|x| std::cmp::Reverse(x.0));
+        v.into_iter().map(|(_, i)| i).collect()
+    }
+
     /// `saveAllCursors`: save the position of every cursor on b-tree
     /// `root` (all b-trees if 0), except `except`.
     pub fn save_all_cursors(&mut self, root: Pgno, except: Option<CursorId>) -> Result<()> {
-        for (i, slot) in self.cursors.iter_mut().enumerate() {
-            let Some(cur) = slot.as_mut() else { continue };
+        for i in self.cursor_list() {
+            let Some(cur) = self.cursors[i].as_mut() else {
+                continue;
+            };
             if Some(CursorId(i as u32)) != except && (root == 0 || cur.pgno_root == root) {
                 if cur.e_state == VALID || cur.e_state == SKIPNEXT {
                     save_cursor_position(&mut self.sh, cur)?;
@@ -1675,6 +1693,7 @@ impl Btree {
             }
         }
         let mut cur = BtCursor {
+            seq: 0,
             e_state: INVALID,
             cur_flags: 0,
             cur_pager_flags: 0,
@@ -1710,9 +1729,12 @@ impl Btree {
         } else {
             cur.cur_pager_flags = pager::GET_READONLY;
         }
-        // New cursors go to the front of C's list; reusing the lowest
-        // free slot keeps handles small.  List order matters only to
-        // `saveAllCursors`, which saves all matching cursors either way.
+        // New cursors go to the front of C's list (`seq`); reusing the
+        // lowest free slot keeps handles small.  The list order is the
+        // order in which saveAllCursors and tripping release pages, which
+        // decides the order of the cache's dirty list.
+        cur.seq = self.next_cursor_seq;
+        self.next_cursor_seq += 1;
         let slot = match self.cursors.iter().position(Option::is_none) {
             Some(i) => {
                 self.cursors[i] = Some(cur);

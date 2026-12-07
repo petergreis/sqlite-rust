@@ -62,6 +62,7 @@ impl Vdbe {
 
     /// `closeAllCursors`: close every cursor and release the registers.
     pub fn close_all_cursors(&mut self, db: &mut Connection) {
+        self.unwind_frames(db);
         for i in 0..self.cursors.len() {
             self.free_cursor(i, db);
         }
