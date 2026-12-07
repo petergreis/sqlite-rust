@@ -725,6 +725,9 @@ fn page_reinit(page: &mut Page<MemPage>) {
 /// A search key for an index b-tree: C's `UnpackedRecord` together with
 /// the `RecordCompare` function chosen for it.  The VDBE supplies these.
 pub trait UnpackedKey {
+    /// Called once at the start of each index seek
+    /// (`sqlite3VdbeFindCompare`, which picks the comparison to use).
+    fn begin_search(&mut self) {}
     /// `xRecordCompare(nKey, pKey, pIdxKey)`: compare the record `key`
     /// from the b-tree with this key.  Negative if `key` is smaller,
     /// positive if larger; zero gives the key's `default_rc`.
@@ -2535,6 +2538,7 @@ fn cursor_on_last_page(sh: &Shared, cur: &BtCursor) -> bool {
 
 /// `sqlite3BtreeIndexMoveto`
 fn index_moveto(sh: &mut Shared, cur: &mut BtCursor, key: &mut dyn UnpackedKey) -> Result<i32> {
+    key.begin_search();
     key.clear_err();
     let mut bypass = false;
     if cur.e_state == VALID && sh.mem(cur.cur_page()).leaf && cursor_on_last_page(sh, cur) {

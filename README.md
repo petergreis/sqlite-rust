@@ -3,7 +3,7 @@
 An idiomatic Rust port of SQLite 3.54.1, in progress.  The C source it is
 ported from is in `../sqlite-src-3540100`.
 
-**Status: phases 1 to 4 of 8 complete.**  Ported and checked against the C code
+**Status: phases 1 to 4 of 8 complete; Phase 5 (VDBE) under way.**  Ported and checked against the C code
 so far: number parsing and formatting, varints, UTF-8/16, SQLite's
 `printf`, the symbol hash table, the bitvec, the rowset, status counters,
 memory accounting and heap limits, mutexes, worker threads, the PRNG, the

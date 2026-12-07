@@ -338,12 +338,45 @@ closing a `BTREE_SINGLE` b-tree with its last cursor, the
 without it), and `sqlite3BtreeSchema` (the connection layer keeps its
 schema itself).
 
-### Phase 5: VDBE
+### Phase 5: VDBE (in progress)
 
 `vdbe.c` (9573), `vdbeaux.c` (5771), `vdbemem.c` (2280), `vdbeapi.c`
 (2746), `vdbeblob.c` (534), `vdbesort.c` (2947), `vdbetrace.c` (192),
 `vdbevtab.c` (446).  Opcode numbering is generated (`tool/mkopcodeh.tcl`).
 `EXPLAIN` output must match.
+
+The phase is done in four steps: (1) values and records, (2) programs:
+opcodes, program structure and `EXPLAIN`, (3) the interpreter, (4) the
+sorter, blob handles and the statement API.
+
+| C source | Rust | Status | Notes |
+|---|---|---|---|
+| `vdbemem.c`, `vdbeInt.h`: values | `vdbe/mem.rs` | ✅ | `Mem` with C's `MEM_*` flags; setting values (BOM handling for UTF-16 text), encoding changes, `Stringify` (`%!.*g`), the integer, real and boolean values, `Numerify`, `Integerify`, `Realify`, `IntegerAffinity`, `Cast`, `sqlite3ValueApplyAffinity` and `applyNumericAffinity`/`applyAffinity` from `vdbe.c`, `sqlite3_value_numeric_type` and `computeNumericType`, `sqlite3ValueText`, `sqlite3MemCompare` and the BINARY, NOCASE and RTRIM collations. |
+| `vdbeaux.c`: records | `vdbe/record.rs` | ✅ | Serial types, `sqlite3VdbeSerialGet`, record building as `OP_MakeRecord` does it (affinity, the `file_format` 4 integer constants, header sizes over 126 bytes, a trailing zero-blob left unexpanded), `KeyInfo`, `sqlite3VdbeRecordUnpack`, `sqlite3VdbeRecordCompare` with every fast path `sqlite3VdbeFindCompare` picks, `sqlite3VdbeIdxRowid`; `UnpackedRecord` is the b-tree's index search key. |
+| `vdbe.c`, `vdbeaux.c`: opcodes, programs, `EXPLAIN` | | ⬜ | Step 2. |
+| `vdbe.c`: the interpreter | | ⬜ | Step 3. |
+| `vdbesort.c`, `vdbeblob.c`, `vdbeapi.c`, `vdbetrace.c`, `vdbevtab.c` | | ⬜ | Step 4. |
+
+Checks for step 1:
+
+* `golden_vdbe_mem` (`tools/golden/vdbe_mem_golden.c`, 43,809 lines):
+  177 values (integers and reals at every boundary, numeric-looking text in
+  all three encodings, byte-order marks, lone surrogates, odd-length
+  UTF-16, blobs and zero-blobs) through every conversion, cast and
+  affinity; 6,267 value comparisons under each collation; 360 rows inserted
+  by SQL into a table with every column affinity in each encoding, whose
+  stored records Rust must rebuild byte for byte; 70-column records whose
+  headers cross the two-byte boundary; and 26,000 record comparisons under
+  24 collation and sort-order mixes, with both the general comparison and
+  the fast path.  Everything matches.
+* `vdbe_index_interop`: C (Python's `sqlite3`) builds an index on
+  `(a COLLATE NOCASE, b DESC)` in each encoding; the Rust b-tree scans it in
+  the order Python computes and makes 9,000 `SeekGE`/`SeekGT`-style seeks
+  with `UnpackedRecord` keys, each landing on the predicted entry.
+* Planted bugs: 29 of 31 caught.  The two survivors are equivalent: the
+  field-count threshold for choosing a fast comparison (the general one gives
+  the same answers), and `res >= 0` in the string fast path where `res == 0`
+  was already handled.
 
 ### Phase 6: SQL compiler
 
@@ -448,6 +481,16 @@ the reason, at the top of the generated file.
   * Super-journal checksums sum the name's bytes as signed `char`, as C
     does on x86 and Apple platforms (on ARM Linux C's `char` is unsigned;
     names are ASCII paths in practice, where both agree).
+* VDBE values (`Mem`):
+  * The integer, real and zero-blob length are separate fields instead of
+    a union.  Values are the same; only the stale contents of the union's
+    other members (never read by C when the flags say otherwise) differ.
+  * Comparisons return -1, 0 or 1 where C sometimes returns a raw
+    `memcmp` difference; every caller in C only looks at the sign.
+  * `sqlite3ValueText` cannot fail for lack of memory, so it never returns
+    NULL for a non-NULL value.
+  * `sqlite3VdbeSerialType` is not ported: C keeps it only "for historical
+    reference" (`#if 0`); `OP_MakeRecord` has its own copy, which is.
 * **Upstream bugs** found by the comparison are fixed in the port (below).
 
 ## Upstream bugs found

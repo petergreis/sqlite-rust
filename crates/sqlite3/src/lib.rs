@@ -51,6 +51,7 @@ pub mod status;
 pub mod threads;
 pub mod utf;
 pub mod util;
+pub mod vdbe;
 pub mod wal;
 
 /// The SQLite version this port tracks (`SQLITE_VERSION`).
