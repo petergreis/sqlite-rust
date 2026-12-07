@@ -189,6 +189,13 @@ impl Mem {
         }
     }
 
+    /// A register as `sqlite3VdbeMakeReady` leaves it (`MEM_Undefined`).
+    pub fn undefined() -> Mem {
+        let mut m = Mem::null();
+        m.flags = mf::UNDEFINED;
+        m
+    }
+
     /// `sqlite3VdbeMemSetInt64`
     pub fn from_int(v: i64) -> Mem {
         let mut m = Mem::null();
@@ -459,8 +466,18 @@ impl Mem {
         self.real_value() != 0.0
     }
 
-    /// `MemSetTypeFlag`
-    fn set_type_flag(&mut self, f: u16) {
+    /// `sqlite3VdbeBooleanValue` with C's integer `ifNull`: 1 or 0 for a
+    /// value, `if_null` for NULL (`OP_And` and `OP_Or` pass 2).
+    pub fn boolean_value_or(&self, if_null: i32) -> i32 {
+        if self.flags & mf::NULL != 0 && self.flags & (mf::INT | mf::INT_REAL) == 0 {
+            return if_null;
+        }
+        i32::from(self.boolean_value(false))
+    }
+
+    /// `MemSetTypeFlag`: replace the type bits (and `MEM_Zero`) with `f`,
+    /// keeping the others.
+    pub fn set_type_flag(&mut self, f: u16) {
         self.flags = (self.flags & !(mf::TYPE_MASK | mf::ZERO)) | f;
     }
 

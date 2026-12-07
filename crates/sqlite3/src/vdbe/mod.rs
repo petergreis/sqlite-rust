@@ -5,11 +5,13 @@
 //! table; and programs ([`Vdbe`]): building, patching and `EXPLAIN`
 //! listings.
 
+pub mod exec;
 pub mod mem;
 pub mod opcodes;
 pub mod program;
 pub mod record;
 
+pub use exec::{ReadyParams, Step};
 pub use mem::{mem_compare, CollSeq, Mem};
 pub use program::{display_comment, display_p4, ListRow, Lister, Op, Vdbe, P4};
 pub use record::{make_record, KeyInfo, SharedKeyInfo, UnpackedRecord};

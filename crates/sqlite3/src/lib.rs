@@ -35,6 +35,7 @@
 
 pub mod bitvec;
 pub mod btree;
+pub mod connection;
 pub mod error;
 pub mod hash;
 pub mod log;

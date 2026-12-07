@@ -23,6 +23,7 @@ use super::opcodes::{
     op, opcode_name, opcode_property, opcode_synopsis, MX_JUMP_OPCODE, OPFLG_JUMP,
 };
 use super::record::{KeyInfo, KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC};
+use crate::error::ErrorCode;
 use crate::printf::{snprintf, Arg, StrAccum};
 
 /// `P4_*`: the C codes of the P4 kinds, as [`P4::type_code`] reports them.
@@ -270,6 +271,61 @@ pub struct Vdbe {
     pub is_reader: bool,
     /// `btreeMask`: the attached databases the program uses.
     pub btree_mask: u32,
+
+    // ---- Running (vdbeaux.c, vdbe.c) ----
+    /// `eVdbeState`
+    pub state: State,
+    /// `pc`: the next instruction (-1 before the first step).
+    pub pc: i32,
+    /// `rc`: the result of the last step.
+    pub rc: ErrorCode,
+    /// `aMem`: the registers (`nMem` of them).
+    pub mem: Vec<Mem>,
+    /// `aVar`: the bound parameters.
+    pub vars: Vec<Mem>,
+    /// `nCursor`
+    pub n_cursor: i32,
+    /// `zErrMsg`
+    pub err_msg: Option<Vec<u8>>,
+    /// `pResultRow`: the first register and the number of columns of the
+    /// row `OP_ResultRow` made available.
+    pub result_row: Option<(usize, usize)>,
+    /// `nChange`: rows changed by this statement.
+    pub n_change: i64,
+    /// `errorAction`: `OE_*` for an error.
+    pub error_action: u8,
+    /// `minWriteFileFormat`
+    pub min_write_file_format: u8,
+    /// `cacheCtr`: changes whenever cursors may have moved.
+    pub cache_ctr: u32,
+    /// `iStatement`: the statement-transaction level, 0 for none.
+    pub i_statement: i32,
+    /// `nFkConstraint`: immediate foreign-key violations.
+    pub n_fk_constraint: i64,
+    /// `aCounter`: `SQLITE_STMTSTATUS_*` counters.
+    pub counters: [u32; 9],
+    /// `Vdbe.explain`: 1 while running as `EXPLAIN`, 2 as
+    /// `EXPLAIN QUERY PLAN`.
+    pub list_mode: u8,
+    /// `nResColumn`
+    pub n_res_column: u16,
+    /// `usesStmtJournal`
+    pub uses_stmt_journal: bool,
+    /// `expired`: 1 to re-prepare, 2 to re-prepare after the run.
+    pub expired: u8,
+}
+
+/// `VDBE_*_STATE`: where a statement is in its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    /// `VDBE_INIT_STATE`: being built.
+    Init,
+    /// `VDBE_READY_STATE`: ready to run.
+    Ready,
+    /// `VDBE_RUN_STATE`: running.
+    Run,
+    /// `VDBE_HALT_STATE`: finished, not yet reset.
+    Halt,
 }
 
 impl Default for Vdbe {
@@ -292,6 +348,25 @@ impl Vdbe {
             read_only: false,
             is_reader: false,
             btree_mask: 0,
+            state: State::Init,
+            pc: -1,
+            rc: ErrorCode::OK,
+            mem: Vec::new(),
+            vars: Vec::new(),
+            n_cursor: 0,
+            err_msg: None,
+            result_row: None,
+            n_change: 0,
+            error_action: 0,
+            min_write_file_format: 255,
+            cache_ctr: 1,
+            i_statement: 0,
+            n_fk_constraint: 0,
+            counters: [0; 9],
+            list_mode: 0,
+            n_res_column: 0,
+            uses_stmt_journal: false,
+            expired: 0,
         };
         v.add_op2(op::INIT, 0, 1);
         v
