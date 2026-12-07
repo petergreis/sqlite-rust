@@ -50,7 +50,7 @@ crates/sqlite3/             the library (no unsafe)
   tests/pager_interop.rs    pager/WAL sharing real databases with C SQLite
   tests/data/               golden data (generated)
 tools/golden/               harnesses that produce tests/data from the C code
-tools/codegen/              generates parse/token.rs, parse/keywords.rs, error.rs
+tools/codegen/              generates parse/token.rs, parse/keywords.rs, error.rs, vdbe/opcodes.rs
 tools/tcl2rust/             converts TCL test files into Rust test tables
 upstream/                   report and patch for the SQLite bug found
 PORTING.md                  roadmap and status
@@ -77,8 +77,8 @@ SQLite source tree:
 
 ```
 tools/golden/run.sh  ../sqlite-src-3540100   # tests/data/*.txt
-tools/golden/run_amalgamation.sh ../sqlite-src-3540100   # pcache.txt, pager.txt
-tools/codegen/run.sh ../sqlite-src-3540100   # src/parse/token.rs, keywords.rs, src/error.rs
+tools/golden/run_amalgamation.sh ../sqlite-src-3540100   # pcache, pager, btree*, vdbe_*.txt
+tools/codegen/run.sh ../sqlite-src-3540100   # src/parse/token.rs, keywords.rs, src/error.rs, src/vdbe/opcodes.rs
 cd tools/tcl2rust && python3 printf_test.py \
     ../../../sqlite-src-3540100/test/printf.test \
     ../../crates/sqlite3/tests/generated/printf_cases.rs

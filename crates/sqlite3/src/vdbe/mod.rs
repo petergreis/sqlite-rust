@@ -1,10 +1,15 @@
 //! The virtual machine that runs SQL statements (`vdbe*.c`).
 //!
-//! Step 1 of Phase 5: values (`Mem`) with their conversions, affinity and
-//! comparison, and the record format.
+//! So far (Phase 5, steps 1 and 2): values ([`Mem`]) with their
+//! conversions, affinity and comparison; the record format; the opcode
+//! table; and programs ([`Vdbe`]): building, patching and `EXPLAIN`
+//! listings.
 
 pub mod mem;
+pub mod opcodes;
+pub mod program;
 pub mod record;
 
 pub use mem::{mem_compare, CollSeq, Mem};
+pub use program::{display_comment, display_p4, ListRow, Lister, Op, Vdbe, P4};
 pub use record::{make_record, KeyInfo, SharedKeyInfo, UnpackedRecord};
