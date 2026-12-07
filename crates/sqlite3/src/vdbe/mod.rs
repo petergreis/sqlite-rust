@@ -12,6 +12,7 @@ pub mod mem;
 pub mod opcodes;
 pub mod program;
 pub mod record;
+pub mod sort;
 
 pub use exec::{ReadyParams, Step};
 pub use mem::{mem_compare, CollSeq, Mem};

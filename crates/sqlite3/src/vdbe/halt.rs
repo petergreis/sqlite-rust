@@ -29,6 +29,13 @@ impl Vdbe {
         let Some(c) = self.cursors.get_mut(i).and_then(Option::take) else {
             return;
         };
+        if let CurKind::Sorter(k) = c.kind {
+            // sqlite3VdbeSorterClose
+            if let Some(s) = self.sorters[k].take() {
+                db.n_spill += s.n_spill;
+            }
+            return;
+        }
         if let CurKind::Btree { src, cur } = c.kind {
             match src {
                 BtSrc::Db(d) => {

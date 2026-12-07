@@ -45,6 +45,8 @@ pub enum CurKind {
     },
     /// `CURTYPE_PSEUDO`: the record is in register `seek_result`.
     Pseudo,
+    /// `CURTYPE_SORTER`: sorter `k` of the statement (`Vdbe::sorters`).
+    Sorter(usize),
 }
 
 /// An ephemeral b-tree and the number of cursors on it.
@@ -159,7 +161,7 @@ impl VdbeCursor {
     pub fn bt_cursor(&self) -> Option<(BtSrc, CursorId)> {
         match self.kind {
             CurKind::Btree { src, cur } => Some((src, cur)),
-            CurKind::Pseudo => None,
+            CurKind::Pseudo | CurKind::Sorter(_) => None,
         }
     }
 }

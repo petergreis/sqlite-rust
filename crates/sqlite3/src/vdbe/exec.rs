@@ -17,12 +17,13 @@ use super::cursor::{
     VdbeCursor, CACHE_STALE,
 };
 use super::halt::{SAVEPOINT_BEGIN, SAVEPOINT_RELEASE, SAVEPOINT_ROLLBACK};
-use super::mem::{aff, flags as mf, mem_compare, Mem};
+use super::mem::{aff, flags as mf, mem_compare, Mem, MemObject};
 use super::mem::{int_float_compare, real_to_i64};
 use super::opcodes::op;
 use super::program::{State, Vdbe, P4};
 use super::record::{idx_rowid, SharedKeyInfo, UnpackedRecord};
 use super::record::{make_record, KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC};
+use super::sort::{Sorter, SorterConfig};
 use crate::btree::{self as btree_c, meta, Btree, BtreePayload};
 use crate::connection::{flags as cflags, Savepoint, DBFLAG_SCHEMA_CHANGE};
 use crate::connection::{limit, Connection};
@@ -83,6 +84,8 @@ pub const NULLEQ: u16 = 0x80;
 pub const AFF_MASK: u16 = 0x47;
 /// `OPFLAG_PERMUTE`: `OP_Compare` uses the preceding `OP_Permutation`.
 pub const OPFLAG_PERMUTE: u16 = 0x01;
+/// `SQLITE_STMTSTATUS_SORT`
+pub const STMTSTATUS_SORT: usize = 2;
 /// `SQLITE_STMTSTATUS_VM_STEP`
 pub const STMTSTATUS_VM_STEP: usize = 4;
 /// `SQLITE_STMTSTATUS_FILTER_MISS`
@@ -1804,9 +1807,22 @@ impl Vdbe {
                             next = to_p2;
                         }
                     }
-                    op::REWIND => {
-                        // (Sorter cursors: step 3c.)
+                    op::SORTER_SORT | op::SORT | op::REWIND => {
+                        if opcode != op::REWIND {
+                            self.counters[STMTSTATUS_SORT] =
+                                self.counters[STMTSTATUS_SORT].wrapping_add(1);
+                        }
                         let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        if let CurKind::Sorter(k) = c.kind {
+                            let empty =
+                                tri!('run, self.sorters[k].as_mut().expect("open").rewind());
+                            c.null_row = empty;
+                            if p2 > 0 && empty {
+                                next = to_p2;
+                            }
+                            pc = next;
+                            continue;
+                        }
                         c.seek_op = op::REWIND;
                         let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
                         let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
@@ -2027,8 +2043,12 @@ impl Vdbe {
                         tri!('run, r);
                     }
                     op::RESET_SORTER => {
-                        // (Sorter cursors: step 3c.)
                         let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        if let CurKind::Sorter(k) = c.kind {
+                            self.sorters[k].as_mut().expect("open").reset();
+                            pc = next;
+                            continue;
+                        }
                         let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
                         tri!('run, btree(&mut db.dbs, &mut self.ephemerals, src).clear_table_of_cursor(bc));
                     }
@@ -2225,6 +2245,128 @@ impl Vdbe {
                         // for now only this one.
                         self.expired = (p2 + 1) as u8;
                     }
+                    // ---- The sorter ----
+                    op::SORTER_OPEN => {
+                        self.free_cursor(p1 as usize, db);
+                        let ki = match &self.ops[pc].p4 {
+                            P4::KeyInfo(k) => k.clone(),
+                            _ => break 'run Abort::Error(ErrorCode::INTERNAL),
+                        };
+                        let page_size = db.dbs[0].bt.as_ref().map_or(4096, Btree::page_size);
+                        let cfg = SorterConfig {
+                            page_size,
+                            cache_size: db.dbs[0].cache_size,
+                            pma_pages: db.sorter_pma_pages,
+                            temp_in_memory: false,
+                        };
+                        let sorter = Sorter::new(db.vfs.clone(), ki.clone(), p3 as u16, cfg);
+                        let slot = match self.sorters.iter().position(Option::is_none) {
+                            Some(k) => k,
+                            None => {
+                                self.sorters.push(None);
+                                self.sorters.len() - 1
+                            }
+                        };
+                        self.sorters[slot] = Some(sorter);
+                        let mut c = VdbeCursor::new(CurKind::Sorter(slot), p2 as usize);
+                        c.key_info = Some(ki);
+                        self.cursors[p1 as usize] = Some(c);
+                    }
+                    op::SORTER_INSERT => {
+                        self.mem[p2 as usize].expand_blob();
+                        let c = self.cursors[p1 as usize].as_ref().expect("cursor");
+                        let CurKind::Sorter(k) = c.kind else {
+                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                        };
+                        tri!('run, self.sorters[k].as_mut().expect("open").write(&self.mem[p2 as usize].z));
+                    }
+                    op::SORTER_NEXT => {
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let CurKind::Sorter(k) = c.kind else {
+                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                        };
+                        let done = tri!('run, self.sorters[k].as_mut().expect("open").advance());
+                        c.cache_status = CACHE_STALE;
+                        if done {
+                            c.null_row = true;
+                        } else {
+                            c.null_row = false;
+                            let n = p5 as usize;
+                            if n < self.counters.len() {
+                                self.counters[n] = self.counters[n].wrapping_add(1);
+                            }
+                            next = to_p2;
+                        }
+                        if db.interrupt.is_interrupted() {
+                            break 'run Abort::Interrupt;
+                        }
+                    }
+                    op::SORTER_DATA => {
+                        let c = self.cursors[p1 as usize].as_ref().expect("cursor");
+                        let CurKind::Sorter(k) = c.kind else {
+                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                        };
+                        let m = Mem::from_blob(self.sorters[k].as_ref().expect("open").rowkey());
+                        let enc = self.mem[p2 as usize].enc;
+                        self.mem[p2 as usize] = m;
+                        self.mem[p2 as usize].enc = enc;
+                        if let Some(pc3) = self.cursors[p3 as usize].as_mut() {
+                            pc3.cache_status = CACHE_STALE;
+                        }
+                    }
+                    op::SORTER_COMPARE => {
+                        let c = self.cursors[p1 as usize].as_ref().expect("cursor");
+                        let CurKind::Sorter(k) = c.kind else {
+                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                        };
+                        let n_key_col = match self.ops[pc].p4 {
+                            P4::Int32(n) => n as u16,
+                            _ => 0,
+                        };
+                        let res = self.sorters[k]
+                            .as_mut()
+                            .expect("open")
+                            .compare(&self.mem[p3 as usize].z, n_key_col);
+                        if res != 0 {
+                            next = to_p2;
+                        }
+                    }
+
+                    // ---- RowSets ----
+                    op::ROW_SET_ADD => {
+                        let v = self.mem[p2 as usize].i;
+                        rowset_of(&mut self.mem[p1 as usize]).insert(v);
+                    }
+                    op::ROW_SET_READ => {
+                        let m = &mut self.mem[p1 as usize];
+                        let val = match m.obj.as_deref_mut() {
+                            Some(MemObject::RowSet(r)) if m.flags & mf::BLOB != 0 => r.next_rowid(),
+                            _ => None,
+                        };
+                        match val {
+                            None => {
+                                m.set_null();
+                                next = to_p2;
+                            }
+                            Some(v) => self.mem[p3 as usize].set_int(v),
+                        }
+                        if db.interrupt.is_interrupted() {
+                            break 'run Abort::Interrupt;
+                        }
+                    }
+                    op::ROW_SET_TEST => {
+                        let i_set = match self.ops[pc].p4 {
+                            P4::Int32(n) => n,
+                            _ => 0,
+                        };
+                        let v = self.mem[p3 as usize].i;
+                        let r = rowset_of(&mut self.mem[p1 as usize]);
+                        if i_set != 0 && r.test(i_set, v) {
+                            next = to_p2;
+                        } else if i_set >= 0 {
+                            r.insert(v);
+                        }
+                    }
                     op::FK_CHECK => {
                         let rc = self.check_fk_immediate();
                         if rc != ErrorCode::OK {
@@ -2299,6 +2441,22 @@ impl Vdbe {
         self.counters[STMTSTATUS_VM_STEP] =
             self.counters[STMTSTATUS_VM_STEP].wrapping_add(n_vm_step as u32);
         ErrorCode::ERROR
+    }
+}
+
+/// The `RowSet` in register `m`, made empty first if the register holds
+/// something else (`sqlite3VdbeMemSetRowSet`).
+fn rowset_of(m: &mut Mem) -> &mut crate::rowset::RowSet {
+    let is_rowset =
+        m.flags & mf::BLOB != 0 && matches!(m.obj.as_deref(), Some(MemObject::RowSet(_)));
+    if !is_rowset {
+        *m = Mem::null();
+        m.flags = mf::BLOB | mf::DYN;
+        m.obj = Some(Box::new(MemObject::RowSet(crate::rowset::RowSet::new())));
+    }
+    match m.obj.as_deref_mut() {
+        Some(MemObject::RowSet(r)) => r,
+        _ => unreachable!("set above"),
     }
 }
 

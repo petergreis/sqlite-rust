@@ -111,6 +111,16 @@ pub struct Mem {
     pub enc: Encoding,
     /// `eSubtype`
     pub e_subtype: u8,
+    /// An object a register holds (C: a blob or `MEM_Agg`/`MEM_Frame`
+    /// value pointing at it, with a destructor).
+    pub obj: Option<Box<MemObject>>,
+}
+
+/// An object held by a register.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MemObject {
+    /// `sqlite3VdbeMemSetRowSet`: the register is a `RowSet`.
+    RowSet(crate::rowset::RowSet),
 }
 
 impl Default for Mem {
@@ -186,6 +196,7 @@ impl Mem {
             z: Vec::new(),
             enc: Encoding::Utf8,
             e_subtype: 0,
+            obj: None,
         }
     }
 
@@ -241,6 +252,7 @@ impl Mem {
     /// `sqlite3VdbeMemSetNull`
     pub fn set_null(&mut self) {
         self.flags = mf::NULL;
+        self.obj = None;
     }
 
     /// `sqlite3VdbeMemSetInt64`

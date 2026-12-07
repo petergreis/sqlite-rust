@@ -335,6 +335,8 @@ pub struct Vdbe {
     /// The ephemeral b-trees of `OP_OpenEphemeral` (C keeps each in its
     /// cursor, shared with `OP_OpenDup` copies).
     pub ephemerals: Vec<Option<super::cursor::EphBtree>>,
+    /// The sorters of sorter cursors (`CurKind::Sorter`).
+    pub sorters: Vec<Option<super::sort::Sorter>>,
     /// `changeCntOn`: count changes into `sqlite3_changes()`.
     pub change_cnt_on: bool,
     /// `nStmtDefCons`: deferred constraints when the statement
@@ -398,6 +400,7 @@ impl Vdbe {
             expired: 0,
             cursors: Vec::new(),
             ephemerals: Vec::new(),
+            sorters: Vec::new(),
             change_cnt_on: false,
             n_stmt_def_cons: 0,
             n_stmt_def_imm_cons: 0,

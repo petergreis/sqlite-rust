@@ -10,7 +10,8 @@
 //! values, printing the rows or error, the statement counters, the change
 //! counters, the autocommit state and, outside a transaction, a hash of
 //! each database file.  Some statements are held part-way through
-//! (`hold`, `more`, `release`) while others run.  This test writes the
+//! (`hold`, `more`, `release`) while others run, and some scenarios make
+//! sorts spill to temporary files.  This test writes the
 //! same files, opens them with the port's b-tree, loads the programs into
 //! [`Vdbe`]s, makes the same executions and must print the same, so the
 //! files stay byte for byte the same as C's.
@@ -192,7 +193,12 @@ fn open(path: &Path) -> Btree {
     let mut bt = Btree::open(
         sqlite3::os::vfs_find(None).unwrap(),
         Some(&FileName::new(path.as_os_str().as_bytes())),
-        DbConfig::default(),
+        // C's connections have SQLITE_CacheSpill on by default, so a full
+        // page cache spills dirty pages to the file mid-transaction.
+        DbConfig {
+            pager_flags: sqlite3::pager::pager_flags::CACHESPILL,
+            ..DbConfig::default()
+        },
         0,
         OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MAIN_DB,
     )
@@ -222,17 +228,41 @@ fn step_once(
     vals: &[Mem],
     db: &mut Connection,
     out: &mut String,
+    mut count: Option<&mut RowCount>,
 ) -> bool {
     let mut tries = 0;
     loop {
         let v = slot.as_mut().unwrap();
-        match v.step(db) {
-            Ok(Step::Row) => {
-                out.push_str("row");
-                for m in v.row() {
-                    pm(m, out);
+        let r = v.step(db);
+        if !matches!(r, Ok(Step::Row)) {
+            if let Some(c) = count.as_deref() {
+                if c.n > MAXROW {
+                    writeln!(out, "rows {} {:016x}", c.n - MAXROW, c.hash).unwrap();
                 }
-                out.push('\n');
+            }
+        }
+        match r {
+            Ok(Step::Row) => {
+                let mut line = String::from("row");
+                for m in v.row() {
+                    pm(m, &mut line);
+                }
+                line.push('\n');
+                match count.as_deref_mut() {
+                    Some(c) if c.n >= MAXROW => {
+                        if c.n == MAXROW {
+                            c.hash = 0xcbf2_9ce4_8422_2325;
+                        }
+                        for b in line.bytes() {
+                            c.hash ^= u64::from(b);
+                            c.hash = c.hash.wrapping_mul(0x0100_0000_01b3);
+                        }
+                    }
+                    _ => out.push_str(&line),
+                }
+                if let Some(c) = count.as_deref_mut() {
+                    c.n += 1;
+                }
                 return true;
             }
             Ok(Step::Done) => {
@@ -265,6 +295,17 @@ fn step_once(
             }
         }
     }
+}
+
+/// After this many rows of an execution, C prints only how many more there
+/// were and a hash of their lines.
+const MAXROW: usize = 40;
+
+/// Rows of the current execution (`nRow`, `rowHash` in the C harness).
+#[derive(Default)]
+struct RowCount {
+    n: usize,
+    hash: u64,
 }
 
 /// `sqlite3_stmt_status` of the counters C prints, resetting them.
@@ -310,7 +351,7 @@ fn skip_c(lines: &[&str], i: &mut usize, released: bool) {
     let mut released = released;
     while *i < lines.len() {
         match lines[*i].split(' ').next() {
-            Some("row" | "done" | "error" | "state" | "hash" | "status") => {}
+            Some("row" | "rows" | "done" | "error" | "state" | "hash" | "status") => {}
             Some("release") if released => released = false,
             _ => break,
         }
@@ -335,6 +376,7 @@ fn vdbe_database_programs_match_c() {
     let mut n_exec = 0usize;
     // The statement left part-way through, with its bound values.
     let mut held: Option<(usize, Vec<Mem>)> = None;
+    let mut pma_pages = sqlite3::connection::SORTER_PMASZ;
     let echo = |out: &mut String, l: &str| {
         out.push_str(l);
         out.push('\n');
@@ -349,7 +391,20 @@ fn vdbe_database_programs_match_c() {
                 assert!(held.is_none());
                 drop(std::mem::take(&mut stmts));
                 db = Connection::new(Encoding::from_code(f[2].parse().unwrap()).unwrap());
+                db.sorter_pma_pages = pma_pages;
                 templates.clear();
+            }
+            "pmasz" => {
+                // SQLITE_CONFIG_PMASZ
+                echo(&mut out, l);
+                pma_pages = f[1].parse().unwrap();
+            }
+            "cache" => {
+                // PRAGMA cache_size on main
+                echo(&mut out, l);
+                let n: i32 = f[1].parse().unwrap();
+                db.dbs[0].cache_size = n;
+                db.dbs[0].bt.as_mut().unwrap().set_cache_size(n);
             }
             "file" => {
                 echo(&mut out, l);
@@ -427,14 +482,15 @@ fn vdbe_database_programs_match_c() {
                     // Leave the statement part-way through while others run.
                     held = Some((k, vals));
                     let (_, vals) = held.as_ref().unwrap();
-                    let ended = !step_once(&mut stmts[k], t, vals, &mut db, &mut out);
+                    let ended = !step_once(&mut stmts[k], t, vals, &mut db, &mut out, None);
                     if ended {
                         release(&mut held, &mut stmts, &mut db, &mut out);
                     }
                     skip_c(&lines, &mut i, ended);
                     continue;
                 }
-                while step_once(&mut stmts[k], t, &vals, &mut db, &mut out) {}
+                let mut count = RowCount::default();
+                while step_once(&mut stmts[k], t, &vals, &mut db, &mut out, Some(&mut count)) {}
                 let v = stmts[k].as_mut().unwrap();
                 status(v, &mut out);
                 v.reset(&mut db);
@@ -487,7 +543,7 @@ fn vdbe_database_programs_match_c() {
                 let (k, vals) = held.as_ref().expect("a held statement");
                 let k = *k;
                 let t = templates[k].as_ref().unwrap();
-                let ended = !step_once(&mut stmts[k], t, vals, &mut db, &mut out);
+                let ended = !step_once(&mut stmts[k], t, vals, &mut db, &mut out, None);
                 if ended {
                     release(&mut held, &mut stmts, &mut db, &mut out);
                 }

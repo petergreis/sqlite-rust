@@ -6,7 +6,9 @@
 ** For each scenario C builds a database with SQL (and attaches a second
 ** one), then prints:
 **
+**   pmasz N                 SQLITE_CONFIG_PMASZ (once, first)
 **   scenario N ...          the settings
+**   cache N                 PRAGMA cache_size on main, if set
 **   file I HEX              each database file as it is before the run
 **   schema I COOKIE GEN FF  what the VDBE checks against for database I
 **   stmt K SQL              each statement template, prepared once, with
@@ -14,7 +16,8 @@
 **                           (or "skip OPNAME" if step 3b cannot run it)
 **   reprepare K             statement K had expired: prepared again
 **   exec K VALUES           one execution with these bound values, then
-**   row ... / done / error  its rows and result
+**   row ... / done / error  its rows and result (after 40 rows,
+**   rows N FNV              the number and a hash of the rest)
 **   status FS AI VM FM FH   its counters (full-scan steps, automatic-index
 **                           steps, VM steps, Bloom filter misses and hits)
 **   state CH TOTAL ROWID AC sqlite3_changes, total_changes,
@@ -28,7 +31,8 @@
 ** executions on its own connection and must print the same; the file
 ** hashes show the files are byte for byte the same.
 **
-** Built against the amalgamation (#include "sqlite3.c").
+** Built against the amalgamation (#include "sqlite3.c"
+#include <stdarg.h>).
 ** Usage: vdbe_db_golden WORKDIR > vdbe_db.txt
 */
 #include "sqlite3.c"
@@ -73,9 +77,7 @@ static unsigned char *readFile(const char *zPath, i64 *pn){
 /* ------------------------------------------------------------------ */
 static const char *azNo[] = {
   "Function", "PureFunc", "AggStep", "AggStep1", "AggFinal", "AggValue",
-  "AggInverse", "SorterOpen", "SorterInsert", "SorterSort", "SorterNext",
-  "SorterData", "SorterCompare", "Sort", "Program", "Param", "FkCounter",
-  "FkIfZero", "RowSetAdd", "RowSetRead", "RowSetTest",
+  "AggInverse", "Program", "Param", "FkCounter", "FkIfZero",
   "ParseSchema", "LoadAnalysis", "DropTable", "DropIndex", "DropTrigger",
   "SqlExec", "JournalMode", "Vacuum", "Checkpoint", "TypeCheck",
   "VOpen", "VFilter", "VColumn", "VNext", "VUpdate",
@@ -152,18 +154,6 @@ static int printProgram(sqlite3_stmt *pStmt){
     printf("\n");
   }
   return 1;
-}
-
-/* A register as OP_ResultRow left it. */
-static void printMem(Mem *p){
-  int f = p->flags & 0x0c3f;
-  printf(" [%x", f);
-  if( f & (MEM_Int|MEM_IntReal) ) printf(" i%lld", p->u.i);
-  if( f & MEM_Real ){ u64 x; memcpy(&x, &p->u.r, 8); printf(" r%016llx", x); }
-  if( f & (MEM_Str|MEM_Blob) ){ printf(" z"); hex(p->n ? (u8*)p->z : (u8*)"", p->n); }
-  if( f & MEM_Str ) printf(" e%d", p->enc);
-  if( f & MEM_Zero ) printf(" n%d", p->u.nZero);
-  printf("]");
 }
 
 /* ------------------------------------------------------------------ */
@@ -269,6 +259,20 @@ static const Tmpl aTmpl[] = {
   { "SELECT a FROM t1 WHERE c = ?1 AND e IN (?2,?3,?4)", 2, "0111" },
   { "SELECT t1.a, t2.b, u.y FROM t1 CROSS JOIN t2 CROSS JOIN u WHERE t2.a = t1.a AND u.rowid = t1.e", 2, "" },
   { "SELECT t1.a, w.v, u.y FROM t1, w, u WHERE w.k = t1.b AND u.x = w.v AND t1.a < ?1", 2, "1" },
+  /* The sorter (equal keys come out in an order that depends on its
+  ** algorithm), ORDER BY with LIMIT, RowSets. */
+  { "SELECT a, e FROM t1 ORDER BY e", 2, "" },
+  { "SELECT b, e, a FROM t1 WHERE a > ?1 ORDER BY e DESC, b", 2, "1" },
+  { "SELECT a, d FROM t1 ORDER BY d", 1, "" },
+  { "SELECT x, y, z FROM u ORDER BY y DESC", 1, "" },
+  { "SELECT k, v FROM w ORDER BY v DESC, k", 1, "" },
+  { "SELECT id, data FROM big ORDER BY data DESC", 1, "" },
+  { "SELECT a.a, b.e, b.b FROM t1 a, t1 b WHERE a.a < ?1 ORDER BY b.e", 2, "1" },
+  { "SELECT a.e, b.e, a.b FROM t1 a, t1 b WHERE b.a < ?1 ORDER BY 1, 2", 1, "1" },
+  { "SELECT DISTINCT e FROM t1 ORDER BY e DESC", 1, "" },
+  { "SELECT x, y FROM u ORDER BY y LIMIT ?1", 2, "1" },
+  { "SELECT a, c FROM t1 WHERE e < ?1 ORDER BY c DESC LIMIT 5 OFFSET 2", 1, "1" },
+  { "SELECT a FROM t1 WHERE b = ?1 OR c = ?2", 2, "20" },
   /* Rowid seeks with keys of every type (reals, text, NULL, blobs). */
   { "SELECT a, b FROM t1 WHERE a >= ?1 LIMIT 4", 2, "0" },
   { "SELECT a FROM t1 WHERE a < ?1 ORDER BY a DESC LIMIT 3", 2, "0" },
@@ -317,6 +321,9 @@ static const Tmpl aTmpl[] = {
   { "INSERT INTO ai(s) VALUES(?1)", 3, "0" },
   { "INSERT INTO ai VALUES(?1, ?2)", 2, "10" },
   { "DELETE FROM ai WHERE id > ?1", 2, "6" },
+  { "DELETE FROM t1 WHERE e IN (SELECT v FROM w WHERE k > ?1)", 1, "2" },
+  { "DELETE FROM t2 WHERE b IN (SELECT k FROM w WHERE v < ?1)", 1, "0" },
+  { "UPDATE t1 SET e = e + 1 WHERE b = ?1 OR c = ?2", 2, "20" },
   { "DELETE FROM ai WHERE id > 3", 0, "" },  /* the opening script's */
   /* Transactions */
   { "BEGIN", 3, "" },
@@ -446,15 +453,57 @@ static const char *azScript[] = {
 /* The statement left part-way through, or -1. */
 static int iHeld = -1;
 
-/* One sqlite3_step, printing a row, "done" or the error.  True for a row. */
-static int stepOnce(sqlite3 *db, sqlite3_stmt *p){
+/* Rows of an execution after the first MAXROW are not printed but counted
+** and hashed (FNV-1a over the lines they would have printed). */
+#define MAXROW 40
+static int nRow = 0;
+static u64 rowHash = 0;
+static char zRow[60000];
+static int nZRow = 0;
+static void rowAppend(const char *zFmt, ...){
+  va_list ap;
+  va_start(ap, zFmt);
+  nZRow += vsnprintf(&zRow[nZRow], sizeof(zRow)-nZRow, zFmt, ap);
+  va_end(ap);
+}
+static void rowHex(const unsigned char *a, int n){
+  int i;
+  if( n==0 ) rowAppend("-");
+  for(i=0; i<n; i++) rowAppend("%02x", a[i]);
+}
+
+/* One sqlite3_step, printing a row, "done" or the error.  True for a row.
+** With bCount, rows past MAXROW are counted and hashed. */
+static int stepOnce(sqlite3 *db, sqlite3_stmt *p, int bCount){
   int j, rc = sqlite3_step(p);
   if( rc==SQLITE_ROW ){
     Vdbe *v = (Vdbe*)p;
-    printf("row");
-    for(j=0; j<v->nResColumn; j++) printMem(&v->pResultRow[j]);
-    printf("\n");
+    nZRow = 0;
+    rowAppend("row");
+    for(j=0; j<v->nResColumn; j++){
+      Mem *pM = &v->pResultRow[j];
+      int f = pM->flags & 0x0c3f;
+      rowAppend(" [%x", f);
+      if( f & (MEM_Int|MEM_IntReal) ) rowAppend(" i%lld", pM->u.i);
+      if( f & MEM_Real ){ u64 x; memcpy(&x, &pM->u.r, 8); rowAppend(" r%016llx", x); }
+      if( f & (MEM_Str|MEM_Blob) ){ rowAppend(" z"); rowHex((u8*)pM->z, pM->n); }
+      if( f & MEM_Str ) rowAppend(" e%d", pM->enc);
+      if( f & MEM_Zero ) rowAppend(" n%d", pM->u.nZero);
+      rowAppend("]");
+    }
+    rowAppend("\n");
+    if( bCount && nRow>=MAXROW ){
+      int i;
+      if( nRow==MAXROW ) rowHash = 0xcbf29ce484222325ULL;
+      for(i=0; i<nZRow; i++){ rowHash ^= (u8)zRow[i]; rowHash *= 0x100000001b3ULL; }
+    }else{
+      fputs(zRow, stdout);
+    }
+    if( bCount ) nRow++;
     return 1;
+  }
+  if( bCount && nRow>MAXROW ){
+    printf("rows %d %016llx\n", nRow - MAXROW, rowHash);
   }
   if( rc==SQLITE_DONE ){
     printf("done\n");
@@ -523,6 +572,11 @@ static void scenario(const char *zDir, int iScen){
     free(a);
   }
   sqlite3_open(zMain, &db);
+  if( iScen & 1 ){
+    /* A sorter memory threshold of a page or two, so sorts spill. */
+    sqlite3_exec(db, "PRAGMA cache_size=-1", 0, 0, 0);
+    printf("cache -1\n");
+  }
   sqlite3_snprintf(sizeof(zSql), zSql, "ATTACH '%s' AS aux", zAux);
   sqlite3_exec(db, zSql, 0, 0, 0);
   for(k=0; k<NTMPL; k++){
@@ -565,7 +619,7 @@ static void scenario(const char *zDir, int iScen){
     if( iHeld>=0 && x<3 ){
       /* Step the held statement once more. */
       printf("more\n");
-      if( stepOnce(db, apStmt[iHeld]) ) continue;
+      if( stepOnce(db, apStmt[iHeld], 0) ) continue;
       releaseHeld(db, apStmt);
       continue;
     }
@@ -601,12 +655,13 @@ static void scenario(const char *zDir, int iScen){
     printf("\n");
     if( iHeld<0 && x<2 ){
       /* Leave the statement part-way through while others run. */
-      if( stepOnce(db, p) ){ iHeld = k; continue; }
+      if( stepOnce(db, p, 0) ){ iHeld = k; continue; }
       iHeld = k;
       releaseHeld(db, apStmt);
       continue;
     }
-    while( stepOnce(db, p) ){}
+    nRow = 0;
+    while( stepOnce(db, p, 1) ){}
     printStatus(p);
     sqlite3_reset(p);
     printf("state %lld %lld %lld %d\n", (i64)sqlite3_changes64(db),
@@ -628,6 +683,9 @@ static void scenario(const char *zDir, int iScen){
 int main(int argc, char **argv){
   int i;
   if( argc!=2 ){ fprintf(stderr, "usage: %s WORKDIR\n", argv[0]); return 1; }
+  /* Sorters spill after two pages of records (with a small cache). */
+  sqlite3_config(SQLITE_CONFIG_PMASZ, 2);
+  printf("pmasz 2\n");
   sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SEED, 0x5eed, 0);
   for(i=0; i<14; i++) scenario(argv[1], i);
   return 0;

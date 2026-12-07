@@ -19,7 +19,7 @@
 use std::collections::BTreeSet;
 
 /// A set of rowids (`RowSet`).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct RowSet {
     /// Values inserted since the last batch change (`pEntry`).
     pending: Vec<i64>,

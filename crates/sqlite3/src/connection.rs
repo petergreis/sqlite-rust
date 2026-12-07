@@ -90,6 +90,9 @@ pub struct Db {
     pub generation: i32,
     /// `pSchema->file_format`
     pub file_format: u8,
+    /// `pSchema->cache_size`: pages, or KiB if negative (`PRAGMA
+    /// cache_size`).  The sorter sizes its memory from the main database's.
+    pub cache_size: i32,
 }
 
 impl Db {
@@ -102,6 +105,7 @@ impl Db {
             schema_cookie: 0,
             generation: 0,
             file_format: 4,
+            cache_size: DEFAULT_CACHE_SIZE,
         }
     }
 }
@@ -178,7 +182,19 @@ pub struct Connection {
     pub n_vdbe_active: i32,
     /// `nVdbeExec`: statements inside `sqlite3VdbeExec`.
     pub n_vdbe_exec: i32,
+    /// `sqlite3GlobalConfig.szPma` (`SQLITE_CONFIG_PMASZ`): the least
+    /// memory, in pages, a sorter fills before spilling to a temporary
+    /// file.  A process-wide setting in C; here per connection until the
+    /// configuration interface arrives (Phase 7).
+    pub sorter_pma_pages: u32,
+    /// `nSpill`: bytes the sorter wrote to temporary files.
+    pub n_spill: u64,
 }
+
+/// `SQLITE_DEFAULT_CACHE_SIZE`
+pub const DEFAULT_CACHE_SIZE: i32 = -2000;
+/// `SQLITE_SORTER_PMASZ`
+pub const SORTER_PMASZ: u32 = 250;
 
 impl Default for Connection {
     fn default() -> Self {
@@ -213,6 +229,8 @@ impl Connection {
             last_rowid: 0,
             n_vdbe_active: 0,
             n_vdbe_exec: 0,
+            sorter_pma_pages: SORTER_PMASZ,
+            n_spill: 0,
         }
     }
 
