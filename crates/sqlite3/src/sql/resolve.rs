@@ -1701,7 +1701,7 @@ fn compound_order_by(p: &mut Parse, s: &mut Select, ob: &mut ExprList) -> bool {
 }
 
 /// The number of SELECTs in the compound whose right-most is `s`.
-fn compound_len(s: &Select) -> usize {
+pub fn compound_len(s: &Select) -> usize {
     let mut n = 1;
     let mut cur = s.prior.as_deref();
     while let Some(x) = cur {

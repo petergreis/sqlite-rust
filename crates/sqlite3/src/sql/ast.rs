@@ -355,6 +355,9 @@ pub struct Expr {
     pub i_column: i16,
     /// `iAgg`
     pub i_agg: i16,
+    /// `pAggInfo`: the aggregate context this node belongs to, as an index
+    /// into `Parse::agg_infos` plus one (0 for none).
+    pub agg: u16,
     /// `w.iJoin` / `w.iOfst`
     pub w: i32,
     /// `y`
@@ -380,6 +383,7 @@ impl Expr {
             i_table: 0,
             i_column: 0,
             i_agg: -1,
+            agg: 0,
             w: 0,
             y: ExprY::None,
         }

@@ -32,6 +32,10 @@
 #                                          from the test scripts parser.txt
 #                                          uses and resolve_extra.sql; same
 #                                          needs)
+#   crates/sqlite3/tests/data/code.txt     (tools/golden/code_golden.c,
+#                                          from the test scripts parser.txt
+#                                          uses and code_extra.sql; same
+#                                          needs)
 #   crates/sqlite3/tests/data/schema_files/*.db, schema_file.txt
 #                                          (tools/golden/schema_file_golden.c)
 #   crates/sqlite3/src/sql/builtins.rs     (tools/codegen/mkbuiltins.c)
@@ -146,8 +150,15 @@ if [ -n "${src:-}" ] || [ -n "${SQLITE_TESTS:-}" ]; then
     cp "$work/corpus.txt" "$work/rcorpus.txt"
     python3 "$here/resolve_extra.py" "$here/resolve_extra.sql" >> "$work/rcorpus.txt"
     "$work/resolve_golden" "$work/rcorpus.txt" "$work/scratch12" > "$data/resolve.txt"
+    echo "code.txt (the test scripts of parser.txt and code_extra.sql) ..."
+    mkdir "$work/scratch13"
+    $cc -O1 -w -I"$work/schema" -DSQLITE_DEBUG -DSQLITE_ENABLE_TREETRACE \
+        "$here/code_golden.c" -o "$work/code_golden" -lm -lpthread
+    cp "$work/corpus.txt" "$work/ccorpus.txt"
+    python3 "$here/code_extra.py" "$here/code_extra.sql" >> "$work/ccorpus.txt"
+    "$work/code_golden" "$work/ccorpus.txt" "$work/scratch13" > "$data/code.txt"
 else
-    echo "parser.txt, tree.txt, schema.txt, resolve.txt: skipped (need the source tree's test scripts)"
+    echo "parser.txt, tree.txt, schema.txt, resolve.txt, code.txt: skipped (need the source tree's test scripts)"
 fi
 echo "schema_files/*.db and schema_file.txt ..."
 mkdir -p "$work/tree" "$work/schema" "$work/scratch11" "$data/schema_files"

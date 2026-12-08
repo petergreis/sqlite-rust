@@ -352,6 +352,9 @@ pub struct Vdbe {
     pub may_abort: bool,
     /// `SQLITE_ENABLE_EXPLAIN_COMMENTS`: record comments (default on).
     pub comments: bool,
+    /// Add `OP_Explain` instructions to every program, as C's
+    /// `SQLITE_DEBUG` builds do (default off: only `EXPLAIN QUERY PLAN`).
+    pub explain_always: bool,
     /// `readOnly`: set by [`Vdbe::resolve_p2_values`].
     pub read_only: bool,
     /// `bIsReader`: set by [`Vdbe::resolve_p2_values`].
@@ -479,6 +482,7 @@ impl Vdbe {
             explain: 0,
             may_abort: false,
             comments: true,
+            explain_always: false,
             read_only: false,
             is_reader: false,
             btree_mask: 0,
@@ -657,7 +661,7 @@ impl Vdbe {
     /// `OP_Explain` with `msg`, and with `push` make it the parent of the
     /// following ones.  Returns its address, or 0 if none was added.
     pub fn explain(&mut self, push: bool, msg: impl Into<Vec<u8>>) -> i32 {
-        if self.explain != 2 {
+        if self.explain != 2 && !self.explain_always {
             return 0;
         }
         let i_this = self.current_addr();
@@ -1033,7 +1037,8 @@ pub fn display_p4(o: &Op) -> Option<Vec<u8>> {
                 &[Arg::Int(s.sel_id.into()), Arg::Str(Some(s.aff.as_bytes()))],
             );
         }
-        P4::Str(s) => z = Some(s),
+        // (C shows the string up to a NUL.)
+        P4::Str(s) => z = Some(s.split(|&c| c == 0).next().unwrap_or_default()),
         P4::Table(t) | P4::Index(t) => z = Some(t.name.as_bytes()),
         P4::NotUsed => {}
     }

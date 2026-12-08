@@ -1,0 +1,2134 @@
+//! Code for SELECT statements (`select.c`'s `sqlite3Select` and what it
+//! calls), for the queries that need no query planner: those without a
+//! FROM clause (`where.c` and the rest come with step 6).
+
+use std::sync::Arc;
+
+use crate::util::logest::log_est;
+use crate::vdbe::opcodes::op;
+use crate::vdbe::program::P4;
+use crate::vdbe::record::KEYINFO_ORDER_DESC;
+
+use super::ast::*;
+use super::codegen::{ecel, key_info_from_expr_list, JUMPIFNULL, NULLEQ};
+use super::exprcode::{expr_code, expr_code_expr_list, expr_code_move, if_false};
+use super::exprinfo::{expr_is_integer, expr_list_compare};
+use super::parse::Parse;
+
+/// `SRT_*`: where the rows of a SELECT go.
+pub mod srt {
+    #![allow(missing_docs)]
+    pub const EXISTS: u8 = 1;
+    pub const DISCARD: u8 = 2;
+    pub const DIST_FIFO: u8 = 3;
+    pub const DIST_QUEUE: u8 = 4;
+    pub const QUEUE: u8 = 5;
+    pub const FIFO: u8 = 6;
+    pub const OUTPUT: u8 = 7;
+    pub const MEM: u8 = 8;
+    pub const SET: u8 = 9;
+    pub const EPHEM_TAB: u8 = 10;
+    pub const COROUTINE: u8 = 11;
+    pub const TABLE: u8 = 12;
+    pub const UPFROM: u8 = 13;
+    /// `SRT_Union` and the like (multiSelect)
+    pub const UNION: u8 = 1;
+}
+
+/// `WHERE_DISTINCT_*`
+pub mod distinct {
+    #![allow(missing_docs)]
+    pub const NOOP: u8 = 0;
+    pub const UNIQUE: u8 = 1;
+    pub const ORDERED: u8 = 2;
+    pub const UNORDERED: u8 = 3;
+}
+
+/// `WHERE_*` flags of `sqlite3WhereBegin`.
+pub mod wf {
+    #![allow(missing_docs)]
+    pub const ORDERBY_MIN: u16 = 0x0001;
+    pub const ORDERBY_MAX: u16 = 0x0002;
+    pub const GROUPBY: u16 = 0x0040;
+    pub const DISTINCTBY: u16 = 0x0080;
+    pub const WANT_DISTINCT: u16 = 0x0100;
+    pub const SORTBYGROUP: u16 = 0x0200;
+    pub const AGG_DISTINCT: u16 = 0x0400;
+}
+
+/// Where a SELECT's rows go (`SelectDest`).
+#[derive(Debug, Clone, Default)]
+pub struct SelectDest {
+    /// `eDest`
+    pub e_dest: u8,
+    /// `iSDParm`
+    pub i_sd_parm: i32,
+    /// `iSDParm2`
+    pub i_sd_parm2: i32,
+    /// `zAffSdst`
+    pub z_aff_sdst: Option<Vec<u8>>,
+    /// `iSdst`
+    pub i_sdst: i32,
+    /// `nSdst`
+    pub n_sdst: i32,
+}
+
+impl SelectDest {
+    /// `sqlite3SelectDestInit`
+    pub fn new(e_dest: u8, i_parm: i32) -> SelectDest {
+        SelectDest {
+            e_dest,
+            i_sd_parm: i_parm,
+            ..Default::default()
+        }
+    }
+}
+
+/// `SORTFLAG_UseSorter`
+const SORTFLAG_USE_SORTER: u8 = 0x01;
+
+/// The ORDER BY state of a SELECT (`SortCtx`).
+#[derive(Debug, Default)]
+struct SortCtx {
+    /// `pOrderBy` (the SELECT's own).
+    has_order_by: bool,
+    n_ob_sat: i32,
+    i_ecursor: i32,
+    reg_return: i32,
+    label_bk_out: i32,
+    addr_sort_index: i32,
+    label_done: i32,
+    label_ob_lopt: i32,
+    sort_flags: u8,
+    /// `pDeferredRowLoad`: the row is loaded by `makeSorterRecord`.
+    deferred_row_load: Option<(i32, u8)>,
+}
+
+/// The DISTINCT state of a SELECT (`DistinctCtx`).
+#[derive(Debug, Default, Clone, Copy)]
+struct DistinctCtx {
+    is_tnct: u8,
+    e_tnct_type: u8,
+    tab_tnct: i32,
+    addr_tnct: i32,
+}
+
+/// What `sqlite3WhereBegin` decides when there are no tables.
+#[derive(Debug, Default)]
+struct WhereInfo {
+    i_break: i32,
+    n_ob_sat: i32,
+    e_distinct: u8,
+}
+
+/// `sqlite3WhereBegin` for a SELECT without a FROM clause: the constant
+/// WHERE terms jump to the end; ORDER BY is satisfied; DISTINCT is
+/// ordered.
+fn where_begin_no_tables(
+    p: &mut Parse,
+    where_: Option<&Expr>,
+    n_order_by: Option<usize>,
+    n_result: usize,
+    sel_flags: u32,
+    wctrl: u16,
+) -> WhereInfo {
+    let mut w = WhereInfo {
+        i_break: p.make_label(),
+        ..Default::default()
+    };
+    let mut wctrl = wctrl;
+    let mut n_order_by = n_order_by;
+    if let Some(n) = n_order_by {
+        w.n_ob_sat = n as i32;
+    }
+    if wctrl & wf::WANT_DISTINCT != 0 {
+        w.e_distinct = distinct::UNIQUE;
+    }
+    if sel_flags & sf::MULTI_VALUE == 0 {
+        p.explain_qp(false, "SCAN CONSTANT ROW");
+    }
+    // sqlite3WhereSplit and the constant terms.
+    if let Some(e) = where_ {
+        code_where_terms(p, e, w.i_break);
+    }
+    p.subq_columns.clear();
+    if wctrl & wf::WANT_DISTINCT != 0 && n_order_by.is_none() {
+        wctrl |= wf::DISTINCTBY;
+        n_order_by = Some(n_result);
+    }
+    // wherePathSolver with no loops: everything is in order.
+    if let Some(n) = n_order_by {
+        w.n_ob_sat = n as i32;
+        if wctrl & wf::DISTINCTBY != 0 {
+            w.e_distinct = distinct::ORDERED;
+        }
+    }
+    w
+}
+
+/// The terms of a WHERE clause as `sqlite3WhereSplit` and
+/// `sqlite3WhereExprAnalyze` leave them when there are no tables: split on
+/// AND (each without its COLLATE and likely()), and row-value equalities
+/// split into one term per field (`exprAnalyze`, which goes through the
+/// terms from the last); each coded as a jump to `dest` when false.
+fn code_where_terms(p: &mut Parse, e: &Expr, dest: i32) {
+    fn split(e: &Expr, out: &mut Vec<(Box<Expr>, bool)>) {
+        let e2 = super::expr::skip_collate_and_likely(e);
+        if e2.op == tk::AND {
+            split(e2.left.as_deref().expect("an operand"), out);
+            split(e2.right.as_deref().expect("an operand"), out);
+        } else {
+            out.push((Box::new(e2.clone()), false));
+        }
+    }
+    fn analyze(p: &mut Parse, terms: &mut Vec<(Box<Expr>, bool)>, idx: usize) {
+        let e = terms[idx].0.clone();
+        if e.op != tk::EQ && e.op != tk::IS {
+            return;
+        }
+        let (l, r) = (
+            e.left.as_deref().expect("an operand"),
+            e.right.as_deref().expect("an operand"),
+        );
+        let n = super::exprcode::expr_vector_size(l);
+        if n > 1
+            && super::exprcode::expr_vector_size(r) == n
+            && (l.op != tk::SELECT || r.op != tk::SELECT)
+        {
+            for i in 0..n {
+                let fl = super::expr::for_vector_field(p, l, i, n);
+                let fr = super::expr::for_vector_field(p, r, i, n);
+                let mut ne = super::expr::p_expr(p, e.op, Some(fl), Some(fr));
+                // transferJoinMarkings
+                ne.flags |= e.flags & (ep::OUTER_ON | ep::INNER_ON);
+                ne.w = e.w;
+                let x = super::expr::skip_collate_and_likely(&ne).clone();
+                terms.push((Box::new(x), false));
+                let k = terms.len() - 1;
+                analyze(p, terms, k);
+            }
+            terms[idx].1 = true;
+        }
+    }
+    let mut terms = Vec::new();
+    split(e, &mut terms);
+    for i in (0..terms.len()).rev() {
+        analyze(p, &mut terms, i);
+    }
+    for (t, virt) in &mut terms {
+        if !*virt {
+            if_false(p, t, dest, JUMPIFNULL);
+        }
+    }
+}
+
+use super::tk;
+
+/// Whether `s` (or a SELECT inside it) has a FROM clause or something
+/// else the code generator cannot code yet.
+pub fn needs_planner(s: &Select) -> Option<&'static str> {
+    fn ex(e: Option<&Expr>) -> Option<&'static str> {
+        let e = e?;
+        if e.has(ep::WIN_FUNC) {
+            return Some("a window function");
+        }
+        if let ExprX::Select(s) = &e.x {
+            if let Some(w) = needs_planner(s) {
+                return Some(w);
+            }
+        }
+        if e.has(ep::TOKEN_ONLY | ep::LEAF) {
+            return None;
+        }
+        ex(e.left.as_deref())
+            .or_else(|| ex(e.right.as_deref()))
+            .or_else(|| match &e.x {
+                ExprX::List(l) => li(Some(l)),
+                _ => None,
+            })
+    }
+    fn li(l: Option<&ExprList>) -> Option<&'static str> {
+        l?.a.iter().find_map(|it| ex(it.expr.as_deref()))
+    }
+    let mut cur = Some(s);
+    while let Some(x) = cur {
+        if x.src.as_ref().is_some_and(|s| !s.a.is_empty()) {
+            return Some("a FROM clause");
+        }
+        if x.win_defn.is_some() || !x.win.is_empty() {
+            return Some("a window function");
+        }
+        if let Some(w) = li(x.e_list.as_deref())
+            .or_else(|| ex(x.where_.as_deref()))
+            .or_else(|| li(x.group_by.as_deref()))
+            .or_else(|| ex(x.having.as_deref()))
+            .or_else(|| li(x.order_by.as_deref()))
+            .or_else(|| ex(x.limit.as_deref()))
+        {
+            return Some(w);
+        }
+        cur = x.prior.as_deref();
+    }
+    None
+}
+
+/// `codeOffset`
+fn code_offset(p: &mut Parse, i_offset: i32, i_continue: i32) {
+    if i_offset > 0 {
+        p.vdbe().add_op3(op::IF_POS, i_offset, i_continue, 1);
+        p.comment("OFFSET");
+    }
+}
+
+/// `computeLimitRegisters`
+fn compute_limit_registers(p: &mut Parse, s: &mut Select, i_break: i32) {
+    if s.i_limit != 0 {
+        return;
+    }
+    let Some(limit) = s.limit.as_deref_mut() else {
+        return;
+    };
+    p.n_mem += 1;
+    let i_limit = p.n_mem;
+    s.i_limit = i_limit;
+    let left = limit.left.as_deref_mut().expect("a limit");
+    if let Some(n) = expr_is_integer(left) {
+        p.vdbe().add_op2(op::INTEGER, n, i_limit);
+        p.comment("LIMIT counter");
+        if n == 0 {
+            p.vdbe().goto(i_break);
+        } else if n >= 0 && s.n_select_row > log_est(n as u64) {
+            s.n_select_row = log_est(n as u64);
+            s.sel_flags |= sf::FIXED_LIMIT;
+        }
+    } else {
+        expr_code(p, left, i_limit);
+        p.vdbe().add_op1(op::MUST_BE_INT, i_limit);
+        p.comment("LIMIT counter");
+        p.may_abort();
+        p.vdbe().add_op2(op::IF_NOT, i_limit, i_break);
+    }
+    if let Some(r) = limit.right.as_deref_mut() {
+        p.n_mem += 1;
+        let i_offset = p.n_mem;
+        s.i_offset = i_offset;
+        p.n_mem += 1;
+        expr_code(p, r, i_offset);
+        p.vdbe().add_op1(op::MUST_BE_INT, i_offset);
+        p.may_abort();
+        p.comment("OFFSET counter");
+        p.vdbe()
+            .add_op3(op::OFFSET_LIMIT, i_limit, i_offset + 1, i_offset);
+        p.comment("LIMIT+OFFSET");
+    }
+}
+
+/// `codeDistinct`
+fn code_distinct(
+    p: &mut Parse,
+    e_type: u8,
+    i_tab: i32,
+    addr_repeat: i32,
+    el: &ExprList,
+    reg_elem: i32,
+) -> i32 {
+    let n = el.a.len() as i32;
+    match e_type {
+        distinct::ORDERED => {
+            let reg_prev = p.n_mem + 1;
+            p.n_mem += n;
+            let i_jump = p.current_addr() + n;
+            for i in 0..n {
+                let c = expr_nn_coll_opt(p, el.a[i as usize].expr.as_deref().expect("a column"));
+                let v = p.vdbe();
+                if i < n - 1 {
+                    v.add_op3(op::NE, reg_elem + i, i_jump, reg_prev + i);
+                } else {
+                    v.add_op3(op::EQ, reg_elem + i, addr_repeat, reg_prev + i);
+                }
+                v.change_p4(-1, c.map_or(P4::NotUsed, P4::CollSeq));
+                v.change_p5(NULLEQ as u16);
+            }
+            p.vdbe().add_op3(op::COPY, reg_elem, reg_prev, n - 1);
+            reg_prev
+        }
+        distinct::UNIQUE => 0,
+        _ => {
+            let r1 = p.get_temp_reg();
+            let v = p.vdbe();
+            v.add_op4_int(op::FOUND, i_tab, addr_repeat, reg_elem, n);
+            v.add_op3(op::MAKE_RECORD, reg_elem, n, r1);
+            v.add_op4_int(op::IDX_INSERT, i_tab, r1, reg_elem, n);
+            v.change_p5(OPFLAG_USESEEKRESULT);
+            p.release_temp_reg(r1);
+            i_tab
+        }
+    }
+}
+
+/// `sqlite3ExprCollSeq` (which may be none), as `codeDistinct` uses it.
+fn expr_nn_coll_opt(p: &mut Parse, e: &Expr) -> Option<Arc<crate::vdbe::mem::CollSeq>> {
+    super::codegen::expr_coll(p, e)
+}
+
+/// `OPFLAG_USESEEKRESULT`
+const OPFLAG_USESEEKRESULT: u16 = 0x10;
+/// `OPFLAG_APPEND`
+const OPFLAG_APPEND: u16 = 0x08;
+/// `BTREE_UNORDERED`
+const BTREE_UNORDERED: u16 = 8;
+
+/// `fixDistinctOpenEph`
+fn fix_distinct_open_eph(p: &mut Parse, e_type: u8, i_val: i32, addr: i32) {
+    if p.n_err == 0 && (e_type == distinct::UNIQUE || e_type == distinct::ORDERED) {
+        let v = p.vdbe();
+        v.change_to_noop(addr);
+        if v.get_op(addr + 1).opcode == op::EXPLAIN {
+            v.change_to_noop(addr + 1);
+        }
+        if e_type == distinct::ORDERED {
+            let o = v.get_op(addr);
+            o.opcode = op::NULL;
+            o.p1 = 1;
+            o.p2 = i_val;
+        }
+    }
+}
+
+/// `makeSorterRecord`
+fn make_sorter_record(
+    p: &mut Parse,
+    sort: &mut SortCtx,
+    s: &mut Select,
+    reg_base: i32,
+    n_base: i32,
+) -> i32 {
+    let n_ob_sat = sort.n_ob_sat;
+    p.n_mem += 1;
+    let reg_out = p.n_mem;
+    if let Some((reg, flags)) = sort.deferred_row_load.take() {
+        expr_code_expr_list(
+            p,
+            s.e_list.as_deref_mut().expect("a result set"),
+            reg,
+            0,
+            flags,
+        );
+    }
+    p.vdbe().add_op3(
+        op::MAKE_RECORD,
+        reg_base + n_ob_sat,
+        n_base - n_ob_sat,
+        reg_out,
+    );
+    reg_out
+}
+
+/// `pushOntoSorter`
+#[allow(clippy::too_many_arguments)]
+fn push_onto_sorter(
+    p: &mut Parse,
+    sort: &mut SortCtx,
+    s: &mut Select,
+    order_by: &mut ExprList,
+    reg_data: i32,
+    reg_orig_data: i32,
+    n_data: i32,
+    n_prefix_reg: i32,
+) {
+    let b_seq = i32::from(sort.sort_flags & SORTFLAG_USE_SORTER == 0);
+    let n_expr = order_by.a.len() as i32;
+    let n_base = n_expr + b_seq + n_data;
+    let reg_base;
+    if n_prefix_reg != 0 {
+        reg_base = reg_data - n_prefix_reg;
+    } else {
+        reg_base = p.n_mem + 1;
+        p.n_mem += n_base;
+    }
+    let i_limit = if s.i_offset != 0 {
+        s.i_offset + 1
+    } else {
+        s.i_limit
+    };
+    sort.label_done = p.make_label();
+    let flags = ecel::DUP | if reg_orig_data != 0 { ecel::REF } else { 0 };
+    expr_code_expr_list(p, order_by, reg_base, reg_orig_data, flags);
+    if b_seq != 0 {
+        p.vdbe()
+            .add_op2(op::SEQUENCE, sort.i_ecursor, reg_base + n_expr);
+    }
+    if n_prefix_reg == 0 && n_data > 0 {
+        expr_code_move(p, reg_data, reg_base + n_expr + b_seq, n_data);
+    }
+    let mut reg_record = 0;
+    if sort.n_ob_sat > 0 {
+        // (A partly satisfied ORDER BY needs a query planner: step 6.)
+        p.not_yet("a partly sorted ORDER BY");
+        reg_record = make_sorter_record(p, sort, s, reg_base, n_base);
+    }
+    let mut i_skip = 0;
+    if i_limit != 0 {
+        let i_csr = sort.i_ecursor;
+        let v = p.vdbe();
+        let a = v.current_addr() + 4;
+        v.add_op2(op::IF_NOT_ZERO, i_limit, a);
+        v.add_op2(op::LAST, i_csr, 0);
+        i_skip = v.add_op4_int(
+            op::IDX_LE,
+            i_csr,
+            0,
+            reg_base + sort.n_ob_sat,
+            n_expr - sort.n_ob_sat,
+        );
+        v.add_op1(op::DELETE, i_csr);
+    }
+    if reg_record == 0 {
+        reg_record = make_sorter_record(p, sort, s, reg_base, n_base);
+    }
+    let o = if sort.sort_flags & SORTFLAG_USE_SORTER != 0 {
+        op::SORTER_INSERT
+    } else {
+        op::IDX_INSERT
+    };
+    let v = p.vdbe();
+    v.add_op4_int(
+        o,
+        sort.i_ecursor,
+        reg_record,
+        reg_base + sort.n_ob_sat,
+        n_base - sort.n_ob_sat,
+    );
+    if i_skip != 0 {
+        let to = if sort.label_ob_lopt != 0 {
+            sort.label_ob_lopt
+        } else {
+            v.current_addr()
+        };
+        v.change_p2(i_skip, to);
+    }
+}
+
+/// `selectInnerLoop` (`srcTab` is always -1 here).
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn select_inner_loop(
+    p: &mut Parse,
+    s: &mut Select,
+    sort: Option<&mut SortCtx>,
+    order_by: Option<&mut ExprList>,
+    dist: Option<&DistinctCtx>,
+    dest: &mut SelectDest,
+    i_continue: i32,
+    i_break: i32,
+) {
+    let has_distinct = dist.map_or(distinct::NOOP, |d| d.e_tnct_type);
+    let e_dest = dest.e_dest;
+    let i_parm = dest.i_sd_parm;
+    let (mut sort, mut order_by) = match (sort, order_by) {
+        (Some(a), Some(b)) => (Some(a), Some(b)),
+        _ => (None, None),
+    };
+    if sort.is_none() && has_distinct == 0 {
+        code_offset(p, s.i_offset, i_continue);
+    }
+    let mut n_result_col = s.e_list.as_ref().map_or(0, |l| l.a.len()) as i32;
+    let mut n_prefix_reg = 0;
+    if dest.i_sdst == 0 {
+        if let (Some(st), Some(ob)) = (&sort, &order_by) {
+            n_prefix_reg = ob.a.len() as i32;
+            if st.sort_flags & SORTFLAG_USE_SORTER == 0 {
+                n_prefix_reg += 1;
+            }
+            p.n_mem += n_prefix_reg;
+        }
+        dest.i_sdst = p.n_mem + 1;
+        p.n_mem += n_result_col;
+    } else if dest.i_sdst + n_result_col > p.n_mem {
+        p.n_mem += n_result_col;
+    }
+    dest.n_sdst = n_result_col;
+    let reg_result = dest.i_sdst;
+    let mut reg_orig = reg_result;
+    if e_dest != srt::EXISTS {
+        let mut ecel_flags =
+            if e_dest == srt::MEM || e_dest == srt::OUTPUT || e_dest == srt::COROUTINE {
+                ecel::DUP
+            } else {
+                0
+            };
+        if let (Some(st), Some(ob)) = (&sort, &order_by) {
+            if has_distinct == 0 && e_dest != srt::EPHEM_TAB && e_dest != srt::TABLE {
+                ecel_flags |= ecel::OMITREF | ecel::REF;
+                let el = s.e_list.as_deref_mut().expect("a result set");
+                for i in st.n_ob_sat as usize..ob.a.len() {
+                    let j = usize::from(ob.a[i].i_order_by_col);
+                    if j > 0 {
+                        el.a[j - 1].i_order_by_col = (i + 1 - st.n_ob_sat as usize) as u16;
+                    }
+                }
+                for it in &el.a {
+                    if it.i_order_by_col > 0 {
+                        n_result_col -= 1;
+                        reg_orig = 0;
+                    }
+                }
+            }
+        }
+        if s.i_limit != 0 && ecel_flags & ecel::OMITREF != 0 && n_prefix_reg > 0 {
+            sort.as_mut().expect("a sort").deferred_row_load = Some((reg_result, ecel_flags));
+            reg_orig = 0;
+        } else {
+            expr_code_expr_list(
+                p,
+                s.e_list.as_deref_mut().expect("a result set"),
+                reg_result,
+                0,
+                ecel_flags,
+            );
+        }
+    }
+    if has_distinct != 0 {
+        let d = dist.expect("a DISTINCT");
+        let el = s.e_list.as_deref().expect("a result set").clone();
+        let i_tab = code_distinct(p, d.e_tnct_type, d.tab_tnct, i_continue, &el, reg_result);
+        fix_distinct_open_eph(p, d.e_tnct_type, i_tab, d.addr_tnct);
+        if sort.is_none() {
+            code_offset(p, s.i_offset, i_continue);
+        }
+    }
+    match e_dest {
+        srt::FIFO | srt::DIST_FIFO | srt::TABLE | srt::EPHEM_TAB => {
+            let r1 = p.get_temp_range(n_prefix_reg + 1);
+            p.vdbe()
+                .add_op3(op::MAKE_RECORD, reg_result, n_result_col, r1 + n_prefix_reg);
+            if e_dest == srt::DIST_FIFO {
+                let v = p.vdbe();
+                let addr = v.current_addr() + 4;
+                v.add_op4_int(op::FOUND, i_parm + 1, addr, r1, 0);
+                v.add_op4_int(op::IDX_INSERT, i_parm + 1, r1, reg_result, n_result_col);
+            }
+            if let (Some(st), Some(ob)) = (sort.as_deref_mut(), order_by.as_deref_mut()) {
+                push_onto_sorter(p, st, s, ob, r1 + n_prefix_reg, reg_orig, 1, n_prefix_reg);
+            } else {
+                let r2 = p.get_temp_reg();
+                let v = p.vdbe();
+                v.add_op2(op::NEW_ROWID, i_parm, r2);
+                v.add_op3(op::INSERT, i_parm, r1, r2);
+                v.change_p5(OPFLAG_APPEND);
+                p.release_temp_reg(r2);
+            }
+            p.release_temp_range(r1, n_prefix_reg + 1);
+        }
+        srt::SET => {
+            if let (Some(st), Some(ob)) = (sort.as_deref_mut(), order_by.as_deref_mut()) {
+                push_onto_sorter(
+                    p,
+                    st,
+                    s,
+                    ob,
+                    reg_result,
+                    reg_orig,
+                    n_result_col,
+                    n_prefix_reg,
+                );
+                dest.i_sd_parm2 = 0;
+            } else {
+                let r1 = p.get_temp_reg();
+                let aff = dest.z_aff_sdst.clone().unwrap_or_default();
+                let v = p.vdbe();
+                v.add_op4(op::MAKE_RECORD, reg_result, n_result_col, r1, P4::Str(aff));
+                v.add_op4_int(op::IDX_INSERT, i_parm, r1, reg_result, n_result_col);
+                if dest.i_sd_parm2 != 0 {
+                    v.add_op4_int(op::FILTER_ADD, dest.i_sd_parm2, 0, reg_result, n_result_col);
+                    p.explain_qp(false, "CREATE BLOOM FILTER");
+                }
+                p.release_temp_reg(r1);
+            }
+        }
+        srt::EXISTS => {
+            p.vdbe().add_op2(op::INTEGER, 1, i_parm);
+        }
+        srt::MEM => {
+            if let (Some(st), Some(ob)) = (sort.as_deref_mut(), order_by.as_deref_mut()) {
+                push_onto_sorter(
+                    p,
+                    st,
+                    s,
+                    ob,
+                    reg_result,
+                    reg_orig,
+                    n_result_col,
+                    n_prefix_reg,
+                );
+                dest.i_sd_parm = reg_result;
+            } else if reg_result != i_parm {
+                p.vdbe()
+                    .add_op3(op::COPY, reg_result, i_parm, n_result_col - 1);
+            }
+        }
+        srt::COROUTINE | srt::OUTPUT => {
+            if let (Some(st), Some(ob)) = (sort.as_deref_mut(), order_by) {
+                push_onto_sorter(
+                    p,
+                    st,
+                    s,
+                    ob,
+                    reg_result,
+                    reg_orig,
+                    n_result_col,
+                    n_prefix_reg,
+                );
+            } else if e_dest == srt::COROUTINE {
+                p.vdbe().add_op1(op::YIELD, i_parm);
+            } else {
+                p.vdbe().add_op2(op::RESULT_ROW, reg_result, n_result_col);
+            }
+        }
+        _ => p.not_yet("a queue destination"),
+    }
+    if sort.is_none() && s.i_limit != 0 {
+        p.vdbe().add_op2(op::DECR_JUMP_ZERO, s.i_limit, i_break);
+    }
+}
+
+/// `generateSortTail`
+#[allow(clippy::too_many_lines)]
+fn generate_sort_tail(
+    p: &mut Parse,
+    s: &mut Select,
+    sort: &mut SortCtx,
+    order_by: &ExprList,
+    n_column: i32,
+    dest: &mut SelectDest,
+) {
+    let mut n_column = n_column;
+    let addr_break = sort.label_done;
+    let addr_continue = p.make_label();
+    let e_dest = dest.e_dest;
+    let i_parm = dest.i_sd_parm;
+    let n_key = order_by.a.len() as i32 - sort.n_ob_sat;
+    if sort.n_ob_sat == 0 || n_key == 1 {
+        let z = if sort.n_ob_sat != 0 {
+            "LAST TERM OF "
+        } else {
+            ""
+        };
+        p.explain_qp(false, format!("USE TEMP B-TREE FOR {z}ORDER BY"));
+    } else {
+        p.explain_qp(
+            false,
+            format!("USE TEMP B-TREE FOR LAST {n_key} TERMS OF ORDER BY"),
+        );
+    }
+    if sort.label_bk_out != 0 {
+        let v = p.vdbe();
+        v.add_op2(op::GOSUB, sort.reg_return, sort.label_bk_out);
+        v.goto(addr_break);
+        v.resolve_label(sort.label_bk_out);
+    }
+    let i_tab = sort.i_ecursor;
+    let (reg_row, reg_rowid);
+    if e_dest == srt::OUTPUT || e_dest == srt::COROUTINE || e_dest == srt::MEM {
+        if e_dest == srt::MEM && s.i_offset != 0 {
+            p.vdbe().add_op2(op::NULL, 0, dest.i_sdst);
+        }
+        reg_rowid = 0;
+        reg_row = dest.i_sdst;
+    } else {
+        reg_rowid = p.get_temp_reg();
+        if e_dest == srt::EPHEM_TAB || e_dest == srt::TABLE {
+            reg_row = p.get_temp_reg();
+            n_column = 0;
+        } else {
+            reg_row = p.get_temp_range(n_column);
+        }
+    }
+    let addr;
+    let i_sort_tab;
+    let b_seq;
+    if sort.sort_flags & SORTFLAG_USE_SORTER != 0 {
+        p.n_mem += 1;
+        let reg_sort_out = p.n_mem;
+        i_sort_tab = p.n_tab;
+        p.n_tab += 1;
+        let mut addr_once = 0;
+        if sort.label_bk_out != 0 {
+            addr_once = p.vdbe().add_op0(op::ONCE);
+        }
+        let v = p.vdbe();
+        v.add_op3(
+            op::OPEN_PSEUDO,
+            i_sort_tab,
+            reg_sort_out,
+            n_key + 1 + n_column,
+        );
+        if addr_once != 0 {
+            v.jump_here(addr_once);
+        }
+        addr = 1 + v.add_op2(op::SORTER_SORT, i_tab, addr_break);
+        v.add_op3(op::SORTER_DATA, i_tab, reg_sort_out, i_sort_tab);
+        b_seq = 0;
+    } else {
+        addr = 1 + p.vdbe().add_op2(op::SORT, i_tab, addr_break);
+        code_offset(p, s.i_offset, addr_continue);
+        i_sort_tab = i_tab;
+        b_seq = 1;
+        if s.i_offset > 0 {
+            p.vdbe().add_op2(op::ADD_IMM, s.i_limit, -1);
+        }
+    }
+    let out = s.e_list.as_deref().expect("a result set");
+    let mut i_col = n_key + b_seq - 1;
+    for i in 0..n_column as usize {
+        if out.a[i].i_order_by_col == 0 {
+            i_col += 1;
+        }
+    }
+    for i in (0..n_column as usize).rev() {
+        let i_read = if out.a[i].i_order_by_col != 0 {
+            i32::from(out.a[i].i_order_by_col) - 1
+        } else {
+            let r = i_col;
+            i_col -= 1;
+            r
+        };
+        let name = out.a[i].z_ename.clone();
+        let v = p.vdbe();
+        v.add_op3(op::COLUMN, i_sort_tab, i_read, reg_row + i as i32);
+        v.comment(name.unwrap_or_default());
+    }
+    match e_dest {
+        srt::TABLE | srt::EPHEM_TAB => {
+            let v = p.vdbe();
+            v.add_op3(op::COLUMN, i_sort_tab, n_key + b_seq, reg_row);
+            v.add_op2(op::NEW_ROWID, i_parm, reg_rowid);
+            v.add_op3(op::INSERT, i_parm, reg_row, reg_rowid);
+            v.change_p5(OPFLAG_APPEND);
+        }
+        srt::SET => {
+            let aff = dest.z_aff_sdst.clone().unwrap_or_default();
+            let v = p.vdbe();
+            v.add_op4(op::MAKE_RECORD, reg_row, n_column, reg_rowid, P4::Str(aff));
+            v.add_op4_int(op::IDX_INSERT, i_parm, reg_rowid, reg_row, n_column);
+        }
+        srt::MEM => {}
+        _ => {
+            if e_dest == srt::OUTPUT {
+                p.vdbe().add_op2(op::RESULT_ROW, dest.i_sdst, n_column);
+            } else {
+                p.vdbe().add_op1(op::YIELD, dest.i_sd_parm);
+            }
+        }
+    }
+    if reg_rowid != 0 {
+        if e_dest == srt::SET {
+            p.release_temp_range(reg_row, n_column);
+        } else {
+            p.release_temp_reg(reg_row);
+        }
+        p.release_temp_reg(reg_rowid);
+    }
+    p.resolve_label(addr_continue);
+    let v = p.vdbe();
+    if sort.sort_flags & SORTFLAG_USE_SORTER != 0 {
+        v.add_op2(op::SORTER_NEXT, i_tab, addr);
+    } else {
+        v.add_op2(op::NEXT, i_tab, addr);
+    }
+    if sort.reg_return != 0 {
+        v.add_op1(op::RETURN, sort.reg_return);
+    }
+    v.resolve_label(addr_break);
+}
+
+/// `sqlite3CopySortOrder`
+fn copy_sort_order(p1: &mut ExprList, p2: Option<&ExprList>) -> bool {
+    match p2 {
+        Some(p2) if p1.a.len() == p2.a.len() => {
+            for (a, b) in p1.a.iter_mut().zip(&p2.a) {
+                a.sort_flags = b.sort_flags & KEYINFO_ORDER_DESC;
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+/// `sqlite3Select`: code `s`, sending its rows to `dest`.  True on error.
+#[allow(clippy::too_many_lines)]
+pub fn select_code(p: &mut Parse, s: &mut Select, dest: &mut SelectDest) -> bool {
+    select_code_inner(p, s, dest, false)
+}
+
+/// `sqlite3Select`, for a SELECT that is the left part of a compound
+/// (`has_next`: C's `pNext` is set) or not.
+fn select_code_inner(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_next: bool) -> bool {
+    p.vdbe();
+    if p.n_err > 0 {
+        return true;
+    }
+    let saved_ob = s.order_by.clone();
+    let rc = select_code_body(p, s, dest, has_next);
+    s.order_by = saved_ob;
+    rc
+}
+
+fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_next: bool) -> bool {
+    if dest.e_dest <= srt::DIST_QUEUE {
+        s.order_by = None;
+        s.sel_flags &= !sf::DISTINCT;
+    }
+    super::select_prep::select_prep(p, s, &mut Vec::new());
+    if p.n_err > 0 {
+        p.explain_pop();
+        return true;
+    }
+    if let Some(w) = needs_planner(s) {
+        p.not_yet(w);
+        return true;
+    }
+    if s.prior.is_some() {
+        let rc = multi_select(p, s, dest, has_next);
+        if !has_next {
+            p.explain_pop();
+        }
+        return rc;
+    }
+    let mut order_by = if dest.e_dest <= srt::FIFO {
+        None
+    } else {
+        s.order_by.take()
+    };
+    if dest.e_dest <= srt::FIFO {
+        // (IgnorableOrderby: C keeps the clause but does not sort.)
+        order_by = None;
+    }
+    let mut sort = SortCtx {
+        has_order_by: order_by.is_some(),
+        ..Default::default()
+    };
+    let mut dist = DistinctCtx {
+        is_tnct: u8::from(s.sel_flags & sf::DISTINCT != 0),
+        ..Default::default()
+    };
+    if s.sel_flags & (sf::DISTINCT | sf::AGGREGATE) == sf::DISTINCT && s.win.is_empty() {
+        let el = s.e_list.as_deref_mut().expect("a result set");
+        if copy_sort_order(el, order_by.as_deref())
+            && expr_list_compare(Some(el), order_by.as_deref(), -1) == 0
+        {
+            s.sel_flags &= !sf::DISTINCT;
+            let mut gb = el.clone();
+            for (i, it) in gb.a.iter_mut().enumerate() {
+                it.i_order_by_col = (i + 1) as u16;
+            }
+            s.group_by = Some(Box::new(gb));
+            s.sel_flags |= sf::AGGREGATE;
+            dist.is_tnct = 2;
+        }
+    }
+    let n_result = s.e_list.as_ref().map_or(0, |l| l.a.len());
+    if let Some(ob) = order_by.as_deref() {
+        let k = key_info_from_expr_list(p, ob, 0, n_result);
+        sort.i_ecursor = p.n_tab;
+        p.n_tab += 1;
+        let n = ob.a.len() as i32 + 1 + n_result as i32;
+        sort.addr_sort_index = p.vdbe().add_op4(
+            op::OPEN_EPHEMERAL,
+            sort.i_ecursor,
+            n,
+            0,
+            P4::KeyInfo(Arc::new(k)),
+        );
+    } else {
+        sort.addr_sort_index = -1;
+    }
+    if dest.e_dest == srt::EPHEM_TAB {
+        p.vdbe()
+            .add_op2(op::OPEN_EPHEMERAL, dest.i_sd_parm, n_result as i32);
+    }
+    let i_end = p.make_label();
+    if s.sel_flags & sf::FIXED_LIMIT == 0 {
+        s.n_select_row = 320;
+    }
+    if s.limit.is_some() {
+        compute_limit_registers(p, s, i_end);
+    }
+    if s.i_limit == 0 && sort.addr_sort_index >= 0 {
+        p.vdbe()
+            .change_opcode(sort.addr_sort_index, op::SORTER_OPEN);
+        sort.sort_flags |= SORTFLAG_USE_SORTER;
+    }
+    if s.sel_flags & sf::DISTINCT != 0 {
+        dist.tab_tnct = p.n_tab;
+        p.n_tab += 1;
+        let k = key_info_from_expr_list(p, s.e_list.as_deref().expect("a result set"), 0, 0);
+        dist.addr_tnct = p.vdbe().add_op4(
+            op::OPEN_EPHEMERAL,
+            dist.tab_tnct,
+            0,
+            0,
+            P4::KeyInfo(Arc::new(k)),
+        );
+        p.vdbe().change_p5(BTREE_UNORDERED);
+        dist.e_tnct_type = distinct::UNORDERED;
+    } else {
+        dist.e_tnct_type = distinct::NOOP;
+    }
+    if s.sel_flags & sf::AGGREGATE == 0 && s.group_by.is_none() {
+        let wctrl = (if dist.is_tnct != 0 {
+            wf::WANT_DISTINCT
+        } else {
+            0
+        }) | (s.sel_flags & sf::FIXED_LIMIT) as u16;
+        let n_ob = order_by.as_ref().map(|o| o.a.len());
+        let sel_flags = s.sel_flags;
+        let w = where_begin_no_tables(p, s.where_.as_deref(), n_ob, n_result, sel_flags, wctrl);
+        if dist.is_tnct != 0 && w.e_distinct != 0 {
+            dist.e_tnct_type = w.e_distinct;
+        }
+        if let Some(ob) = order_by.as_deref() {
+            sort.n_ob_sat = w.n_ob_sat;
+            sort.label_ob_lopt = w.i_break;
+            if sort.n_ob_sat == ob.a.len() as i32 {
+                order_by = None;
+                sort.has_order_by = false;
+            }
+        }
+        if sort.addr_sort_index >= 0 && order_by.is_none() {
+            p.vdbe().change_to_noop(sort.addr_sort_index);
+        }
+        let mut ob = order_by.take();
+        select_inner_loop(
+            p,
+            s,
+            if ob.is_some() { Some(&mut sort) } else { None },
+            ob.as_deref_mut(),
+            Some(&dist),
+            dest,
+            w.i_break,
+            w.i_break,
+        );
+        // sqlite3WhereEnd
+        p.resolve_label(w.i_break);
+        order_by = ob;
+    } else {
+        code_aggregate(p, s, &mut sort, &mut order_by, &dist, dest);
+    }
+    if dist.e_tnct_type == distinct::UNORDERED {
+        p.explain_qp(false, "USE TEMP B-TREE FOR DISTINCT");
+    }
+    if let Some(ob) = order_by.as_deref() {
+        generate_sort_tail(p, s, &mut sort, ob, n_result as i32, dest);
+    }
+    p.resolve_label(i_end);
+    let rc = p.n_err > 0;
+    p.explain_pop();
+    rc
+}
+
+/// `sqlite3SelectOpName`
+fn op_name(o: u8) -> &'static str {
+    super::select::select_op_name(o)
+}
+
+/// The SELECT `d` steps along `pPrior` from `s`.
+fn nth_prior(s: &mut Select, d: usize) -> &mut Select {
+    let mut cur = s;
+    for _ in 0..d {
+        cur = cur.prior.as_deref_mut().expect("a prior");
+    }
+    cur
+}
+
+/// `multiSelect`: a compound SELECT.  True on error.
+fn multi_select(p: &mut Parse, s: &mut Select, out: &mut SelectDest, has_next: bool) -> bool {
+    let mut dest = out.clone();
+    if dest.e_dest == srt::EPHEM_TAB {
+        let n = s.e_list.as_ref().map_or(0, |l| l.a.len()) as i32;
+        p.vdbe().add_op2(op::OPEN_EPHEMERAL, dest.i_sd_parm, n);
+        dest.e_dest = srt::TABLE;
+    }
+    let mut rc = false;
+    let mut done = false;
+    if s.sel_flags & sf::MULTI_VALUE != 0 {
+        if let Some(r) = multi_select_values(p, s, &mut dest) {
+            rc = r;
+            done = true;
+        }
+    }
+    if !done {
+        if s.order_by.is_some() {
+            return multi_select_by_merge(p, s, out, has_next);
+        } else if s.op != tk::ALL && !union_with_limit_one(s) {
+            let mut one = super::expr::expr_int32(1);
+            one.n_height = 1;
+            let mut l = super::expr::list_append(None, Some(one));
+            l.a[0].i_order_by_col = 1;
+            s.order_by = Some(l);
+            return multi_select_by_merge(p, s, out, has_next);
+        } else {
+            let mut prior = s.prior.take().expect("a prior");
+            if prior.prior.is_none() {
+                p.explain_qp(true, "COMPOUND QUERY");
+                p.explain_qp(true, "LEFT-MOST SUBQUERY");
+            }
+            prior.i_limit = s.i_limit;
+            prior.i_offset = s.i_offset;
+            prior.limit = s.limit.as_deref().map(super::expr::expr_dup);
+            rc = select_code_inner(p, &mut prior, &mut dest, true);
+            prior.limit = None;
+            if rc {
+                s.prior = Some(prior);
+            } else {
+                s.i_limit = prior.i_limit;
+                s.i_offset = prior.i_offset;
+                let mut addr = 0;
+                if s.i_limit != 0 {
+                    addr = p.vdbe().add_op1(op::IF_NOT, s.i_limit);
+                    p.comment("Jump ahead if LIMIT reached");
+                    if s.i_offset != 0 {
+                        let (l, o) = (s.i_limit, s.i_offset);
+                        p.vdbe().add_op3(op::OFFSET_LIMIT, l, o + 1, o);
+                    }
+                }
+                p.explain_qp(true, "UNION ALL");
+                rc = select_code_inner(p, s, &mut dest, has_next);
+                s.prior = Some(prior);
+                if addr != 0 {
+                    p.vdbe().jump_here(addr);
+                }
+                if !has_next {
+                    p.explain_pop();
+                }
+            }
+        }
+    }
+    out.i_sdst = dest.i_sdst;
+    out.n_sdst = dest.n_sdst;
+    out.i_sd_parm2 = dest.i_sd_parm2;
+    rc
+}
+
+/// `unionWithLimitOne`
+fn union_with_limit_one(s: &Select) -> bool {
+    if s.op != tk::UNION {
+        return false;
+    }
+    let Some(l) = s.limit.as_deref() else {
+        return false;
+    };
+    if l.right.is_some() {
+        return false;
+    }
+    expr_is_integer(l.left.as_deref().expect("a limit")) == Some(1)
+}
+
+/// `multiSelectValues`: `None` if the VALUES has a window function (C's
+/// -1), else whether it failed.
+fn multi_select_values(p: &mut Parse, s: &mut Select, dest: &mut SelectDest) -> Option<bool> {
+    let show_all = s.limit.is_none();
+    let n_parts = super::resolve::compound_len(s);
+    let mut n_row = 1;
+    for d in 0..n_parts {
+        if !nth_prior(s, d).win.is_empty() {
+            return None;
+        }
+        if d + 1 < n_parts {
+            n_row += i32::from(show_all);
+        }
+    }
+    let rows = if n_row == 1 { "" } else { "S" };
+    p.explain_qp(false, format!("SCAN {n_row} CONSTANT ROW{rows}"));
+    for idx in 0..n_parts {
+        let part = super::resolve::compound_part(s, idx);
+        select_inner_loop(p, part, None, None, None, dest, 1, 1);
+        if !show_all {
+            break;
+        }
+    }
+    Some(false)
+}
+
+/// `multiSelectCollSeq`
+fn multi_select_coll(
+    p: &mut Parse,
+    s: &Select,
+    i_col: usize,
+) -> Option<Arc<crate::vdbe::mem::CollSeq>> {
+    let r = match s.prior.as_deref() {
+        Some(pr) => multi_select_coll(p, pr, i_col),
+        None => None,
+    };
+    if r.is_some() {
+        return r;
+    }
+    let e = s
+        .e_list
+        .as_ref()
+        .and_then(|l| l.a.get(i_col))
+        .and_then(|it| it.expr.as_deref())?;
+    super::codegen::expr_coll(p, e)
+}
+
+/// `multiSelectByMergeKeyInfo`
+fn merge_key_info(p: &mut Parse, s: &mut Select, n_extra: usize) -> crate::vdbe::record::KeyInfo {
+    let n_ob = s.order_by.as_ref().map_or(0, |l| l.a.len());
+    let mut k = super::codegen::key_info_alloc(p, n_ob + n_extra, 1);
+    for i in 0..n_ob {
+        let (has_collate, col) = {
+            let it = &s.order_by.as_ref().expect("an ORDER BY").a[i];
+            (
+                it.expr.as_deref().expect("a term").has(ep::COLLATE),
+                usize::from(it.i_order_by_col),
+            )
+        };
+        let c;
+        if has_collate {
+            let e = s.order_by.as_ref().expect("an ORDER BY").a[i]
+                .expr
+                .clone()
+                .expect("a term");
+            c = super::codegen::expr_coll(p, &e);
+        } else {
+            let enc = p.db.enc;
+            let cc = multi_select_coll(p, s, col.wrapping_sub(1))
+                .unwrap_or_else(|| super::codegen::coll_seq(b"BINARY", enc));
+            let name = cc.name.clone();
+            let ob = s.order_by.as_deref_mut().expect("an ORDER BY");
+            let t = ob.a[i].expr.take().expect("a term");
+            ob.a[i].expr = Some(super::resolve::add_collate_string(p, t, name.as_bytes()));
+            c = Some(cc);
+        }
+        k.coll[i] = c;
+        k.sort_flags[i] = s.order_by.as_ref().expect("an ORDER BY").a[i].sort_flags;
+    }
+    k
+}
+
+/// `generateOutputSubroutine`
+#[allow(clippy::too_many_arguments)]
+fn generate_output_subroutine(
+    p: &mut Parse,
+    s: &Select,
+    input: &SelectDest,
+    dest: &mut SelectDest,
+    reg_return: i32,
+    reg_prev: i32,
+    key_info: Option<&Arc<crate::vdbe::record::KeyInfo>>,
+    i_break: i32,
+) -> i32 {
+    let addr = p.current_addr();
+    let i_continue = p.make_label();
+    if reg_prev != 0 {
+        let v = p.vdbe();
+        let addr1 = v.add_op1(op::IF_NOT, reg_prev);
+        let k = key_info.cloned().map_or(P4::NotUsed, P4::KeyInfo);
+        let addr2 = v.add_op4(op::COMPARE, input.i_sdst, reg_prev + 1, input.n_sdst, k);
+        v.add_op3(op::JUMP, addr2 + 2, i_continue, addr2 + 2);
+        v.jump_here(addr1);
+        v.add_op3(op::COPY, input.i_sdst, reg_prev + 1, input.n_sdst - 1);
+        v.add_op2(op::INTEGER, 1, reg_prev);
+    }
+    code_offset(p, s.i_offset, i_continue);
+    match dest.e_dest {
+        srt::FIFO | srt::DIST_FIFO | srt::TABLE | srt::EPHEM_TAB => {
+            let r1 = p.get_temp_reg();
+            let r2 = p.get_temp_reg();
+            let i_parm = dest.i_sd_parm;
+            let v = p.vdbe();
+            v.add_op3(op::MAKE_RECORD, input.i_sdst, input.n_sdst, r1);
+            if dest.e_dest == srt::DIST_FIFO {
+                v.add_op4_int(op::IDX_INSERT, i_parm + 1, r1, input.i_sdst, input.n_sdst);
+            }
+            v.add_op2(op::NEW_ROWID, i_parm, r2);
+            v.add_op3(op::INSERT, i_parm, r1, r2);
+            v.change_p5(OPFLAG_APPEND);
+            p.release_temp_reg(r2);
+            p.release_temp_reg(r1);
+        }
+        srt::EXISTS => {
+            p.vdbe().add_op2(op::INTEGER, 1, dest.i_sd_parm);
+        }
+        srt::SET => {
+            let r1 = p.get_temp_reg();
+            let aff = dest.z_aff_sdst.clone().unwrap_or_default();
+            let v = p.vdbe();
+            v.add_op4(
+                op::MAKE_RECORD,
+                input.i_sdst,
+                input.n_sdst,
+                r1,
+                P4::Str(aff),
+            );
+            v.add_op4_int(
+                op::IDX_INSERT,
+                dest.i_sd_parm,
+                r1,
+                input.i_sdst,
+                input.n_sdst,
+            );
+            if dest.i_sd_parm2 > 0 {
+                v.add_op4_int(
+                    op::FILTER_ADD,
+                    dest.i_sd_parm2,
+                    0,
+                    input.i_sdst,
+                    input.n_sdst,
+                );
+                p.explain_qp(false, "CREATE BLOOM FILTER");
+            }
+            p.release_temp_reg(r1);
+        }
+        srt::MEM => expr_code_move(p, input.i_sdst, dest.i_sd_parm, input.n_sdst),
+        srt::COROUTINE => {
+            if dest.i_sdst == 0 {
+                dest.i_sdst = p.get_temp_range(input.n_sdst);
+                dest.n_sdst = input.n_sdst;
+            }
+            expr_code_move(p, input.i_sdst, dest.i_sdst, input.n_sdst);
+            p.vdbe().add_op1(op::YIELD, dest.i_sd_parm);
+        }
+        srt::DISCARD => {}
+        srt::QUEUE | srt::DIST_QUEUE => p.not_yet("a queue destination"),
+        _ => {
+            p.vdbe().add_op2(op::RESULT_ROW, input.i_sdst, input.n_sdst);
+        }
+    }
+    if s.i_limit != 0 {
+        p.vdbe().add_op2(op::DECR_JUMP_ZERO, s.i_limit, i_break);
+    }
+    p.resolve_label(i_continue);
+    p.vdbe().add_op1(op::RETURN, reg_return);
+    addr
+}
+
+/// `multiSelectByMerge`: a compound SELECT with an ORDER BY, as two
+/// co-routines merged.  True on error.
+#[allow(clippy::too_many_lines)]
+fn multi_select_by_merge(
+    p: &mut Parse,
+    s: &mut Select,
+    out: &mut SelectDest,
+    has_next: bool,
+) -> bool {
+    let _ = has_next;
+    let label_end = p.make_label();
+    let label_cmpr = p.make_label();
+    let o = s.op;
+    let n_e = s.e_list.as_ref().map_or(0, |l| l.a.len());
+    if o != tk::ALL {
+        for i in 1..=n_e {
+            let present = s
+                .order_by
+                .as_ref()
+                .expect("an ORDER BY")
+                .a
+                .iter()
+                .any(|it| usize::from(it.i_order_by_col) == i);
+            if !present {
+                let ne = super::expr::expr_int32(i as i32);
+                let l = super::expr::list_append(s.order_by.take(), Some(ne));
+                s.order_by = Some(l);
+                let ob = s.order_by.as_deref_mut().expect("an ORDER BY");
+                let k = ob.a.len() - 1;
+                ob.a[k].i_order_by_col = i as u16;
+            }
+        }
+    }
+    let n_order_by = s.order_by.as_ref().map_or(0, |l| l.a.len());
+    let mut permute: Vec<u32> = vec![n_order_by as u32];
+    let mut keep = false;
+    for (i, it) in s
+        .order_by
+        .as_ref()
+        .expect("an ORDER BY")
+        .a
+        .iter()
+        .enumerate()
+    {
+        let v = u32::from(it.i_order_by_col).wrapping_sub(1);
+        permute.push(v);
+        if v != i as u32 {
+            keep = true;
+        }
+    }
+    let permute = keep.then_some(permute);
+    let key_merge = merge_key_info(p, s, 1);
+    let reg_prev;
+    let mut key_dup = None;
+    if o == tk::ALL {
+        reg_prev = 0;
+    } else {
+        reg_prev = p.n_mem + 1;
+        p.n_mem += n_e as i32 + 1;
+        p.vdbe().add_op2(op::INTEGER, 0, reg_prev);
+        let mut k = super::codegen::key_info_alloc(p, n_e, 1);
+        for i in 0..n_e {
+            k.coll[i] = multi_select_coll(p, s, i);
+            k.sort_flags[i] = 0;
+        }
+        key_dup = Some(Arc::new(k));
+    }
+    let mut n_select = 1;
+    if o == tk::ALL || o == tk::UNION {
+        let mut cur: &Select = s;
+        while let Some(pr) = cur.prior.as_deref() {
+            if cur.op != o {
+                break;
+            }
+            n_select += 1;
+            cur = pr;
+        }
+    }
+    let split_d = if n_select <= 3 {
+        0
+    } else {
+        (2..n_select).step_by(2).count()
+    };
+    let mut prior = nth_prior(s, split_d).prior.take().expect("a prior");
+    prior.order_by = s.order_by.as_deref().map(super::expr::list_dup);
+    {
+        let el = s.e_list.take();
+        let mut ob = s.order_by.take();
+        super::resolve::resolve_order_group_by_alias(p, el.as_deref(), ob.as_deref_mut(), "ORDER");
+        s.e_list = el;
+        s.order_by = ob;
+        let el = prior.e_list.take();
+        let mut ob = prior.order_by.take();
+        super::resolve::resolve_order_group_by_alias(p, el.as_deref(), ob.as_deref_mut(), "ORDER");
+        prior.e_list = el;
+        prior.order_by = ob;
+    }
+    compute_limit_registers(p, s, label_end);
+    let (reg_limit_a, reg_limit_b);
+    if s.i_limit != 0 && (o == tk::ALL || union_with_limit_one(s)) {
+        p.n_mem += 1;
+        reg_limit_a = p.n_mem;
+        p.n_mem += 1;
+        reg_limit_b = p.n_mem;
+        let from = if s.i_offset != 0 {
+            s.i_offset + 1
+        } else {
+            s.i_limit
+        };
+        let v = p.vdbe();
+        v.add_op2(op::COPY, from, reg_limit_a);
+        v.add_op2(op::COPY, reg_limit_a, reg_limit_b);
+    } else {
+        reg_limit_a = 0;
+        reg_limit_b = 0;
+    }
+    s.limit = None;
+    let reg_addr_a = p.n_mem + 1;
+    let reg_addr_b = p.n_mem + 2;
+    let reg_out_a = p.n_mem + 3;
+    let reg_out_b = p.n_mem + 4;
+    p.n_mem += 4;
+    let mut dest_a = SelectDest::new(srt::COROUTINE, reg_addr_a);
+    let mut dest_b = SelectDest::new(srt::COROUTINE, reg_addr_b);
+    p.explain_qp(true, format!("MERGE ({})", op_name(s.op)));
+    let addr_select_a = p.current_addr() + 1;
+    let addr1 = p
+        .vdbe()
+        .add_op3(op::INIT_COROUTINE, reg_addr_a, 0, addr_select_a);
+    p.comment("SUBR: next-A");
+    prior.i_limit = reg_limit_a;
+    p.explain_qp(true, "LEFT");
+    select_code_inner(p, &mut prior, &mut dest_a, false);
+    p.vdbe().end_coroutine(reg_addr_a);
+    p.vdbe().jump_here(addr1);
+    let addr_select_b = p.current_addr() + 1;
+    let addr1 = p
+        .vdbe()
+        .add_op3(op::INIT_COROUTINE, reg_addr_b, 0, addr_select_b);
+    p.comment("SUBR: next-B");
+    let saved_limit = s.i_limit;
+    let saved_offset = s.i_offset;
+    s.i_limit = reg_limit_b;
+    s.i_offset = 0;
+    p.explain_qp(true, "RIGHT");
+    select_code_inner(p, s, &mut dest_b, has_next);
+    s.i_limit = saved_limit;
+    s.i_offset = saved_offset;
+    p.vdbe().end_coroutine(reg_addr_b);
+    p.noop_comment("SUBR: out-A");
+    let addr_out_a = generate_output_subroutine(
+        p,
+        s,
+        &dest_a,
+        out,
+        reg_out_a,
+        reg_prev,
+        key_dup.as_ref(),
+        label_end,
+    );
+    let mut addr_out_b = 0;
+    if o == tk::ALL || o == tk::UNION {
+        p.noop_comment("SUBR: out-B");
+        addr_out_b = generate_output_subroutine(
+            p,
+            s,
+            &dest_b,
+            out,
+            reg_out_b,
+            reg_prev,
+            key_dup.as_ref(),
+            label_end,
+        );
+    }
+    let (addr_eof_a, addr_eof_a_no_b);
+    if o == tk::EXCEPT || o == tk::INTERSECT {
+        addr_eof_a = label_end;
+        addr_eof_a_no_b = label_end;
+    } else {
+        p.noop_comment("SUBR: eof-A");
+        addr_eof_a = p.vdbe().add_op2(op::GOSUB, reg_out_b, addr_out_b);
+        p.comment("out-B");
+        addr_eof_a_no_b = p.vdbe().add_op2(op::YIELD, reg_addr_b, label_end);
+        p.comment("next-B");
+        p.vdbe().goto(addr_eof_a);
+    }
+    let addr_eof_b;
+    if o == tk::INTERSECT {
+        addr_eof_b = addr_eof_a;
+    } else {
+        p.noop_comment("SUBR: eof-B");
+        addr_eof_b = p.vdbe().add_op2(op::GOSUB, reg_out_a, addr_out_a);
+        p.comment("out-A");
+        p.vdbe().add_op2(op::YIELD, reg_addr_a, label_end);
+        p.comment("next-A");
+        p.vdbe().goto(addr_eof_b);
+    }
+    let mut addr_alt_b = p.vdbe().add_op2(op::GOSUB, reg_out_a, addr_out_a);
+    p.comment("out-A");
+    p.vdbe().add_op2(op::YIELD, reg_addr_a, addr_eof_a);
+    p.comment("next-A");
+    p.vdbe().goto(label_cmpr);
+    let addr_aeq_b;
+    if o == tk::ALL {
+        addr_aeq_b = addr_alt_b;
+    } else if o == tk::INTERSECT {
+        addr_aeq_b = addr_alt_b;
+        addr_alt_b += 1;
+    } else {
+        addr_aeq_b = addr_alt_b + 1;
+    }
+    let mut addr_agt_b = p.current_addr();
+    if o == tk::ALL || o == tk::UNION {
+        p.vdbe().add_op2(op::GOSUB, reg_out_b, addr_out_b);
+        p.comment("out-B");
+        p.vdbe().add_op2(op::YIELD, reg_addr_b, addr_eof_b);
+        p.comment("next-B");
+        p.vdbe().goto(label_cmpr);
+    } else {
+        addr_agt_b += 1;
+    }
+    p.vdbe().jump_here(addr1);
+    p.vdbe().add_op2(op::YIELD, reg_addr_a, addr_eof_a_no_b);
+    p.comment("next-A");
+    p.vdbe().add_op2(op::YIELD, reg_addr_b, addr_eof_b);
+    p.comment("next-B");
+    if let Some(pm) = &permute {
+        p.vdbe()
+            .add_op4(op::PERMUTATION, 0, 0, 0, P4::IntArray(pm[1..].to_vec()));
+    }
+    p.resolve_label(label_cmpr);
+    let v = p.vdbe();
+    v.add_op4(
+        op::COMPARE,
+        dest_a.i_sdst,
+        dest_b.i_sdst,
+        n_order_by as i32,
+        P4::KeyInfo(Arc::new(key_merge)),
+    );
+    if permute.is_some() {
+        v.change_p5(OPFLAG_PERMUTE);
+    }
+    v.add_op3(op::JUMP, addr_alt_b, addr_aeq_b, addr_agt_b);
+    v.resolve_label(label_end);
+    prior.order_by = None;
+    nth_prior(s, split_d).prior = Some(prior);
+    p.explain_pop();
+    p.n_err != 0
+}
+
+/// `OPFLAG_PERMUTE`
+const OPFLAG_PERMUTE: u16 = 0x01;
+
+/// `minMaxQuery`: whether the aggregate `f` is a `min()` or `max()` the
+/// planner can answer from an index (here only whether it hands an ORDER
+/// BY to `sqlite3WhereBegin`).
+fn min_max_query(f: &Expr) -> bool {
+    let Some(l) = f.list() else { return false };
+    if l.a.len() != 1 || f.has(ep::WIN_FUNC) {
+        return false;
+    }
+    let name = f.token.as_deref().unwrap_or_default();
+    crate::util::strings::str_icmp(name, b"min") == 0
+        || crate::util::strings::str_icmp(name, b"max") == 0
+}
+
+/// `havingToWhere`: moves the HAVING terms that depend only on the GROUP
+/// BY terms into the WHERE clause.
+fn having_to_where(p: &mut Parse, s: &mut Select, group_by: &ExprList) {
+    fn walk(p: &mut Parse, e: &mut Box<Expr>, gb: &ExprList, w: &mut Option<Box<Expr>>) {
+        if e.op == tk::AND {
+            if let Some(l) = e.left.as_mut() {
+                walk(p, l, gb, w);
+            }
+            if let Some(r) = e.right.as_mut() {
+                walk(p, r, gb, w);
+            }
+            return;
+        }
+        if super::agg::is_constant_or_group_by(p, e, gb)
+            && !super::exprcode::always_false(e)
+            && e.agg == 0
+        {
+            let old = std::mem::replace(e, super::expr::expr_int32(1));
+            *w = super::expr::expr_and(p, w.take(), Some(old));
+        }
+    }
+    let mut h = s.having.take();
+    let mut w = s.where_.take();
+    if let Some(e) = h.as_mut() {
+        walk(p, e, group_by, &mut w);
+    }
+    s.having = h;
+    s.where_ = w;
+}
+
+/// `assignAggregateRegisters`
+fn assign_aggregate_registers(p: &mut Parse, ai: usize) {
+    let a = &mut p.agg_infos[ai];
+    a.i_first_reg = p.n_mem + 1;
+    p.n_mem += (a.cols.len() + a.funcs.len()) as i32;
+}
+
+/// The argument list of an aggregate function's expression.
+fn agg_args(f: &Expr) -> Option<&ExprList> {
+    f.list()
+}
+
+/// The ORDER BY list of an aggregate function (`pFExpr->pLeft->x.pList`).
+fn agg_order_by(f: &Expr) -> Option<&ExprList> {
+    f.left.as_deref().and_then(Expr::list)
+}
+
+/// `resetAccumulator`
+fn reset_accumulator(p: &mut Parse, ai: usize) {
+    let n_reg = (p.agg_infos[ai].funcs.len() + p.agg_infos[ai].cols.len()) as i32;
+    if n_reg == 0 || p.n_err > 0 {
+        return;
+    }
+    let first = p.agg_infos[ai].i_first_reg;
+    p.vdbe().add_op3(op::NULL, 0, first, first + n_reg - 1);
+    for i in 0..p.agg_infos[ai].funcs.len() {
+        let f = p.agg_infos[ai].funcs[i].clone();
+        if f.i_distinct >= 0 {
+            match agg_args(&f.f_expr) {
+                Some(l) if l.a.len() == 1 => {
+                    let k = key_info_from_expr_list(p, l, 0, 0);
+                    let addr = p.vdbe().add_op4(
+                        op::OPEN_EPHEMERAL,
+                        f.i_distinct,
+                        0,
+                        0,
+                        P4::KeyInfo(Arc::new(k)),
+                    );
+                    p.agg_infos[ai].funcs[i].i_dist_addr = addr;
+                    p.explain_qp(
+                        false,
+                        format!("USE TEMP B-TREE FOR {}(DISTINCT)", f.func.name),
+                    );
+                }
+                _ => {
+                    p.error_msg("DISTINCT aggregates must have exactly one argument");
+                    p.agg_infos[ai].funcs[i].i_distinct = -1;
+                }
+            }
+        }
+        if f.i_ob_tab >= 0 {
+            let ob = agg_order_by(&f.f_expr).expect("an ORDER BY");
+            let n_args = agg_args(&f.f_expr).map_or(0, |l| l.a.len());
+            let mut n_extra = 0;
+            if !f.b_ob_unique {
+                n_extra += 1;
+            }
+            if f.b_ob_payload {
+                n_extra += n_args;
+            }
+            if f.b_use_subtype {
+                n_extra += n_args;
+            }
+            let mut k = key_info_from_expr_list(p, ob, 0, n_extra);
+            if !f.b_ob_unique && p.n_err == 0 {
+                k.n_key_field += 1;
+            }
+            p.vdbe().add_op4(
+                op::OPEN_EPHEMERAL,
+                f.i_ob_tab,
+                (ob.a.len() + n_extra) as i32,
+                0,
+                P4::KeyInfo(Arc::new(k)),
+            );
+            p.explain_qp(
+                false,
+                format!("USE TEMP B-TREE FOR {}(ORDER BY)", f.func.name),
+            );
+        }
+    }
+}
+
+/// `updateAccumulator`
+fn update_accumulator(p: &mut Parse, reg_acc: i32, ai: usize, e_distinct_type: u8) {
+    if p.n_err > 0 {
+        return;
+    }
+    let mut reg_hit = 0;
+    p.agg_infos[ai].direct_mode = true;
+    for i in 0..p.agg_infos[ai].funcs.len() {
+        let mut fe =
+            std::mem::replace(&mut p.agg_infos[ai].funcs[i].f_expr, Box::new(Expr::new(0)));
+        let f = p.agg_infos[ai].funcs[i].clone();
+        let mut addr_next = 0;
+        let n_arg;
+        let reg_agg;
+        let mut reg_agg_sz = 0;
+        let mut reg_distinct = 0;
+        if f.i_ob_tab >= 0 {
+            n_arg = agg_args(&fe).map_or(0, |l| l.a.len()) as i32;
+            let n_ob = agg_order_by(&fe).expect("an ORDER BY").a.len() as i32;
+            reg_agg_sz = n_ob;
+            if !f.b_ob_unique {
+                reg_agg_sz += 1;
+            }
+            if f.b_ob_payload {
+                reg_agg_sz += n_arg;
+            }
+            if f.b_use_subtype {
+                reg_agg_sz += n_arg;
+            }
+            reg_agg_sz += 1;
+            reg_agg = p.get_temp_range(reg_agg_sz);
+            reg_distinct = reg_agg;
+            if let Some(ExprX::List(ob)) = fe.left.as_deref_mut().map(|x| &mut x.x) {
+                expr_code_expr_list(p, ob, reg_agg, 0, ecel::DUP);
+            }
+            let mut jj = n_ob;
+            if !f.b_ob_unique {
+                p.vdbe().add_op2(op::SEQUENCE, f.i_ob_tab, reg_agg + jj);
+                jj += 1;
+            }
+            if f.b_ob_payload {
+                reg_distinct = reg_agg + jj;
+                if let ExprX::List(l) = &mut fe.x {
+                    expr_code_expr_list(p, l, reg_distinct, 0, ecel::DUP);
+                }
+                jj += n_arg;
+            }
+            if f.b_use_subtype {
+                let reg_base = if f.b_ob_payload {
+                    reg_distinct
+                } else {
+                    reg_agg
+                };
+                for kk in 0..n_arg {
+                    p.vdbe()
+                        .add_op2(op::GET_SUBTYPE, reg_base + kk, reg_agg + jj);
+                    jj += 1;
+                }
+            }
+        } else if let ExprX::List(l) = &mut fe.x {
+            n_arg = l.a.len() as i32;
+            reg_agg = p.get_temp_range(n_arg);
+            reg_distinct = reg_agg;
+            expr_code_expr_list(p, l, reg_agg, 0, ecel::DUP);
+        } else {
+            n_arg = 0;
+            reg_agg = 0;
+        }
+        if f.i_distinct >= 0 {
+            if let Some(l) = agg_args(&fe) {
+                if addr_next == 0 {
+                    addr_next = p.make_label();
+                }
+                let d = code_distinct(p, e_distinct_type, f.i_distinct, addr_next, l, reg_distinct);
+                p.agg_infos[ai].funcs[i].i_distinct = d;
+            }
+        }
+        if f.i_ob_tab >= 0 {
+            let v = p.vdbe();
+            v.add_op3(
+                op::MAKE_RECORD,
+                reg_agg,
+                reg_agg_sz - 1,
+                reg_agg + reg_agg_sz - 1,
+            );
+            v.add_op4_int(
+                op::IDX_INSERT,
+                f.i_ob_tab,
+                reg_agg + reg_agg_sz - 1,
+                reg_agg,
+                reg_agg_sz - 1,
+            );
+            p.release_temp_range(reg_agg, reg_agg_sz);
+        } else {
+            if f.func.func_flags & super::codegen::funcflag::NEEDCOLL != 0 {
+                let mut coll = None;
+                if let Some(l) = agg_args(&fe) {
+                    for it in &l.a {
+                        coll =
+                            super::codegen::expr_coll(p, it.expr.as_deref().expect("an argument"));
+                        if coll.is_some() {
+                            break;
+                        }
+                    }
+                }
+                let enc = p.db.enc;
+                let coll = coll.unwrap_or_else(|| super::codegen::coll_seq(b"BINARY", enc));
+                if reg_hit == 0 && p.agg_infos[ai].n_accumulator != 0 {
+                    p.n_mem += 1;
+                    reg_hit = p.n_mem;
+                }
+                p.vdbe()
+                    .add_op4(op::COLL_SEQ, reg_hit, 0, 0, P4::CollSeq(coll));
+            }
+            let reg = p.agg_infos[ai].func_reg(i as i32);
+            let v = p.vdbe();
+            v.add_op3(op::AGG_STEP, 0, reg_agg, reg);
+            v.append_p4(P4::FuncDef(f.func.clone()));
+            v.change_p5(n_arg as u16);
+            p.release_temp_range(reg_agg, n_arg);
+        }
+        if addr_next != 0 {
+            p.resolve_label(addr_next);
+        }
+        p.agg_infos[ai].funcs[i].f_expr = fe;
+        if p.n_err > 0 {
+            return;
+        }
+    }
+    if reg_hit == 0 && p.agg_infos[ai].n_accumulator != 0 {
+        reg_hit = reg_acc;
+    }
+    let mut addr_hit_test = 0;
+    if reg_hit != 0 {
+        addr_hit_test = p.vdbe().add_op1(op::IF, reg_hit);
+    }
+    for i in 0..p.agg_infos[ai].n_accumulator as usize {
+        let mut c = p.agg_infos[ai].cols[i].c_expr.clone();
+        let reg = p.agg_infos[ai].column_reg(i as i32);
+        expr_code(p, &mut c, reg);
+        if p.n_err > 0 {
+            return;
+        }
+    }
+    p.agg_infos[ai].direct_mode = false;
+    if addr_hit_test != 0 {
+        p.vdbe().jump_here_or_pop_inst(addr_hit_test);
+    }
+}
+
+/// `finalizeAggFunctions`
+fn finalize_agg_functions(p: &mut Parse, ai: usize) {
+    for i in 0..p.agg_infos[ai].funcs.len() {
+        if p.n_err > 0 {
+            return;
+        }
+        let f = p.agg_infos[ai].funcs[i].clone();
+        let n_list = agg_args(&f.f_expr).map(|l| l.a.len() as i32);
+        let reg = p.agg_infos[ai].func_reg(i as i32);
+        if f.i_ob_tab >= 0 {
+            let n_arg = n_list.unwrap_or(0);
+            let reg_agg = p.get_temp_range(n_arg);
+            let n_key = if f.b_ob_payload {
+                agg_order_by(&f.f_expr).map_or(0, |l| l.a.len() as i32) + i32::from(!f.b_ob_unique)
+            } else {
+                0
+            };
+            let i_top = p.vdbe().add_op1(op::REWIND, f.i_ob_tab);
+            for j in (0..n_arg).rev() {
+                p.vdbe()
+                    .add_op3(op::COLUMN, f.i_ob_tab, n_key + j, reg_agg + j);
+            }
+            if f.b_use_subtype {
+                let reg_subtype = p.get_temp_reg();
+                let i_base_col = n_key + n_arg + i32::from(!f.b_ob_payload && !f.b_ob_unique);
+                for j in (0..n_arg).rev() {
+                    let v = p.vdbe();
+                    v.add_op3(op::COLUMN, f.i_ob_tab, i_base_col + j, reg_subtype);
+                    v.add_op2(op::SET_SUBTYPE, reg_subtype, reg_agg + j);
+                }
+                p.release_temp_reg(reg_subtype);
+            }
+            let v = p.vdbe();
+            v.add_op3(op::AGG_STEP, 0, reg_agg, reg);
+            v.append_p4(P4::FuncDef(f.func.clone()));
+            v.change_p5(n_arg as u16);
+            v.add_op2(op::NEXT, f.i_ob_tab, i_top + 1);
+            v.jump_here(i_top);
+            p.release_temp_range(reg_agg, n_arg);
+        }
+        let v = p.vdbe();
+        v.add_op2(op::AGG_FINAL, reg, n_list.unwrap_or(0));
+        v.append_p4(P4::FuncDef(f.func.clone()));
+    }
+}
+
+/// The aggregate branch of `sqlite3Select` (tag-select-0800): a SELECT
+/// with aggregate functions, a GROUP BY clause or both.
+fn code_aggregate(
+    p: &mut Parse,
+    s: &mut Select,
+    sort: &mut SortCtx,
+    order_by: &mut Option<Box<ExprList>>,
+    dist: &DistinctCtx,
+    dest: &mut SelectDest,
+) {
+    let mut group_by = s.group_by.take();
+    let mut order_by_grp = false;
+    if let Some(gb) = group_by.as_deref_mut() {
+        if let Some(el) = s.e_list.as_deref_mut() {
+            for it in &mut el.a {
+                it.i_alias = 0;
+            }
+        }
+        for it in &mut gb.a {
+            it.i_alias = 0;
+        }
+        if s.n_select_row > 66 {
+            s.n_select_row = 66;
+        }
+        if copy_sort_order(gb, order_by.as_deref())
+            && expr_list_compare(Some(gb), order_by.as_deref(), -1) == 0
+        {
+            order_by_grp = true;
+        }
+    } else {
+        s.n_select_row = 0;
+    }
+    let addr_end = p.make_label();
+    let ai = p.agg_infos.len();
+    p.agg_infos.push(super::agg::AggInfo {
+        sel_id: s.sel_id,
+        n_sorting_column: group_by.as_ref().map_or(0, |g| g.a.len() as u32),
+        group_by: group_by.clone(),
+        ..Default::default()
+    });
+    super::agg::analyze_agg_list(p, ai, s.e_list.as_deref_mut());
+    super::agg::analyze_agg_list(p, ai, order_by.as_deref_mut());
+    if s.having.is_some() {
+        if let Some(gb) = group_by.as_deref() {
+            having_to_where(p, s, gb);
+        }
+        super::agg::analyze_aggregates(p, ai, s.having.as_deref_mut());
+    }
+    p.agg_infos[ai].n_accumulator = p.agg_infos[ai].cols.len() as i32;
+    let min_max = group_by.is_none()
+        && s.having.is_none()
+        && p.agg_infos[ai].funcs.len() == 1
+        && min_max_query(&p.agg_infos[ai].funcs[0].f_expr);
+    super::agg::analyze_agg_func_args(p, ai);
+    if p.n_err > 0 {
+        s.group_by = group_by;
+        return;
+    }
+    let sel_id = s.sel_id;
+    if let Some(gb) = group_by.as_deref_mut() {
+        let n_gb = gb.a.len() as i32;
+        let dist_flag = {
+            let f = &p.agg_infos[ai].funcs;
+            f.len() == 1 && f[0].i_distinct >= 0 && agg_args(&f[0].f_expr).is_some()
+        };
+        p.agg_infos[ai].sorting_idx = p.n_tab;
+        p.n_tab += 1;
+        let n_col = p.agg_infos[ai].cols.len();
+        let k = Arc::new(key_info_from_expr_list(p, gb, 0, n_col));
+        let sorting_idx = p.agg_infos[ai].sorting_idx;
+        let n_sorting = p.agg_infos[ai].n_sorting_column as i32;
+        let addr_sorting_idx = p.vdbe().add_op4(
+            op::SORTER_OPEN,
+            sorting_idx,
+            n_sorting,
+            0,
+            P4::KeyInfo(k.clone()),
+        );
+        p.n_mem += 1;
+        let i_use_flag = p.n_mem;
+        p.n_mem += 1;
+        let i_abort_flag = p.n_mem;
+        p.n_mem += 1;
+        let reg_output_row = p.n_mem;
+        let addr_output_row = p.make_label();
+        p.n_mem += 1;
+        let reg_reset = p.n_mem;
+        let addr_reset = p.make_label();
+        let i_amem = p.n_mem + 1;
+        p.n_mem += n_gb;
+        let i_bmem = p.n_mem + 1;
+        p.n_mem += n_gb;
+        p.vdbe().add_op2(op::INTEGER, 0, i_abort_flag);
+        p.comment("clear abort flag");
+        p.vdbe().add_op3(op::NULL, 0, i_amem, i_amem + n_gb - 1);
+        super::exprcode::null_register_range(p, i_amem, n_gb);
+        p.vdbe().add_op2(op::GOSUB, reg_reset, addr_reset);
+        let wctrl = (if dist.is_tnct == 2 {
+            wf::DISTINCTBY
+        } else {
+            wf::GROUPBY
+        }) | (if order_by_grp { wf::SORTBYGROUP } else { 0 })
+            | (if dist_flag {
+                wf::WANT_DISTINCT | wf::AGG_DISTINCT
+            } else {
+                0
+            });
+        let w = where_begin_no_tables(
+            p,
+            s.where_.as_deref(),
+            Some(gb.a.len()),
+            gb.a.len() + 1,
+            s.sel_flags,
+            wctrl,
+        );
+        assign_aggregate_registers(p, ai);
+        let e_dist = w.e_distinct;
+        if w.n_ob_sat != n_gb {
+            // (Rows in no particular order come with step 6.)
+            p.not_yet("a sorted GROUP BY");
+            s.group_by = group_by;
+            return;
+        }
+        for j in 0..gb.a.len() {
+            let i_order_by_col = usize::from(gb.a[j].i_order_by_col);
+            p.agg_infos[ai].direct_mode = true;
+            expr_code(
+                p,
+                gb.a[j].expr.as_deref_mut().expect("a term"),
+                i_bmem + j as i32,
+            );
+            if i_order_by_col > 0 {
+                let x = s
+                    .e_list
+                    .as_deref_mut()
+                    .and_then(|l| l.a[i_order_by_col - 1].expr.as_deref_mut())
+                    .expect("a result column");
+                let base = super::expr::skip_collate_and_likely(x).op;
+                if base != tk::AGG_COLUMN && base != tk::REGISTER {
+                    super::exprcode::expr_to_register(x, i_amem + j as i32);
+                }
+            }
+        }
+        p.vdbe()
+            .add_op4(op::COMPARE, i_amem, i_bmem, n_gb, P4::KeyInfo(k));
+        let addr1 = p.current_addr();
+        p.vdbe().add_op3(op::JUMP, addr1 + 1, 0, addr1 + 1);
+        p.vdbe().add_op2(op::GOSUB, reg_output_row, addr_output_row);
+        p.comment(format!("output one row of {sel_id}"));
+        expr_code_move(p, i_bmem, i_amem, n_gb);
+        p.vdbe().add_op2(op::IF_POS, i_abort_flag, addr_end);
+        p.comment("check abort flag");
+        p.vdbe().add_op2(op::GOSUB, reg_reset, addr_reset);
+        p.comment(format!("reset accumulator {sel_id}"));
+        p.vdbe().jump_here(addr1);
+        update_accumulator(p, i_use_flag, ai, e_dist);
+        p.vdbe().add_op2(op::INTEGER, 1, i_use_flag);
+        p.comment(format!("indicate data in accumulator {sel_id}"));
+        // sqlite3WhereEnd
+        p.resolve_label(w.i_break);
+        p.vdbe().change_to_noop(addr_sorting_idx);
+        p.vdbe().add_op2(op::GOSUB, reg_output_row, addr_output_row);
+        p.comment(format!("output final row of {sel_id}"));
+        p.vdbe().add_op2(op::GOTO, 0, addr_end);
+        let addr_set_abort = p.current_addr();
+        p.vdbe().add_op2(op::INTEGER, 1, i_abort_flag);
+        p.comment("set abort flag");
+        p.vdbe().add_op1(op::RETURN, reg_output_row);
+        p.resolve_label(addr_output_row);
+        let addr_out = p.current_addr();
+        p.vdbe().add_op2(op::IF_POS, i_use_flag, addr_out + 2);
+        p.comment(format!("Groupby result generator entry point {sel_id}"));
+        p.vdbe().add_op1(op::RETURN, reg_output_row);
+        finalize_agg_functions(p, ai);
+        if let Some(h) = s.having.as_deref_mut() {
+            if_false(p, h, addr_out + 1, JUMPIFNULL);
+        }
+        let mut ob = order_by.take();
+        let has_ob = ob.is_some();
+        select_inner_loop(
+            p,
+            s,
+            if has_ob { Some(sort) } else { None },
+            ob.as_deref_mut(),
+            Some(dist),
+            dest,
+            addr_out + 1,
+            addr_set_abort,
+        );
+        *order_by = ob;
+        p.vdbe().add_op1(op::RETURN, reg_output_row);
+        p.comment(format!("end groupby result generator {sel_id}"));
+        p.resolve_label(addr_reset);
+        reset_accumulator(p, ai);
+        p.vdbe().add_op2(op::INTEGER, 0, i_use_flag);
+        p.comment(format!("indicate accumulator {sel_id} empty"));
+        p.vdbe().add_op1(op::RETURN, reg_reset);
+        if dist_flag && e_dist != distinct::NOOP {
+            let f = &p.agg_infos[ai].funcs[0];
+            let (d, a) = (f.i_distinct, f.i_dist_addr);
+            fix_distinct_open_eph(p, e_dist, d, a);
+        }
+    } else {
+        let mut reg_acc = 0;
+        let mut n_distinct = None;
+        if p.agg_infos[ai].n_accumulator != 0 {
+            let needcoll = p.agg_infos[ai].funcs.iter().any(|f| {
+                !f.f_expr.has(ep::WIN_FUNC)
+                    && f.func.func_flags & super::codegen::funcflag::NEEDCOLL != 0
+            });
+            if !needcoll {
+                p.n_mem += 1;
+                reg_acc = p.n_mem;
+                p.vdbe().add_op2(op::INTEGER, 0, reg_acc);
+            }
+        } else if p.agg_infos[ai].funcs.len() == 1 && p.agg_infos[ai].funcs[0].i_distinct >= 0 {
+            n_distinct = agg_args(&p.agg_infos[ai].funcs[0].f_expr).map(|l| l.a.len());
+        }
+        assign_aggregate_registers(p, ai);
+        reset_accumulator(p, ai);
+        let wctrl = if n_distinct.is_some() {
+            wf::WANT_DISTINCT | wf::AGG_DISTINCT
+        } else {
+            0
+        } | if min_max { wf::ORDERBY_MIN } else { 0 };
+        let w = where_begin_no_tables(
+            p,
+            s.where_.as_deref(),
+            if min_max { Some(1) } else { None },
+            n_distinct.unwrap_or(0),
+            s.sel_flags,
+            wctrl,
+        );
+        let e_dist = w.e_distinct;
+        update_accumulator(p, reg_acc, ai, e_dist);
+        if e_dist != distinct::NOOP {
+            if let Some(f) = p.agg_infos[ai].funcs.first() {
+                let (d, a) = (f.i_distinct, f.i_dist_addr);
+                fix_distinct_open_eph(p, e_dist, d, a);
+            }
+        }
+        if reg_acc != 0 {
+            p.vdbe().add_op2(op::INTEGER, 1, reg_acc);
+        }
+        // sqlite3WhereEnd
+        p.resolve_label(w.i_break);
+        finalize_agg_functions(p, ai);
+        *order_by = None;
+        if let Some(h) = s.having.as_deref_mut() {
+            if_false(p, h, addr_end, JUMPIFNULL);
+        }
+        select_inner_loop(p, s, None, None, None, dest, addr_end, addr_end);
+    }
+    p.resolve_label(addr_end);
+    s.group_by = group_by;
+}

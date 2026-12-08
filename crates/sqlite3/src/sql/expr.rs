@@ -297,6 +297,7 @@ fn dup_node(p: &Expr, reduce: bool, in_buf: bool) -> Expr {
         n.i_table = p.i_table;
         n.i_column = p.i_column;
         n.i_agg = p.i_agg;
+        n.agg = p.agg;
         n.w = p.w;
         n.y = p.y.clone();
     } else {
@@ -930,6 +931,11 @@ fn expr_is_const(p: Option<&Parse>, e: &mut Expr, code: i32) -> bool {
     let mut w = ConstWalker { p, code };
     walk_expr_nn(&mut w, e);
     w.code != 0
+}
+
+/// `exprIsConst` with C's `initFlag`.
+pub fn expr_is_const_code(p: Option<&Parse>, e: &mut Expr, code: i32) -> bool {
+    expr_is_const(p, e, code)
 }
 
 /// `sqlite3ExprIsConstant`: whether `e` is constant (no columns,

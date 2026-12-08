@@ -18,7 +18,8 @@ use super::strings::at;
 use crate::utf::Encoding;
 
 const LARGEST_INT64: i64 = i64::MAX;
-const SMALLEST_INT64: i64 = i64::MIN;
+/// `SMALLEST_INT64`
+pub const SMALLEST_INT64: i64 = i64::MIN;
 const LARGEST_UINT64: u64 = u64::MAX;
 
 /// `sqlite3IsNaN`

@@ -89,6 +89,49 @@ pub struct Parse<'a> {
     /// and prints it here (see `tools/golden/resolve_patch.py`); the code
     /// generator that would do so is not ported yet.
     pub resolve_trace: Option<Vec<u8>>,
+    /// `pVdbe`: the program being generated.
+    pub v: Option<Box<crate::vdbe::program::Vdbe>>,
+    /// `nMem`: registers handed out.
+    pub n_mem: i32,
+    /// `aTempReg[0..nTempReg]`: released single registers (at most 8).
+    pub temp_regs: Vec<i32>,
+    /// `nRangeReg`
+    pub n_range_reg: i32,
+    /// `iRangeReg`
+    pub i_range_reg: i32,
+    /// `okConstFactor`: constant expressions may be moved to the end.
+    pub ok_const_factor: bool,
+    /// `pConstExpr`: the factored constant expressions, with their
+    /// registers and whether they may be shared (`fg.reusable`).
+    pub const_expr: Vec<(Box<super::ast::Expr>, i32, bool)>,
+    /// `cookieMask`: the databases whose schema cookie is checked.
+    pub cookie_mask: u32,
+    /// `writeMask`: the databases written.
+    pub write_mask: u32,
+    /// `iSelfTab`
+    pub i_self_tab: i32,
+    /// `withinRJSubrtn`
+    pub within_rj_subrtn: u8,
+    /// `mSubrtnSig`
+    pub m_subrtn_sig: u8,
+    /// `nQueryLoop`
+    pub n_query_loop: i16,
+    /// The aggregate contexts of the SELECTs being coded (`AggInfo`);
+    /// `Expr::agg` refers to them (1-based).
+    pub agg_infos: Vec<super::agg::AggInfo>,
+    /// When set, "cmd ::= select" generates the SELECT's program (the step
+    /// 5 tests); the rest of the compiler does not call the code generator
+    /// yet.
+    pub code_select: bool,
+    /// Programs get `OP_Explain` instructions even outside `EXPLAIN QUERY
+    /// PLAN`, as C's `SQLITE_DEBUG` builds do (for the tests).
+    pub explain_always: bool,
+    /// The subqueries a `TK_SELECT_COLUMN` coded (C shares the node): its
+    /// SELECT number, result register and `op2`.
+    pub subq_columns: Vec<(u32, i32, u8)>,
+    /// Set when the code generator meets something it cannot code yet (a
+    /// FROM clause: the query planner is step 6): what it was.
+    pub unsupported: Option<&'static str>,
 }
 
 impl<'a> Parse<'a> {
@@ -129,6 +172,24 @@ impl<'a> Parse<'a> {
             n_nest_sel: 0,
             b_has_exists: false,
             resolve_trace: None,
+            v: None,
+            n_mem: 0,
+            temp_regs: Vec::new(),
+            n_range_reg: 0,
+            i_range_reg: 0,
+            ok_const_factor: false,
+            const_expr: Vec::new(),
+            cookie_mask: 0,
+            write_mask: 0,
+            i_self_tab: 0,
+            within_rj_subrtn: 0,
+            m_subrtn_sig: 0,
+            n_query_loop: 0,
+            agg_infos: Vec::new(),
+            code_select: false,
+            explain_always: false,
+            subq_columns: Vec::new(),
+            unsupported: None,
         }
     }
 

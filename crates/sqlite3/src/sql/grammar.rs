@@ -278,7 +278,9 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             }
             2 /* cmdx ::= cmd */ => {
                 // sqlite3FinishCoding
-                if self.p.n_err == 0 && self.p.nested == 0 {
+                if self.p.code_select && self.p.v.is_some() {
+                    self.p.finish_coding();
+                } else if self.p.n_err == 0 && self.p.nested == 0 {
                     self.p.done = true;
                 }
                 Minor::None
@@ -599,6 +601,14 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 self.dump(rule, |_, tv| tv.select(s.as_deref(), false));
                 if self.p.resolve_trace.is_some() {
                     self.resolve(s.as_deref_mut());
+                } else if self.p.code_select {
+                    let fixed = self.p.db.m_db_flags & crate::connection::DBFLAG_ENCODING_FIXED != 0;
+                    if fixed || super::prepare::read_schema(self.p) == crate::error::ErrorCode::OK {
+                        if let Some(s) = s.as_deref_mut() {
+                            let mut dest = super::selectcode::SelectDest::new(super::selectcode::srt::OUTPUT, 0);
+                            super::selectcode::select_code(self.p, s, &mut dest);
+                        }
+                    }
                 }
                 Minor::None
             }
