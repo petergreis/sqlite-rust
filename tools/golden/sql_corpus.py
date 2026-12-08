@@ -2,12 +2,12 @@
 """Extract SQL from SQLite's Tcl test scripts, as a corpus for the parser
 and compiler comparisons.
 
-usage: sql_corpus.py SQLITE_SRC/test EVERY > corpus.txt
+usage: sql_corpus.py SQLITE_SRC/test EVERY [FIRST] > corpus.txt
 
 Takes the braced SQL of execsql, catchsql, db eval, do_execsql_test,
 do_catchsql_test and do_eqp_test, one block per line, hex-encoded (a block
 may hold several statements; the harness splits it), from every EVERY-th
-test file, whole, so that a file's statements find the tables its earlier
+test file (starting with the FIRST-th, default 0), whole, so that a file's statements find the tables its earlier
 ones made.  A line "# NAME" starts each file.
 """
 import os
@@ -15,6 +15,7 @@ import re
 import sys
 
 testdir, every = sys.argv[1], int(sys.argv[2])
+first = int(sys.argv[3]) if len(sys.argv) > 3 else 0
 CMD = re.compile(r'(?:\bexecsql|\bcatchsql|\bdb\s+eval|\bdo_execsql_test\s+\S+|'
                  r'\bdo_catchsql_test\s+\S+|\bdo_eqp_test\s+\S+)\s*\{')
 
@@ -38,7 +39,7 @@ def braced(s, i):
 nfiles = nblocks = 0
 seen = set()
 names = sorted(n for n in os.listdir(testdir) if n.endswith('.test'))
-for name in names[::every]:
+for name in names[first::every]:
     try:
         s = open(os.path.join(testdir, name), encoding='utf-8').read()
     except UnicodeDecodeError:

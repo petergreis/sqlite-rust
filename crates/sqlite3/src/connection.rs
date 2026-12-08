@@ -174,6 +174,8 @@ pub struct Connection {
     pub n_deferred_imm_cons: i64,
     /// `mDbFlags`: `DBFLAG_*`.
     pub m_db_flags: u32,
+    /// `dbOptFlags`: the optimizations turned off (`SQLITE_TESTCTRL_OPTIMIZATIONS`).
+    pub db_opt_flags: u32,
     /// `nVdbeRead`: running statements that read.
     pub n_vdbe_read: i32,
     /// `nVdbeWrite`: running statements that write.
@@ -277,6 +279,7 @@ impl Connection {
             n_deferred_cons: 0,
             n_deferred_imm_cons: 0,
             m_db_flags: 0,
+            db_opt_flags: 0,
             n_vdbe_read: 0,
             n_vdbe_write: 0,
             n_v_destroy: 0,
