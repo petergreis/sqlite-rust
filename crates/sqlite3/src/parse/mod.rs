@@ -4,6 +4,8 @@
 
 pub mod complete;
 pub mod keywords;
+pub mod lemon;
+pub mod tables;
 pub mod token;
 pub mod tokenize;
 

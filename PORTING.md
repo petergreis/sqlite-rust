@@ -633,16 +633,68 @@ Checks for step 3a:
   operand that is both text and number (a state the code generator never
   produces).
 
-### Phase 6: SQL compiler
+### Phase 6: SQL compiler (in progress)
 
-`parse.y` (2173): plan is a Rust back end (template) for Lemon, so the
-grammar stays the single source of truth and the parser tables match C.
-Then `resolve.c`, `walker.c`, `expr.c`, `select.c`, `where.c`,
-`wherecode.c`, `whereexpr.c`, `insert.c`, `update.c`, `delete.c`,
-`upsert.c`, `build.c`, `alter.c`, `analyze.c`, `attach.c`, `auth.c`,
-`trigger.c`, `fkey.c`, `window.c`, `pragma.c` (+ `mkpragmatab.tcl`),
-`prepare.c`, `callback.c`, `vacuum.c`, `vtab.c`, `treeview.c`: about
-62,000 lines in all.
+`parse.y` (2173, made into `parse.c` by Lemon), `resolve.c`, `walker.c`,
+`expr.c`, `select.c`, `where.c`, `wherecode.c`, `whereexpr.c`,
+`insert.c`, `update.c`, `delete.c`, `upsert.c`, `build.c`, `alter.c`,
+`analyze.c`, `attach.c`, `auth.c`, `trigger.c`, `fkey.c`, `window.c`,
+`pragma.c` (+ `mkpragmatab.tcl`), `prepare.c`, `callback.c`, `vacuum.c`,
+`treeview.c`: about 70,000 lines in all (`vtab.c` waits for Phase 8).
+
+The oracle for most of the phase is the programs: C and the port compile
+the same SQL, and the instructions (opcode, P1 to P5, P4) must match, for
+a corpus of 20,000 statements taken from SQLite's own test scripts
+(`tools/golden/sql_corpus.py`, every third script, whole, so later
+statements see the tables earlier ones made), run in order.  The steps:
+
+1. ✅ The parser engine: Lemon's tables and driver, and the token loop of
+   `sqlite3RunParser`.  Checked with C's parser trace.
+2. Parse trees: `Expr`, `ExprList`, `IdList`, `SrcList`, `Select`,
+   `With`, `Window`, `Upsert`, `Returning`, and the grammar actions that
+   build them (the constructors of `expr.c`, `select.c`, `build.c` and
+   `parse.y`'s helpers).  Checked with `treeview.c`'s output.
+3. The schema: `Table`, `Column`, `Index`, `FKey`, `Trigger`, `Schema`;
+   reading `sqlite_schema` (`prepare.c`: `sqlite3Init`,
+   `sqlite3InitCallback`); `CREATE` statements made into schema objects.
+4. Name resolution (`resolve.c`, `walker.c`) and function and collation
+   lookup (`callback.c`).  Checked with the resolved trees.
+5. Code for expressions (`expr.c`) and simple queries (`select.c`).
+6. The query planner (`where.c`, `wherecode.c`, `whereexpr.c`) and the
+   rest of `select.c` (joins, subqueries, compound queries, aggregates,
+   flattening).
+7. `INSERT`, `UPDATE`, `DELETE`, `UPSERT`, `RETURNING`; triggers and
+   foreign keys.
+8. DDL and the rest: `build.c`, `alter.c`, `attach.c`, `analyze.c`,
+   `vacuum.c`, `auth.c`, window functions (`window.c`), `pragma.c`.
+
+| C source | Rust | Status | Notes |
+|---|---|---|---|
+| `parse.c` tables (Lemon's output for `parse.y`) | `parse/tables.rs` | ✅ | Generated (`tools/codegen/mkparser.py`): the action, lookahead, offset and default tables, the fallback table, rule sizes and left-hand sides, and the token and rule names for the trace, copied from the `parse.c` that Lemon makes, so the port parses with C's own tables. |
+| `tool/lempar.c` (the driver), `tokenize.c` (`sqlite3RunParser`) | `parse/lemon.rs` | ✅ | `Parser` with shift, reduce, fallback, the wildcard, syntax errors without recovery (as SQLite builds it), the growable stack (50 entries, then twice plus 100, up to `SQLITE_LIMIT_PARSER_DEPTH`), the overflow handler, and the trace.  The grammar's actions are an `Actions` implementation (step 2 on); `run_parser` is the token loop, on the existing `ParserTokens`. |
+
+Checks for step 1:
+
+* `golden_parser` (`tools/golden/parser_golden.c`, 20,663 statements):
+  C prepares each statement of the corpus, in order, with its parser trace
+  on (`SQLITE_DEBUG`, `PRAGMA parser_trace`), and records a hash of the
+  trace: every token in, shift, reduce (with the state popped back to),
+  fallback, wildcard, syntax error, stack growth and pop.  The port
+  parses the same statements with stub actions and must give the same
+  trace.  Where C's parse ended without error, or with an error from the
+  parser itself (a syntax error, "incomplete input", the recursion limit),
+  the whole trace and the error message must match (16,600 statements);
+  where one of C's actions stopped it (a missing table, a malformed number:
+  the port's actions come later), the trace up to that point must match.
+  Synthetic statements add nesting deep enough to grow the stack through
+  every size and overflow it, and input that ends early.  Everything
+  matches.  The C harness compiles a copy of the amalgamation patched
+  (`tools/golden/trace_patch.py`) so that parses nested in a statement's
+  (code from `sqlite3NestedParse`, schema loading, virtual-table
+  declarations) do not mix into or cut off its trace.
+* Planted bugs: 11 of 13 caught.  The 2 survivors are cases the corpus
+  never reaches: a shift-reduce on the very last rule number, and the
+  wildcard at the end of input.
 
 ### Phase 7: SQL functions and public API
 
@@ -657,7 +709,7 @@ added later.
 * R-Tree and Geopoly: `ext/rtree/rtree.c`, `geopoly.c` (about 6,900 lines,
   27 test files).
 * FTS5: `ext/fts5/*` (about 29,000 lines, about 149 test files).  Its
-  grammar `fts5parse.y` also goes through the Lemon back end.
+  grammar `fts5parse.y` goes through Lemon the same way as `parse.y`.
 
 ### Tests
 
@@ -892,8 +944,13 @@ if a fix no longer applies, which flags when upstream has changed the code.
    `unsafe` forbidden.  Tests start separate processes and check locks in
    both directions against C SQLite (through Python's `sqlite3` module).
    Windows equivalents come with the Windows VFS.
-2. **Parser generation.**  Write a Rust template for Lemon (recommended), or
-   hand-port the generated tables once.
+2. ~~Parser generation.~~  **Decided (2026-12-08):** neither a Rust
+   template for Lemon nor tables ported once by hand: `run.sh` runs C's own
+   Lemon on `parse.y` and `mkparser.py` copies the tables from the
+   `parse.c` it writes, so `parse.y` stays the single source of the
+   grammar and the tables are C's exactly.  The driver (`lempar.c`) is
+   ported by hand (it is small), and the rule actions are written in
+   Rust, matched to rules by number and checked against the rule names.
 3. **Public API shape.**  A safe Rust API first, with a C-ABI crate later if
    wanted.
 4. **Compile-time options.**  SQLite has hundreds of `SQLITE_OMIT_*` and

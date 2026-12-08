@@ -18,6 +18,10 @@
 #   crates/sqlite3/tests/data/vdbe_api.txt (tools/golden/vdbe_api_golden.c)
 #   crates/sqlite3/tests/data/vdbe_blob.txt
 #                                          (tools/golden/vdbe_blob_golden.c)
+#   crates/sqlite3/tests/data/parser.txt   (tools/golden/parser_golden.c,
+#                                          from SQL in the source tree's
+#                                          test scripts: needs the source
+#                                          tree, or SQLITE_TESTS=DIR/test)
 #
 # Each harness #includes the amalgamation (sqlite3.c), which makes the
 # internal functions (sqlite3PcacheFetch, sqlite3PagerWrite, ...) callable.
@@ -92,6 +96,19 @@ mkdir "$work/scratch5"
 echo "vdbe_api.txt (6 scenarios) ..."
 mkdir "$work/scratch6"
 "$work/vdbe_api_golden" "$work/scratch6" > "$data/vdbe_api.txt"
+if [ -n "${src:-}" ] || [ -n "${SQLITE_TESTS:-}" ]; then
+    tests=${SQLITE_TESTS:-$src/test}
+    echo "parser.txt (every third test script) ..."
+    mkdir "$work/trace" "$work/scratch8"
+    python3 "$here/trace_patch.py" "$amal/sqlite3.c" "$work/trace/sqlite3.c"
+    cp "$amal/sqlite3.h" "$work/trace/"
+    $cc -O1 -w -I"$work/trace" -DSQLITE_DEBUG "$here/parser_golden.c" \
+        -o "$work/parser_golden" -lm -lpthread
+    python3 "$here/sql_corpus.py" "$tests" 3 > "$work/corpus.txt"
+    "$work/parser_golden" "$work/corpus.txt" "$work/scratch8" > "$data/parser.txt"
+else
+    echo "parser.txt: skipped (needs the source tree's test scripts)"
+fi
 echo "vdbe_blob.txt (6 scenarios) ..."
 mkdir "$work/scratch7"
 "$work/vdbe_blob_golden" "$work/scratch7" > "$data/vdbe_blob.txt"
