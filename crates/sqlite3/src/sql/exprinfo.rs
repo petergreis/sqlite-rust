@@ -1,0 +1,629 @@
+//! What an expression is, once its names are resolved (`expr.c`):
+//! affinity, data type, collation, comparison of two expressions, whether
+//! it refers to a FROM clause.
+
+use crate::connection::Connection;
+use crate::util::strings::str_icmp;
+use crate::vdbe::mem::aff;
+
+use super::ast::*;
+use super::parse::Parse;
+use super::schema::{affinity_type, column_coll, Table};
+use super::tk;
+
+/// `f` on the table `t` refers to (`None` for the owner of a
+/// self-reference, or a table that is gone).
+pub fn with_tab<R>(db: &Connection, t: &TabRef, f: impl FnOnce(&Table) -> R) -> Option<R> {
+    match t {
+        TabRef::Owner => None,
+        TabRef::Schema { i_db, name } => db.dbs.get(*i_db)?.schema.tbl_hash.find(name).map(f),
+        TabRef::Eph(s) => Some(f(&s.lock())),
+    }
+}
+
+/// `f` on the table `t` refers to, to change it.
+pub fn with_tab_mut<R>(
+    db: &mut Connection,
+    t: &TabRef,
+    f: impl FnOnce(&mut Table) -> R,
+) -> Option<R> {
+    match t {
+        TabRef::Owner => None,
+        TabRef::Schema { i_db, name } => {
+            db.dbs.get_mut(*i_db)?.schema.tbl_hash.find_mut(name).map(f)
+        }
+        TabRef::Eph(s) => Some(f(&mut s.lock())),
+    }
+}
+
+/// The table of a resolved column (`y.pTab`).
+pub fn expr_tab(e: &Expr) -> Option<&TabRef> {
+    match &e.y {
+        ExprY::Tab(t) => Some(t),
+        _ => None,
+    }
+}
+
+/// `sqlite3TableColumnAffinity`
+pub fn table_column_affinity(t: &Table, i_col: i16) -> u8 {
+    if i_col < 0 || i_col as usize >= t.cols.len() {
+        aff::INTEGER
+    } else {
+        t.cols[i_col as usize].affinity
+    }
+}
+
+/// `SQLITE_AFF_NONE`
+pub const AFF_NONE: u8 = 0x40;
+/// `SQLITE_AFF_DEFER`
+pub const AFF_DEFER: u8 = 0x58;
+/// `SQLITE_AFF_FLEXNUM`
+pub const AFF_FLEXNUM: u8 = 0x46;
+
+/// `sqlite3ExprAffinity`
+pub fn expr_affinity(db: &Connection, e: &Expr) -> u8 {
+    let mut e = e;
+    let mut op = e.op;
+    loop {
+        if op == tk::COLUMN || (op == tk::AGG_COLUMN && matches!(e.y, ExprY::Tab(_))) {
+            return expr_tab(e)
+                .and_then(|t| with_tab(db, t, |t| table_column_affinity(t, e.i_column)))
+                .unwrap_or(aff::INTEGER);
+        }
+        if op == tk::SELECT {
+            if let Some(f) = e
+                .select()
+                .and_then(|s| s.e_list.as_deref())
+                .and_then(|l| l.a[0].expr.as_deref())
+            {
+                return expr_affinity(db, f);
+            }
+        }
+        if op == tk::CAST {
+            return affinity_type(e.token.as_deref().unwrap_or_default(), None);
+        }
+        if op == tk::SELECT_COLUMN {
+            if let Some(f) = e
+                .left
+                .as_deref()
+                .and_then(Expr::select)
+                .and_then(|s| s.e_list.as_deref())
+                .and_then(|l| l.a.get(e.i_column as usize))
+                .and_then(|it| it.expr.as_deref())
+            {
+                return expr_affinity(db, f);
+            }
+        }
+        if op == tk::VECTOR || (op == tk::FUNCTION && e.aff_expr == AFF_DEFER) {
+            if let Some(f) = e.list().and_then(|l| l.a[0].expr.as_deref()) {
+                return expr_affinity(db, f);
+            }
+        }
+        if e.has(ep::SKIP | ep::IF_NULL_ROW) {
+            if let Some(l) = e.left.as_deref() {
+                e = l;
+                op = e.op;
+                continue;
+            }
+        }
+        if op != tk::REGISTER {
+            break;
+        }
+        op = e.op2;
+        if op == tk::REGISTER {
+            break;
+        }
+    }
+    e.aff_expr
+}
+
+/// `sqlite3ExprDataType`
+pub fn expr_data_type(db: &Connection, e: Option<&Expr>) -> i32 {
+    let mut e = e;
+    while let Some(x) = e {
+        match x.op {
+            tk::COLLATE | tk::IF_NULL_ROW | tk::UPLUS => e = x.left.as_deref(),
+            tk::NULL => e = None,
+            tk::STRING => return 0x02,
+            tk::BLOB => return 0x04,
+            tk::CONCAT => return 0x06,
+            tk::VARIABLE | tk::AGG_FUNCTION | tk::FUNCTION => return 0x07,
+            tk::COLUMN
+            | tk::AGG_COLUMN
+            | tk::SELECT
+            | tk::CAST
+            | tk::SELECT_COLUMN
+            | tk::VECTOR => {
+                let a = expr_affinity(db, x);
+                if a >= aff::NUMERIC {
+                    return 0x05;
+                }
+                if a == aff::TEXT {
+                    return 0x06;
+                }
+                return 0x07;
+            }
+            tk::CASE => {
+                let mut res = 0;
+                if let Some(l) = x.list() {
+                    let mut i = 1;
+                    while i < l.a.len() {
+                        res |= expr_data_type(db, l.a[i].expr.as_deref());
+                        i += 2;
+                    }
+                    if l.a.len() % 2 == 1 {
+                        res |= expr_data_type(db, l.a[l.a.len() - 1].expr.as_deref());
+                    }
+                }
+                return res;
+            }
+            _ => return 0x01,
+        }
+    }
+    0
+}
+
+/// Whether collation `name` exists (BINARY, NOCASE and RTRIM until
+/// `sqlite3_create_collation` comes with Phase 7).
+pub fn coll_exists(name: &[u8]) -> bool {
+    [&b"BINARY"[..], b"NOCASE", b"RTRIM"]
+        .iter()
+        .any(|c| str_icmp(c, name) == 0)
+}
+
+/// `SQLITE_ERROR_MISSING_COLLSEQ`
+pub const ERROR_MISSING_COLLSEQ: crate::error::ErrorCode = crate::error::ErrorCode(1 | (1 << 8));
+
+/// `sqlite3GetCollSeq`'s failure: the error.
+pub fn no_such_collation(p: &mut Parse, name: &[u8]) {
+    p.error_msg(format!(
+        "no such collation sequence: {}",
+        crate::util::bstr::bstr(name)
+    ));
+    p.rc = ERROR_MISSING_COLLSEQ;
+}
+
+/// `sqlite3ExprCollSeq`: the name of the collation of `e`, if it has one
+/// (an error, and `None`, if it names one that does not exist).
+pub fn expr_coll_seq(p: &mut Parse, e: &Expr) -> Option<Vec<u8>> {
+    let mut coll: Option<Vec<u8>> = None;
+    let mut cur = Some(e);
+    while let Some(x) = cur {
+        let mut op = x.op;
+        if op == tk::REGISTER {
+            op = x.op2;
+        }
+        if (op == tk::AGG_COLUMN && matches!(x.y, ExprY::Tab(_)))
+            || op == tk::COLUMN
+            || op == tk::TRIGGER
+        {
+            if x.i_column >= 0 {
+                let c = expr_tab(x).and_then(|t| {
+                    with_tab(p.db, t, |t| {
+                        t.cols
+                            .get(x.i_column as usize)
+                            .and_then(column_coll)
+                            .map(<[u8]>::to_vec)
+                    })
+                });
+                // (sqlite3FindCollSeq of a NULL name: the default, BINARY.)
+                coll = Some(c.flatten().unwrap_or_else(|| b"BINARY".to_vec()));
+                if let Some(z) = &coll {
+                    if !coll_exists(z) {
+                        // (An entry made while a schema was read has no
+                        // comparison function: sqlite3CheckCollSeq fails.)
+                        let z = z.clone();
+                        no_such_collation(p, &z);
+                        return None;
+                    }
+                }
+            }
+            break;
+        }
+        if op == tk::CAST || op == tk::UPLUS {
+            cur = x.left.as_deref();
+            continue;
+        }
+        if op == tk::VECTOR || (op == tk::FUNCTION && x.aff_expr == AFF_DEFER) {
+            cur = x.list().and_then(|l| l.a[0].expr.as_deref());
+            continue;
+        }
+        if op == tk::COLLATE {
+            let z = x.token.clone().unwrap_or_default();
+            if !coll_exists(&z) {
+                no_such_collation(p, &z);
+                return None;
+            }
+            coll = Some(z);
+            break;
+        }
+        if x.has(ep::COLLATE) {
+            if x.left.as_deref().is_some_and(|l| l.has(ep::COLLATE)) {
+                cur = x.left.as_deref();
+            } else {
+                let mut next = x.right.as_deref();
+                if let ExprX::List(l) = &x.x {
+                    if let Some(it) =
+                        l.a.iter()
+                            .find(|it| it.expr.as_deref().is_some_and(|e| e.has(ep::COLLATE)))
+                    {
+                        next = it.expr.as_deref();
+                    }
+                }
+                cur = next;
+            }
+        } else {
+            break;
+        }
+    }
+    coll
+}
+
+/// `sqlite3ExprIsInteger` (without bound parameters).
+pub fn expr_is_integer(e: &Expr) -> Option<i32> {
+    let mut sign = 1i32;
+    let mut p = e;
+    loop {
+        if p.has(ep::INT_VALUE) {
+            return Some(p.i_value.wrapping_mul(sign));
+        }
+        if p.op == tk::UPLUS {
+            p = p.left.as_deref()?;
+            continue;
+        }
+        if p.op == tk::UMINUS {
+            sign = -sign;
+            p = p.left.as_deref()?;
+            continue;
+        }
+        return None;
+    }
+}
+
+/// `sqlite3ExprCanBeNull`
+pub fn expr_can_be_null(db: &Connection, e: &Expr) -> bool {
+    let mut p = e;
+    while p.op == tk::UPLUS || p.op == tk::UMINUS {
+        match p.left.as_deref() {
+            Some(l) => p = l,
+            None => break,
+        }
+    }
+    let mut op = p.op;
+    if op == tk::REGISTER {
+        op = p.op2;
+    }
+    match op {
+        tk::INTEGER | tk::STRING | tk::FLOAT | tk::BLOB => false,
+        tk::COLUMN => {
+            if p.has(ep::CAN_BE_NULL) {
+                return true;
+            }
+            let Some(t) = expr_tab(p) else { return true };
+            p.i_column >= 0
+                && with_tab(db, t, |t| {
+                    t.cols
+                        .get(p.i_column as usize)
+                        .is_some_and(|c| c.not_null == 0)
+                })
+                .unwrap_or(false)
+        }
+        _ => true,
+    }
+}
+
+/// `sqlite3ExprCompare` (without bound parameters: `pParse` is never
+/// passed by name resolution).  0 for the same, 1 for the same but for a
+/// COLLATE, 2 for different.
+pub fn expr_compare(a: Option<&Expr>, b: Option<&Expr>, i_tab: i32) -> i32 {
+    let (a, b) = match (a, b) {
+        (None, None) => return 0,
+        (Some(a), Some(b)) => (a, b),
+        _ => return 2,
+    };
+    let combined = a.flags | b.flags;
+    if combined & ep::INT_VALUE != 0 {
+        if a.flags & b.flags & ep::INT_VALUE != 0 && a.i_value == b.i_value {
+            return 0;
+        }
+        return 2;
+    }
+    if a.op != b.op || a.op == tk::RAISE {
+        if a.op == tk::COLLATE && expr_compare(a.left.as_deref(), Some(b), i_tab) < 2 {
+            return 1;
+        }
+        if b.op == tk::COLLATE && expr_compare(Some(a), b.left.as_deref(), i_tab) < 2 {
+            return 1;
+        }
+        if !(a.op == tk::AGG_COLUMN && b.op == tk::COLUMN && b.i_table < 0 && a.i_table == i_tab) {
+            return 2;
+        }
+    }
+    if let Some(za) = &a.token {
+        if a.op == tk::FUNCTION || a.op == tk::AGG_FUNCTION {
+            if str_icmp(za, b.token.as_deref().unwrap_or_default()) != 0 {
+                return 2;
+            }
+            if a.has(ep::WIN_FUNC) != b.has(ep::WIN_FUNC) {
+                return 2;
+            }
+            if a.has(ep::WIN_FUNC) {
+                match (&a.y, &b.y) {
+                    (ExprY::Win(wa), ExprY::Win(wb)) => {
+                        if window_compare(wa, wb, true) != 0 {
+                            return 2;
+                        }
+                    }
+                    _ => return 2,
+                }
+            }
+        } else if a.op == tk::NULL {
+            return 0;
+        } else if a.op == tk::COLLATE {
+            if str_icmp(za, b.token.as_deref().unwrap_or_default()) != 0 {
+                return 2;
+            }
+        } else if let Some(zb) = &b.token {
+            if a.op != tk::COLUMN && a.op != tk::AGG_COLUMN && za != zb {
+                return 2;
+            }
+        }
+    }
+    if (a.flags & (ep::DISTINCT | ep::COMMUTED)) != (b.flags & (ep::DISTINCT | ep::COMMUTED)) {
+        return 2;
+    }
+    if combined & ep::TOKEN_ONLY == 0 {
+        if combined & ep::X_IS_SELECT != 0 {
+            return 2;
+        }
+        if combined & ep::FIXED_COL == 0
+            && expr_compare(a.left.as_deref(), b.left.as_deref(), i_tab) != 0
+        {
+            return 2;
+        }
+        if expr_compare(a.right.as_deref(), b.right.as_deref(), i_tab) != 0 {
+            return 2;
+        }
+        if expr_list_compare(a.list(), b.list(), i_tab) != 0 {
+            return 2;
+        }
+        if a.op != tk::STRING && a.op != tk::TRUEFALSE && combined & ep::REDUCED == 0 {
+            if a.i_column != b.i_column {
+                return 2;
+            }
+            if a.op2 != b.op2 && a.op == tk::TRUTH {
+                return 2;
+            }
+            if a.op != tk::IN && a.i_table != b.i_table && a.i_table != i_tab {
+                return 2;
+            }
+        }
+    }
+    0
+}
+
+/// `sqlite3ExprListCompare`
+pub fn expr_list_compare(a: Option<&ExprList>, b: Option<&ExprList>, i_tab: i32) -> i32 {
+    let (a, b) = match (a, b) {
+        (None, None) => return 0,
+        (Some(a), Some(b)) => (a, b),
+        _ => return 1,
+    };
+    if a.a.len() != b.a.len() {
+        return 1;
+    }
+    for (x, y) in a.a.iter().zip(&b.a) {
+        if x.sort_flags != y.sort_flags {
+            return 1;
+        }
+        let r = expr_compare(x.expr.as_deref(), y.expr.as_deref(), i_tab);
+        if r != 0 {
+            return r;
+        }
+    }
+    0
+}
+
+/// `sqlite3WindowCompare`
+pub fn window_compare(p1: &Window, p2: &Window, b_filter: bool) -> i32 {
+    if p1.e_frm_type != p2.e_frm_type
+        || p1.e_start != p2.e_start
+        || p1.e_end != p2.e_end
+        || p1.e_exclude != p2.e_exclude
+    {
+        return 1;
+    }
+    if expr_compare(p1.start.as_deref(), p2.start.as_deref(), -1) != 0 {
+        return 1;
+    }
+    if expr_compare(p1.end.as_deref(), p2.end.as_deref(), -1) != 0 {
+        return 1;
+    }
+    let r = expr_list_compare(p1.partition.as_deref(), p2.partition.as_deref(), -1);
+    if r != 0 {
+        return r;
+    }
+    let r = expr_list_compare(p1.order_by.as_deref(), p2.order_by.as_deref(), -1);
+    if r != 0 {
+        return r;
+    }
+    if b_filter {
+        let r = expr_compare(p1.filter.as_deref(), p2.filter.as_deref(), -1);
+        if r != 0 {
+            return r;
+        }
+    }
+    0
+}
+
+/// `sqlite3WindowLink`: link window `w` (whose identity and contents are
+/// given) into `sel`'s list, whose head is `head`.
+pub fn window_link(sel: &mut Select, head: Option<&Window>, w: &Window) {
+    match head {
+        None => sel.win.insert(0, w.id),
+        Some(h) if window_compare(h, w, false) == 0 => sel.win.insert(0, w.id),
+        Some(h) => {
+            if expr_list_compare(w.partition.as_deref(), h.partition.as_deref(), -1) != 0 {
+                sel.sel_flags |= sf::MULTI_PART;
+            }
+        }
+    }
+}
+
+/// The windows of the window functions among the expressions of `s` (not
+/// in its subqueries), in walk order.
+fn select_windows(s: &Select) -> Vec<Window> {
+    fn ex(e: Option<&Expr>, out: &mut Vec<Window>) {
+        let Some(e) = e else { return };
+        if e.op == tk::FUNCTION {
+            if let ExprY::Win(w) = &e.y {
+                if e.has(ep::WIN_FUNC) {
+                    out.push((**w).clone());
+                }
+            }
+        }
+        if e.has(ep::TOKEN_ONLY | ep::LEAF) {
+            return;
+        }
+        ex(e.left.as_deref(), out);
+        ex(e.right.as_deref(), out);
+        if let ExprX::List(l) = &e.x {
+            li(Some(l), out);
+        }
+        if let ExprY::Win(w) = &e.y {
+            if e.has(ep::WIN_FUNC) {
+                li(w.order_by.as_deref(), out);
+                li(w.partition.as_deref(), out);
+                ex(w.filter.as_deref(), out);
+                ex(w.start.as_deref(), out);
+                ex(w.end.as_deref(), out);
+            }
+        }
+    }
+    fn li(l: Option<&ExprList>, out: &mut Vec<Window>) {
+        if let Some(l) = l {
+            for it in &l.a {
+                ex(it.expr.as_deref(), out);
+            }
+        }
+    }
+    let mut v = Vec::new();
+    li(s.e_list.as_deref(), &mut v);
+    ex(s.where_.as_deref(), &mut v);
+    li(s.group_by.as_deref(), &mut v);
+    ex(s.having.as_deref(), &mut v);
+    li(s.order_by.as_deref(), &mut v);
+    ex(s.limit.as_deref(), &mut v);
+    v
+}
+
+/// `gatherSelectWindows`: link the window functions of a copied SELECT
+/// into its list, as `sqlite3SelectDup` does.
+pub fn gather_select_windows(s: &mut Select) {
+    let ws = select_windows(s);
+    for w in &ws {
+        let head = s
+            .win
+            .first()
+            .and_then(|id| ws.iter().find(|x| x.id == *id))
+            .cloned();
+        window_link(s, head.as_ref(), w);
+    }
+}
+
+/// `sqlite3ReferencesSrcList`: 1 if the aggregate `e` refers to `src`,
+/// 0 if only to other tables, -1 if to none.
+pub fn references_src_list(e: &Expr, src: Option<&SrcList>) -> i32 {
+    struct Ctx<'a> {
+        src: Option<&'a SrcList>,
+        exclude: Vec<i32>,
+        code: u8,
+    }
+    fn ex(c: &mut Ctx, e: Option<&Expr>) {
+        let Some(e) = e else { return };
+        if e.op == tk::COLUMN || e.op == tk::AGG_COLUMN {
+            if c.src
+                .is_some_and(|s| s.a.iter().any(|it| it.i_cursor == e.i_table))
+            {
+                c.code |= 1;
+                return;
+            }
+            if !c.exclude.contains(&e.i_table) {
+                c.code |= 2;
+            }
+        }
+        if e.has(ep::TOKEN_ONLY | ep::LEAF) {
+            return;
+        }
+        ex(c, e.left.as_deref());
+        ex(c, e.right.as_deref());
+        match &e.x {
+            ExprX::List(l) => li(c, Some(l)),
+            ExprX::Select(s) => sel(c, s),
+            ExprX::None => {}
+        }
+        if let ExprY::Win(w) = &e.y {
+            if e.has(ep::WIN_FUNC) {
+                li(c, w.partition.as_deref());
+                li(c, w.order_by.as_deref());
+                ex(c, w.filter.as_deref());
+            }
+        }
+    }
+    fn li(c: &mut Ctx, l: Option<&ExprList>) {
+        if let Some(l) = l {
+            for it in &l.a {
+                ex(c, it.expr.as_deref());
+            }
+        }
+    }
+    // selectRefEnter / selectRefLeave: a subquery's own tables do not count.
+    fn sel(c: &mut Ctx, s: &Select) {
+        let mut p = Some(s);
+        while let Some(x) = p {
+            let n = c.exclude.len();
+            if let Some(src) = x.src.as_deref() {
+                c.exclude.extend(src.a.iter().map(|it| it.i_cursor));
+            }
+            li(c, x.e_list.as_deref());
+            ex(c, x.where_.as_deref());
+            li(c, x.group_by.as_deref());
+            ex(c, x.having.as_deref());
+            li(c, x.order_by.as_deref());
+            ex(c, x.limit.as_deref());
+            if let Some(src) = x.src.as_deref() {
+                for it in &src.a {
+                    if let SrcU4::Subq(q) = &it.u4 {
+                        sel(c, &q.select);
+                    }
+                    if let SrcU1::FuncArg(a) = &it.u1 {
+                        li(c, a.as_deref());
+                    }
+                }
+            }
+            c.exclude.truncate(n);
+            p = x.prior.as_deref();
+        }
+    }
+    let mut c = Ctx {
+        src,
+        exclude: Vec::new(),
+        code: 0,
+    };
+    li(&mut c, e.list());
+    if let Some(l) = e.left.as_deref() {
+        li(&mut c, l.list());
+    }
+    if let ExprY::Win(w) = &e.y {
+        if e.has(ep::WIN_FUNC) {
+            ex(&mut c, w.filter.as_deref());
+        }
+    }
+    if c.code & 1 != 0 {
+        1
+    } else if c.code != 0 {
+        0
+    } else {
+        -1
+    }
+}

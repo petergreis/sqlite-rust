@@ -102,7 +102,7 @@ pub fn empty_select() -> Select {
         prior: None,
         limit: None,
         with: None,
-        win: None,
+        win: Vec::new(),
         win_defn: None,
     }
 }

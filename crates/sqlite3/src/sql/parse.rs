@@ -77,6 +77,18 @@ pub struct Parse<'a> {
     pub tree_trace: Option<Vec<u8>>,
     /// The offset of the last token given to the parser (`sLastToken`).
     pub last_token: Option<usize>,
+    /// `db->suppressErr`: errors are counted by the caller, not recorded.
+    pub suppress_err: bool,
+    /// `nTab`: cursors handed out.
+    pub n_tab: i32,
+    /// `nNestSel`: how deep subqueries and views are nested.
+    pub n_nest_sel: i32,
+    /// `bHasExists`: there is an EXISTS subquery.
+    pub b_has_exists: bool,
+    /// When not `None`, "cmd ::= select" expands and resolves its SELECT
+    /// and prints it here (see `tools/golden/resolve_patch.py`); the code
+    /// generator that would do so is not ported yet.
+    pub resolve_trace: Option<Vec<u8>>,
 }
 
 impl<'a> Parse<'a> {
@@ -112,6 +124,11 @@ impl<'a> Parse<'a> {
             is_create: false,
             tree_trace: None,
             last_token: None,
+            suppress_err: false,
+            n_tab: 0,
+            n_nest_sel: 0,
+            b_has_exists: false,
+            resolve_trace: None,
         }
     }
 
@@ -131,6 +148,9 @@ impl<'a> Parse<'a> {
     /// `sqlite3ErrorMsg`: record an error (the first nErr is kept counting;
     /// the message is the last one).
     pub fn error_msg(&mut self, msg: impl AsRef<str>) {
+        if self.suppress_err {
+            return;
+        }
         self.n_err += 1;
         // (Names and SQL text in the message go in byte for byte.)
         self.z_err_msg = Some(crate::util::bstr::resolve(msg.as_ref()));
@@ -140,6 +160,9 @@ impl<'a> Parse<'a> {
 
     /// [`Parse::error_msg`] with a message already in bytes.
     pub fn error_msg_bytes(&mut self, msg: Vec<u8>) {
+        if self.suppress_err {
+            return;
+        }
         self.n_err += 1;
         self.z_err_msg = Some(msg);
         self.rc = ErrorCode::ERROR;

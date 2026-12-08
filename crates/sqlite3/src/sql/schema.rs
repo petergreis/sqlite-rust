@@ -312,6 +312,9 @@ pub struct Table {
     pub i_db: usize,
     /// `aHx`
     pub a_hx: [u8; 16],
+    /// `nCol < 0`: a view whose columns are being worked out (to catch a
+    /// view defined in terms of itself).
+    pub n_col_busy: bool,
 }
 
 impl Table {

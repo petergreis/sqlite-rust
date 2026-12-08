@@ -169,6 +169,111 @@ pub mod nc {
     pub const ORDER_AGG: u32 = 0x8000000;
 }
 
+/// An object that several nodes of a tree point at, as C's pointers do
+/// (`Table` of a subquery, shared by the FROM item and the columns that
+/// refer to it; a CTE's `CteUse`).  Cloning shares it.
+#[derive(Default)]
+pub struct Shared<T>(pub std::sync::Arc<std::sync::Mutex<T>>);
+
+impl<T> Shared<T> {
+    /// A new object.
+    pub fn new(x: T) -> Self {
+        Shared(std::sync::Arc::new(std::sync::Mutex::new(x)))
+    }
+
+    /// The object, to read or change.
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Whether `self` and `other` are the same object.
+    pub fn same(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Self {
+        Shared(std::sync::Arc::clone(&self.0))
+    }
+}
+
+impl<T> PartialEq for Shared<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.same(other)
+    }
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0.try_lock() {
+            Ok(x) => x.fmt(f),
+            Err(_) => f.write_str("Shared(<in use>)"),
+        }
+    }
+}
+
+/// The table a FROM item or a column reference is about (`pSTab`,
+/// `y.pTab`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TabRef {
+    /// The table that holds the expression (CHECK constraints, generated
+    /// columns, index expressions): code finds it through that table.
+    Owner,
+    /// A table of a schema, by database and name.
+    Schema {
+        /// The database.
+        i_db: usize,
+        /// The table's name.
+        name: Vec<u8>,
+    },
+    /// A table made for a subquery, a CTE or a view's result set
+    /// (`TF_Ephemeral`).
+    Eph(Shared<crate::sql::schema::Table>),
+}
+
+/// How a CTE is used (`CteUse`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CteUse {
+    /// `nUse`: FROM items that refer to the CTE.
+    pub n_use: i32,
+    /// `eM10d`
+    pub e_m10d: u8,
+}
+
+impl Default for Window {
+    fn default() -> Self {
+        Window {
+            z_name: None,
+            z_base: None,
+            partition: None,
+            order_by: None,
+            e_frm_type: 0,
+            e_start: 0,
+            e_end: 0,
+            b_implicit_frame: false,
+            e_exclude: 0,
+            start: None,
+            end: None,
+            next_win: None,
+            filter: None,
+            b_expr_args: false,
+            id: new_window_id(),
+            w_func: None,
+        }
+    }
+}
+
+/// Where window objects get their identities (`Window::id`).
+static NEXT_WINDOW_ID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+
+/// A new window identity.
+pub fn new_window_id() -> u32 {
+    NEXT_WINDOW_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// A token: where it is in the SQL text (`Token`).  `z` is `None` for C's
 /// null pointer.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -215,11 +320,8 @@ pub enum ExprY {
     },
     /// `y.nReg`
     NReg(i32),
-    /// `y.pTab` (`TK_COLUMN`): set by name resolution.  So far only for
-    /// columns of the table that holds the expression (CHECK constraints,
-    /// generated columns, index expressions), which code finds through
-    /// that table.
-    Tab,
+    /// `y.pTab` (`TK_COLUMN` and the like): set by name resolution.
+    Tab(TabRef),
 }
 
 /// An expression node (`Expr`).
@@ -469,6 +571,10 @@ pub struct SrcItem {
     pub u3: OnOrUsing,
     /// `u4`
     pub u4: SrcU4,
+    /// `pSTab`: set when the FROM clause is expanded.
+    pub tab: Option<TabRef>,
+    /// `u2.pCteUse` (with `fg.isCte`)
+    pub cte_use: Option<Shared<CteUse>>,
 }
 
 /// A FROM clause (`SrcList`).
@@ -513,8 +619,10 @@ pub struct Select {
     pub limit: Option<Box<Expr>>,
     /// `pWith`
     pub with: Option<Box<With>>,
-    /// `pWin`: the window functions, linked by `next_win`.
-    pub win: Option<Box<Window>>,
+    /// `pWin`: the window functions linked to the SELECT, first first:
+    /// their identities ([`Window::id`]); the windows belong to their
+    /// expressions.
+    pub win: Vec<u32>,
     /// `pWinDefn`: the WINDOW clause, linked by `next_win`.
     pub win_defn: Option<Box<Window>>,
 }
@@ -532,6 +640,9 @@ pub struct Cte {
     pub z_cte_err: Option<&'static str>,
     /// `eM10d`
     pub e_m10d: u8,
+    /// `pUse`: made when the CTE is first used.  Copies of the WITH clause
+    /// on the parse context's stack share it with the tree's.
+    pub p_use: Shared<Option<Shared<CteUse>>>,
 }
 
 /// A WITH clause (`With`).
@@ -541,10 +652,14 @@ pub struct With {
     pub a: Vec<Cte>,
     /// `bView`
     pub b_view: bool,
+    /// `pOuter != 0`: the clause was pushed inside another (it then prints
+    /// so).
+    pub has_outer: bool,
 }
 
-/// A window, or a window definition (`Window`).
-#[derive(Debug, Clone, Default, PartialEq)]
+/// A window, or a window definition (`Window`).  Each new one (from
+/// `Default`) has an identity of its own.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Window {
     /// `zName`
     pub z_name: Option<Vec<u8>>,
@@ -574,6 +689,11 @@ pub struct Window {
     pub filter: Option<Box<Expr>>,
     /// `bExprArgs`
     pub b_expr_args: bool,
+    /// The window's identity (C's pointer), for [`Select::win`].
+    pub id: u32,
+    /// `pWFunc`: the window function, once resolved: its name, argument
+    /// count and flags.
+    pub w_func: Option<(Vec<u8>, i16, u32)>,
 }
 
 /// One ON CONFLICT clause (`Upsert`), with the ones after it.

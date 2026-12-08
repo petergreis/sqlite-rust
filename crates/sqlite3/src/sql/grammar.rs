@@ -174,6 +174,32 @@ impl<'p, 'a> Grammar<'p, 'a> {
         }
     }
 
+    /// The start of `sqlite3Select` for "cmd ::= select" (while
+    /// [`Parse::resolve_trace`] is on): read the schemas, then expand and
+    /// resolve the SELECT, and print it under "#resolve".
+    fn resolve(&mut self, s: Option<&mut Select>) {
+        let fixed = self.p.db.m_db_flags & crate::connection::DBFLAG_ENCODING_FIXED != 0;
+        if !fixed && super::prepare::read_schema(self.p) != crate::error::ErrorCode::OK {
+            return;
+        }
+        let Some(s) = s else { return };
+        if self.p.n_err > 0 {
+            return;
+        }
+        super::select_prep::select_prep(self.p, s, &mut Vec::new());
+        if self.p.n_err > 0 {
+            return;
+        }
+        let mut tv = TreeView::new();
+        tv.set_tables(self.p.db);
+        tv.raw(b"#resolve\n");
+        tv.select(Some(s), false);
+        let out = tv.into_bytes();
+        if let Some(t) = &mut self.p.resolve_trace {
+            t.extend_from_slice(&out);
+        }
+    }
+
     /// `parserSyntaxError`
     fn syntax_error_at(&mut self, t: &Token) {
         let text = bstr(self.p.text(t));
@@ -569,8 +595,11 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 Minor::None
             }
             84 /* cmd ::= select */ => {
-                let s = r[0].minor.select();
+                let mut s = r[0].minor.select();
                 self.dump(rule, |_, tv| tv.select(s.as_deref(), false));
+                if self.p.resolve_trace.is_some() {
+                    self.resolve(s.as_deref_mut());
+                }
                 Minor::None
             }
             85 /* select ::= WITH wqlist selectnowith */ => {

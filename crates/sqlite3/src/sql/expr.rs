@@ -389,6 +389,7 @@ pub fn window_dup(w: &Window) -> Box<Window> {
         start: expr_dup_flags(w.start.as_deref(), false),
         end: expr_dup_flags(w.end.as_deref(), false),
         b_implicit_frame: w.b_implicit_frame,
+        w_func: w.w_func.clone(),
         ..Default::default()
     })
 }
@@ -420,6 +421,11 @@ pub fn src_list_dup(s: &SrcList, reduce: bool) -> Box<SrcList> {
         if let OnOrUsing::On(e) = &it.u3 {
             ni.u3 = OnOrUsing::On(Box::new(dup_node(e, reduce, false)));
         }
+        if it.fg.is_cte {
+            if let Some(u) = &it.cte_use {
+                u.lock().n_use += 1;
+            }
+        }
         n.a.push(ni);
     }
     n
@@ -436,15 +442,17 @@ pub fn with_dup(w: &With) -> Box<With> {
                 select: c.select.as_deref().map(|s| select_dup(s, false)),
                 z_cte_err: None,
                 e_m10d: c.e_m10d,
+                p_use: Shared::default(),
             })
             .collect(),
         b_view: false,
+        has_outer: false,
     })
 }
 
 /// `sqlite3SelectDup`
 pub fn select_dup(s: &Select, reduce: bool) -> Box<Select> {
-    Box::new(Select {
+    let mut n = Box::new(Select {
         op: s.op,
         n_select_row: s.n_select_row,
         sel_flags: s.sel_flags,
@@ -460,9 +468,13 @@ pub fn select_dup(s: &Select, reduce: bool) -> Box<Select> {
         prior: s.prior.as_deref().map(|p| select_dup(p, reduce)),
         limit: expr_dup_flags(s.limit.as_deref(), reduce),
         with: s.with.as_deref().map(with_dup),
-        win: None,
+        win: Vec::new(),
         win_defn: window_list_dup(s.win_defn.as_deref()),
-    })
+    });
+    if !s.win.is_empty() {
+        super::exprinfo::gather_select_windows(&mut n);
+    }
+    n
 }
 
 /// `sqlite3ExprForVectorField`: field `i_field` of the `n_field`-column

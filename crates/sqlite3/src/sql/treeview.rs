@@ -22,6 +22,8 @@ pub struct TreeView {
     level: Option<i32>,
     /// `bLine`: whether more follows at each level (C keeps 100).
     b_line: Vec<bool>,
+    /// The tables of the schemas, for resolved trees (by database).
+    tables: Vec<(usize, super::schema::Table)>,
 }
 
 const MAX_LINE: usize = 999;
@@ -59,14 +61,134 @@ fn cat(parts: &[&[u8]]) -> Vec<u8> {
     parts.concat()
 }
 
+/// The window with identity `id` among the expressions of `s` (not its
+/// subqueries'), for `Select::win`.
+fn find_window(s: &Select, id: u32) -> Option<&Window> {
+    fn in_expr(e: Option<&Expr>, id: u32) -> Option<&Window> {
+        let e = e?;
+        if let ExprY::Win(w) = &e.y {
+            if w.id == id {
+                return Some(w);
+            }
+        }
+        if let Some(w) = in_expr(e.left.as_deref(), id).or_else(|| in_expr(e.right.as_deref(), id))
+        {
+            return Some(w);
+        }
+        if let ExprX::List(l) = &e.x {
+            if let Some(w) = in_list(Some(l), id) {
+                return Some(w);
+            }
+        }
+        if let ExprY::Win(w) = &e.y {
+            return in_list(w.order_by.as_deref(), id)
+                .or_else(|| in_list(w.partition.as_deref(), id))
+                .or_else(|| in_expr(w.filter.as_deref(), id))
+                .or_else(|| in_expr(w.start.as_deref(), id))
+                .or_else(|| in_expr(w.end.as_deref(), id));
+        }
+        None
+    }
+    fn in_list(l: Option<&ExprList>, id: u32) -> Option<&Window> {
+        l?.a.iter().find_map(|it| in_expr(it.expr.as_deref(), id))
+    }
+    in_list(s.e_list.as_deref(), id)
+        .or_else(|| in_list(s.order_by.as_deref(), id))
+        .or_else(|| in_expr(s.having.as_deref(), id))
+        .or_else(|| in_expr(s.where_.as_deref(), id))
+        .or_else(|| in_list(s.group_by.as_deref(), id))
+        .or_else(|| in_expr(s.limit.as_deref(), id))
+}
+
 impl TreeView {
+    /// `sqlite3TreeViewWinFunc`
+    pub fn win_func(&mut self, w: &Window, more: bool) {
+        self.push(more);
+        let (name, n) = match &w.w_func {
+            Some((z, n, _)) => (z.clone(), *n),
+            None => (Vec::new(), 0),
+        };
+        self.line(&cat(&[b"WINFUNC ", &name, format!("({n})").as_bytes()]));
+        self.window(Some(w), false);
+        self.pop();
+    }
+
     /// A printer with nothing printed.
     pub fn new() -> TreeView {
         TreeView {
             out: Vec::new(),
             level: None,
             b_line: vec![false; N_BLINE as usize],
+            tables: Vec::new(),
         }
+    }
+
+    /// Take a copy of the schemas' tables, which resolved trees refer to.
+    pub fn set_tables(&mut self, db: &crate::connection::Connection) {
+        self.tables = db
+            .dbs
+            .iter()
+            .enumerate()
+            .flat_map(|(i, d)| d.schema.tbl_hash.iter().map(move |(_, t)| (i, t.clone())))
+            .collect();
+    }
+
+    /// `f` on the table `t` refers to.
+    fn with_table<R>(&self, t: &TabRef, f: impl FnOnce(&super::schema::Table) -> R) -> Option<R> {
+        match t {
+            TabRef::Owner => None,
+            TabRef::Schema { i_db, name } => self
+                .tables
+                .iter()
+                .find(|(i, x)| i == i_db && crate::util::strings::str_icmp(&x.name, name) == 0)
+                .map(|(_, x)| f(x)),
+            TabRef::Eph(x) => Some(f(&x.lock())),
+        }
+    }
+
+    /// `sqlite3TreeViewColumnList`
+    fn column_list(&mut self, cols: &[super::schema::Column], more: bool) {
+        use super::schema::{colflag, coltype};
+        self.push(more);
+        self.line(b"COLUMNS");
+        let n = cols.len();
+        for (i, c) in cols.iter().enumerate() {
+            let flg = c.col_flags;
+            self.push(i + 1 < n);
+            self.line_start();
+            let mut z = vec![b' '];
+            z.extend_from_slice(&c.name);
+            match c.e_ctype {
+                coltype::ANY => z.extend_from_slice(b" ANY"),
+                coltype::BLOB => z.extend_from_slice(b" BLOB"),
+                coltype::INT => z.extend_from_slice(b" INT"),
+                coltype::INTEGER => z.extend_from_slice(b" INTEGER"),
+                coltype::REAL => z.extend_from_slice(b" REAL"),
+                coltype::TEXT => z.extend_from_slice(b" TEXT"),
+                _ => {
+                    if flg & colflag::HASTYPE != 0 {
+                        z.extend_from_slice(b" X-");
+                        z.extend_from_slice(c.type_.as_deref().unwrap_or_default());
+                    }
+                }
+            }
+            if flg & colflag::PRIMKEY != 0 {
+                z.extend_from_slice(b" PRIMARY KEY");
+            }
+            if flg & colflag::HIDDEN != 0 {
+                z.extend_from_slice(b" HIDDEN");
+            }
+            if flg & colflag::NOEXPAND != 0 {
+                z.extend_from_slice(b" NO-EXPAND");
+            }
+            if flg != 0 {
+                z.extend_from_slice(format!(" flags={flg:04x}").as_bytes());
+            }
+            z.push(b'\n');
+            self.raw(&z);
+            self.pop();
+        }
+        self.pop();
     }
 
     /// What has been printed.
@@ -176,6 +298,9 @@ impl TreeView {
                     b" MATERIALIZED"
                 });
             }
+            if let Some(u) = c.p_use.lock().as_ref() {
+                z.extend_from_slice(format!(" (pUse=0x0, nUse={})", u.lock().n_use).as_bytes());
+            }
             z.truncate(MAX_LINE);
             self.item(&z, i < n - 1);
             self.select(c.select.as_deref(), false);
@@ -184,45 +309,28 @@ impl TreeView {
         self.pop();
     }
 
-    /// `%!S`: how a FROM term names itself.
-    fn src_item_name(it: &SrcItem) -> Vec<u8> {
-        if let Some(n) = &it.z_name {
-            let mut v = Vec::new();
-            if !it.fg.fixed_schema && !it.fg.is_subquery {
-                if let SrcU4::Database(d) = &it.u4 {
-                    v.extend_from_slice(d);
-                    v.push(b'.');
-                }
-            }
-            v.extend_from_slice(n);
-            v
-        } else if let Some(a) = &it.z_alias {
-            a.clone()
-        } else if let SrcU4::Subq(sq) = &it.u4 {
-            let s = &sq.select;
-            if s.sel_flags & sf::NESTED_FROM != 0 {
-                format!("(join-{})", s.sel_id).into_bytes()
-            } else if s.sel_flags & sf::MULTI_VALUE != 0 {
-                let n = match it.u1 {
-                    SrcU1::NRow(n) => n,
-                    _ => 0,
-                };
-                format!("{n}-ROW VALUES CLAUSE").into_bytes()
-            } else {
-                format!("(subquery-{})", s.sel_id).into_bytes()
-            }
-        } else {
-            Vec::new()
-        }
-    }
-
     /// `sqlite3TreeViewSrcList`
     pub fn src_list(&mut self, s: Option<&SrcList>) {
         let Some(s) = s else { return };
         let n_src = s.a.len();
         for (i, it) in s.a.iter().enumerate() {
             let mut x = format!("{{{}:*}} ", it.i_cursor).into_bytes();
-            x.extend_from_slice(&Self::src_item_name(it));
+            x.extend_from_slice(&super::select::src_item_name(it));
+            if let Some(t) = &it.tab {
+                let (name, n_col) = self
+                    .with_table(t, |t| (t.name.clone(), t.cols.len()))
+                    .unwrap_or_default();
+                x.extend_from_slice(b" tab=");
+                x.extend_from_slice(&quote(Some(&name)));
+                x.extend_from_slice(
+                    format!(
+                        " nCol={n_col} ptr=0 used={:x}{}",
+                        it.col_used,
+                        if it.fg.rowid_used { "+rowid" } else { "" }
+                    )
+                    .as_bytes(),
+                );
+            }
             let j = it.fg.jointype;
             if j & (jt::LEFT | jt::RIGHT) == (jt::LEFT | jt::RIGHT) {
                 x.extend_from_slice(b" FULL-OUTER-JOIN");
@@ -238,6 +346,17 @@ impl TreeView {
             }
             if it.fg.from_ddl {
                 x.extend_from_slice(b" DDL");
+            }
+            if it.fg.is_cte {
+                if let Some(u) = &it.cte_use {
+                    let u = u.lock();
+                    let mat = match u.e_m10d {
+                        m10d::YES => ",MAT",
+                        m10d::NO => ",NO-MAT",
+                        _ => "",
+                    };
+                    x.extend_from_slice(format!(" CteUse={}{mat}", u.n_use).as_bytes());
+                }
             }
             let has_on = matches!(it.u3, OnOrUsing::On(_));
             if it.fg.is_on || (!it.fg.is_using && has_on) {
@@ -285,6 +404,11 @@ impl TreeView {
             }
             if let SrcU4::Subq(sq) = &it.u4 {
                 if it.fg.is_subquery {
+                    if let Some(t) = &it.tab {
+                        if let Some(cols) = self.with_table(t, |t| t.cols.clone()) {
+                            self.column_list(&cols, true);
+                        }
+                    }
                     self.select(Some(&sq.select), false);
                 }
             }
@@ -308,7 +432,7 @@ impl TreeView {
         let mut cnt = 0;
         self.push(more);
         if let Some(w) = &p.with {
-            self.with(Some(w), false, true);
+            self.with(Some(w), w.has_outer, true);
             cnt = 1;
             self.push(true);
         }
@@ -352,7 +476,7 @@ impl TreeView {
                     p.having.is_some(),
                     p.order_by.is_some(),
                     p.limit.is_some(),
-                    p.win.is_some(),
+                    !p.win.is_empty(),
                     p.win_defn.is_some(),
                 ]
                 .iter()
@@ -363,7 +487,17 @@ impl TreeView {
                 self.expr_list(Some(l), n > 0, "result-set");
             }
             n -= 1;
-            // (`pWin`, the window functions, is set by name resolution.)
+            if !p.win.is_empty() {
+                self.push(n > 0);
+                n -= 1;
+                self.line(b"window-functions");
+                for (k, id) in p.win.iter().enumerate() {
+                    if let Some(w) = find_window(p, *id) {
+                        self.win_func(w, k + 1 < p.win.len());
+                    }
+                }
+                self.pop();
+            }
             if has_src {
                 self.push(n > 0);
                 n -= 1;

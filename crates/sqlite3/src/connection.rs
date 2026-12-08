@@ -192,6 +192,11 @@ pub mod flags {
     pub const RESET_DATABASE: u64 = 0x0200_0000;
     pub const NO_SCHEMA_ERROR: u64 = 0x0800_0000;
     pub const DEFENSIVE: u64 = 0x1000_0000;
+    pub const FULL_COL_NAMES: u64 = 0x0000_0004;
+    pub const SHORT_COL_NAMES: u64 = 0x0000_0040;
+    pub const DQS_DDL: u64 = 0x2000_0000;
+    pub const DQS_DML: u64 = 0x4000_0000;
+    pub const ENABLE_VIEW: u64 = 0x8000_0000;
 }
 
 /// A database connection (the part of C's `sqlite3` ported so far).
@@ -333,7 +338,11 @@ impl Connection {
             enc,
             limits: DEFAULT_LIMITS,
             // (main.c's default: SQLITE_TRUSTED_SCHEMA is 1.)
-            flags: flags::TRUSTED_SCHEMA,
+            flags: flags::TRUSTED_SCHEMA
+                | flags::SHORT_COL_NAMES
+                | flags::ENABLE_VIEW
+                | flags::DQS_DDL
+                | flags::DQS_DML,
             interrupt: InterruptHandle::default(),
             n_change: 0,
             n_total_change: 0,

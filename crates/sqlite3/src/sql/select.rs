@@ -46,7 +46,7 @@ pub fn select_new(
         prior: None,
         limit,
         with: None,
-        win: None,
+        win: Vec::new(),
         win_defn: None,
     })
 }
@@ -313,6 +313,7 @@ pub fn cte_new(
         select,
         z_cte_err: None,
         e_m10d,
+        p_use: Shared::default(),
     })
 }
 
@@ -500,4 +501,37 @@ pub fn expr_list_to_values(p: &mut Parse, n_elem: usize, list: ExprList) -> Opti
         }
     }
     ret
+}
+
+/// `%!S`: how a FROM term names itself (its name, with the schema as
+/// written, or what kind of subquery it is).
+pub fn src_item_name(it: &SrcItem) -> Vec<u8> {
+    if let Some(n) = &it.z_name {
+        let mut v = Vec::new();
+        if !it.fg.fixed_schema && !it.fg.is_subquery {
+            if let SrcU4::Database(d) = &it.u4 {
+                v.extend_from_slice(d);
+                v.push(b'.');
+            }
+        }
+        v.extend_from_slice(n);
+        v
+    } else if let Some(a) = &it.z_alias {
+        a.clone()
+    } else if let SrcU4::Subq(sq) = &it.u4 {
+        let s = &sq.select;
+        if s.sel_flags & sf::NESTED_FROM != 0 {
+            format!("(join-{})", s.sel_id).into_bytes()
+        } else if s.sel_flags & sf::MULTI_VALUE != 0 {
+            let n = match it.u1 {
+                SrcU1::NRow(n) => n,
+                _ => 0,
+            };
+            format!("{n}-ROW VALUES CLAUSE").into_bytes()
+        } else {
+            format!("(subquery-{})", s.sel_id).into_bytes()
+        }
+    } else {
+        Vec::new()
+    }
 }
