@@ -73,7 +73,7 @@ pub fn vector_field(e: &Expr, i: usize) -> &Expr {
 }
 
 /// `sqlite3IsNumericAffinity`
-fn is_numeric_affinity(a: u8) -> bool {
+pub fn is_numeric_affinity(a: u8) -> bool {
     a >= aff::NUMERIC
 }
 
@@ -449,7 +449,7 @@ fn eval_rhs_first(e: &Expr) -> bool {
 
 /// `sqlite3ExprSimplifiedAndOr`: which node (a path of left/right steps)
 /// `e` simplifies to.
-fn simplified_and_or_path(e: &Expr) -> Vec<bool> {
+pub fn simplified_and_or_path(e: &Expr) -> Vec<bool> {
     if e.op == tk::AND || e.op == tk::OR {
         let rp = simplified_and_or_path(e.right.as_deref().expect("an operand"));
         let lp = simplified_and_or_path(e.left.as_deref().expect("an operand"));
@@ -469,7 +469,7 @@ fn simplified_and_or_path(e: &Expr) -> Vec<bool> {
     Vec::new()
 }
 
-fn follow<'e>(e: &'e Expr, path: &[bool]) -> &'e Expr {
+pub fn follow<'e>(e: &'e Expr, path: &[bool]) -> &'e Expr {
     let mut x = e;
     for &right in path {
         x = if right {
@@ -482,7 +482,7 @@ fn follow<'e>(e: &'e Expr, path: &[bool]) -> &'e Expr {
     x
 }
 
-fn follow_mut<'e>(e: &'e mut Expr, path: &[bool]) -> &'e mut Expr {
+pub fn follow_mut<'e>(e: &'e mut Expr, path: &[bool]) -> &'e mut Expr {
     let mut x = e;
     for &right in path {
         x = if right {
@@ -570,18 +570,36 @@ pub fn expr_code_target(p: &mut Parse, e: &mut Expr, target: i32) -> i32 {
                 return ai.column_reg(i32::from(e.i_agg));
             } else if ai.use_sorting_idx {
                 let col = &ai.cols[e.i_agg as usize];
-                let (ptab, sc) = (ai.sorting_idx_ptab, col.i_sorter_column);
+                let (ptab, sc, ic) = (ai.sorting_idx_ptab, col.i_sorter_column, col.i_column);
+                let t = col.tab.clone();
                 p.vdbe().add_op3(op::COLUMN, ptab, sc, target);
-                // (Columns of tables come with step 6.)
+                if let Some(t) =
+                    t.and_then(|t| super::exprinfo::with_tab(p.db, &t, super::schema::Table::clone))
+                {
+                    let mut c = t.name.clone();
+                    if ic < 0 {
+                        c.extend_from_slice(b".rowid");
+                        p.vdbe().comment(c);
+                    } else {
+                        c.push(b'.');
+                        c.extend_from_slice(&t.cols[ic as usize].name);
+                        p.vdbe().comment(c);
+                        if t.cols[ic as usize].affinity == crate::vdbe::mem::aff::REAL {
+                            p.vdbe().add_op1(op::REAL_AFFINITY, target);
+                        }
+                    }
+                }
+                return target;
+            } else if super::exprinfo::expr_tab(e).is_none() {
+                p.vdbe()
+                    .add_op3(op::COLUMN, e.i_table, i32::from(e.i_column), target);
                 return target;
             } else {
-                p.not_yet("a column");
-                return target;
+                return code_column(p, e, target);
             }
         }
         tk::COLUMN => {
-            p.not_yet("a column");
-            return target;
+            return code_column(p, e, target);
         }
         tk::INTEGER => {
             code_integer(p, e, false, target);
@@ -922,7 +940,7 @@ pub fn subselect_error(p: &mut Parse, n_actual: usize, n_expect: usize) {
 }
 
 /// `sqlite3VectorErrorMsg`
-fn vector_error_msg(p: &mut Parse, e: &Expr) {
+pub fn vector_error_msg(p: &mut Parse, e: &Expr) {
     if let Some(s) = e.select() {
         subselect_error(p, s.e_list.as_ref().map_or(0, |l| l.a.len()), 1);
     } else {
@@ -1687,11 +1705,16 @@ fn check_in(p: &mut Parse, e: &Expr) -> bool {
 }
 
 /// `IN_INDEX_*`
-mod in_index {
+pub mod in_index {
+    #![allow(missing_docs)]
+    pub const ROWID: i32 = 1;
     pub const EPH: i32 = 2;
+    pub const INDEX_ASC: i32 = 3;
+    pub const INDEX_DESC: i32 = 4;
     pub const NOOP: i32 = 5;
-    pub const MEMBERSHIP: u32 = 0x0002;
     pub const NOOP_OK: u32 = 0x0001;
+    pub const MEMBERSHIP: u32 = 0x0002;
+    pub const LOOP: u32 = 0x0004;
 }
 
 /// `sqlite3InRhsIsConstant`
@@ -1705,7 +1728,12 @@ fn in_rhs_is_constant(p: &Parse, e: &mut Expr) -> bool {
 /// `sqlite3FindInIndex` (no table can serve yet: the query planner and the
 /// tables of a FROM clause come with step 6): (`eType`, `iTab`,
 /// `rRhsHasNull`).
-fn find_in_index(p: &mut Parse, e: &mut Expr, in_flags: u32, want_null: bool) -> (i32, i32, i32) {
+pub fn find_in_index(
+    p: &mut Parse,
+    e: &mut Expr,
+    in_flags: u32,
+    want_null: bool,
+) -> (i32, i32, i32) {
     let mut want_null = want_null;
     let mut i_tab = p.n_tab;
     p.n_tab += 1;
@@ -2136,4 +2164,272 @@ fn expr_code_in(p: &mut Parse, e: &mut Expr, dest_if_false: i32, dest_if_null: i
     }
     p.vdbe().jump_here(addr_truth_op);
     p.comment("end IN expr");
+}
+
+/// `valueFromExpr` (without `SQLITE_ENABLE_STAT4`'s functions).
+pub fn value_from_expr(
+    e: &Expr,
+    enc: crate::utf::Encoding,
+    affinity: u8,
+) -> Option<crate::vdbe::mem::Mem> {
+    use crate::utf::Encoding;
+    use crate::vdbe::mem::{flags as mf, Mem};
+    let mut e = e;
+    let mut o;
+    loop {
+        o = e.op;
+        if o == tk::UPLUS || o == tk::SPAN {
+            e = e.left.as_deref()?;
+            continue;
+        }
+        break;
+    }
+    if o == tk::REGISTER {
+        o = e.op2;
+    }
+    if o == tk::CAST {
+        let a = super::schema::affinity_type(e.token.as_deref().unwrap_or_default(), None);
+        let mut v = value_from_expr(e.left.as_deref()?, enc, a)?;
+        v.cast(a, enc);
+        v.apply_affinity(affinity, enc);
+        return Some(v);
+    }
+    let mut neg_int = 1i64;
+    let mut z_neg: &[u8] = b"";
+    if o == tk::UMINUS {
+        let l = e.left.as_deref()?;
+        if (l.op == tk::INTEGER || l.op == tk::FLOAT)
+            && (l.has(ep::INT_VALUE) || {
+                let t = l.token.as_deref().unwrap_or_default();
+                t.first() != Some(&b'0') || (t.get(1).copied().unwrap_or(0) & !0x20) != b'X'
+            })
+        {
+            e = l;
+            o = e.op;
+            neg_int = -1;
+            z_neg = b"-";
+        }
+    }
+    if o == tk::STRING || o == tk::FLOAT || o == tk::INTEGER {
+        let mut v = Mem::default();
+        if e.has(ep::INT_VALUE) {
+            v.set_int(i64::from(e.i_value) * neg_int);
+        } else {
+            let tok = e.token.as_deref().unwrap_or_default();
+            let parsed = (o == tk::INTEGER)
+                .then(|| crate::util::num::dec_or_hex_to_i64(tok))
+                .filter(|(_, s)| matches!(s, crate::util::num::AtoiStatus::Ok));
+            if let Some((i, _)) = parsed {
+                v.set_int(i.wrapping_mul(neg_int));
+            } else {
+                let mut z = z_neg.to_vec();
+                z.extend_from_slice(tok);
+                v.set_str(&z, Some(Encoding::Utf8));
+            }
+        }
+        if affinity == crate::vdbe::mem::aff::BLOB {
+            if o == tk::FLOAT {
+                v.r = crate::util::num::atof(&v.z).value;
+                v.flags = mf::REAL;
+            } else if o == tk::INTEGER {
+                v.apply_affinity(crate::vdbe::mem::aff::NUMERIC, Encoding::Utf8);
+            }
+        } else {
+            v.apply_affinity(affinity, Encoding::Utf8);
+        }
+        if v.flags & (mf::INT | mf::INT_REAL | mf::REAL) != 0 {
+            v.flags &= !mf::STR;
+        }
+        if enc != Encoding::Utf8 {
+            v.change_encoding(enc);
+        }
+        return Some(v);
+    }
+    if o == tk::UMINUS {
+        let mut v = value_from_expr(e.left.as_deref()?, enc, affinity)?;
+        v.numerify();
+        if v.flags & mf::REAL != 0 {
+            v.r = -v.r;
+        } else if v.i == i64::MIN {
+            v.r = -(i64::MIN as f64);
+            v.flags = (v.flags & !mf::AFF_MASK) | mf::REAL;
+        } else {
+            v.i = -v.i;
+        }
+        v.apply_affinity(affinity, enc);
+        return Some(v);
+    }
+    if o == tk::NULL {
+        let mut v = Mem::default();
+        v.set_null();
+        return Some(v);
+    }
+    if o == tk::BLOB {
+        let t = e.token.as_deref().unwrap_or_default();
+        let z = &t[2..t.len().saturating_sub(1)];
+        return Some(Mem::from_blob(&hex_to_blob(z)));
+    }
+    if o == tk::TRUEFALSE {
+        let mut v = Mem {
+            flags: mf::INT,
+            i: i64::from(e.token.as_deref().is_some_and(|t| t.len() == 4)),
+            ..Default::default()
+        };
+        v.apply_affinity(affinity, enc);
+        return Some(v);
+    }
+    None
+}
+
+/// `sqlite3ValueFromExpr`
+pub fn value_from_expr_top(
+    e: &Expr,
+    enc: crate::utf::Encoding,
+    affinity: u8,
+) -> Option<crate::vdbe::mem::Mem> {
+    let mut v = value_from_expr(e, enc, affinity)?;
+    if affinity == crate::vdbe::mem::aff::REAL
+        && v.flags & crate::vdbe::mem::flags::INT != 0
+        && !(-140_737_488_355_328..=140_737_488_355_327).contains(&v.i)
+    {
+        v.realify();
+    }
+    Some(v)
+}
+
+/// `sqlite3ColumnDefault`
+pub fn column_default(p: &mut Parse, tab: &super::schema::Table, i: usize, i_reg: i32) {
+    let c = &tab.cols[i];
+    if c.i_dflt != 0 {
+        let enc = p.db.enc;
+        if let Some(v) = tab
+            .column_expr(i)
+            .and_then(|e| value_from_expr_top(e, enc, c.affinity))
+        {
+            p.vdbe().append_p4(P4::Mem(Box::new(v)));
+        }
+    }
+    if c.affinity == crate::vdbe::mem::aff::REAL {
+        p.vdbe().add_op1(op::REAL_AFFINITY, i_reg);
+    }
+}
+
+/// `sqlite3ExprCodeGetColumnOfTable`
+pub fn code_get_column_of_table(
+    p: &mut Parse,
+    tab: &super::schema::Table,
+    i_tab_cur: i32,
+    i_col: i32,
+    reg_out: i32,
+) {
+    if i_col < 0 || i_col == i32::from(tab.i_pkey) {
+        p.vdbe().add_op2(op::ROWID, i_tab_cur, reg_out);
+        let mut c = tab.name.clone();
+        c.extend_from_slice(b".rowid");
+        p.vdbe().comment(c);
+        return;
+    }
+    let col = &tab.cols[i_col as usize];
+    if tab.is_virtual() {
+        p.vdbe().add_op3(op::V_COLUMN, i_tab_cur, i_col, reg_out);
+        return;
+    }
+    if col.col_flags & super::schema::colflag::VIRTUAL != 0 {
+        p.not_yet("a generated column");
+        return;
+    }
+    let x = if !tab.has_rowid() {
+        let pk = &tab.indexes[tab.primary_key_index().expect("a primary key")];
+        super::where_::table_column_to_index(tab, pk, i_col)
+    } else {
+        i32::from(tab.column_to_storage(i_col as i16))
+    };
+    p.vdbe().add_op3(op::COLUMN, i_tab_cur, x, reg_out);
+    column_default(p, tab, i_col as usize, reg_out);
+}
+
+/// `sqlite3ExprCodeGetColumn`
+pub fn code_get_column(
+    p: &mut Parse,
+    tab: &super::schema::Table,
+    i_column: i32,
+    i_table: i32,
+    i_reg: i32,
+    p5: u8,
+) -> i32 {
+    code_get_column_of_table(p, tab, i_table, i_column, i_reg);
+    if p5 != 0 {
+        let o = p.vdbe().get_last_op();
+        if o.opcode == op::COLUMN {
+            o.p5 = u16::from(p5);
+        }
+        if o.opcode == op::V_COLUMN {
+            o.p5 = u16::from(p5) & 0x01;
+        }
+    }
+    i_reg
+}
+
+/// The `TK_COLUMN` case of `sqlite3ExprCodeTarget`.
+fn code_column(p: &mut Parse, e: &mut Expr, target: i32) -> i32 {
+    let tab = super::exprinfo::expr_tab(e)
+        .and_then(|t| super::exprinfo::with_tab(p.db, t, super::schema::Table::clone));
+    let mut i_tab = e.i_table;
+    if e.has(ep::FIXED_COL) {
+        let i_reg = expr_code_target(p, e.left.as_deref_mut().expect("the value"), target);
+        let a = tab.as_ref().map_or(crate::vdbe::mem::aff::INTEGER, |t| {
+            super::exprinfo::table_column_affinity(t, e.i_column)
+        });
+        if a > crate::vdbe::mem::aff::BLOB {
+            p.vdbe()
+                .add_op4(op::AFFINITY, i_reg, 1, 0, P4::Str(vec![a]));
+        }
+        return i_reg;
+    }
+    if i_tab < 0 {
+        if p.i_self_tab < 0 {
+            p.not_yet("a column of the row being written");
+            return target;
+        }
+        i_tab = p.i_self_tab - 1;
+    } else if !p.idx_part_expr.is_empty() {
+        let r = part_idx_expr_lookup(p, e, target);
+        if r != 0 {
+            return r;
+        }
+    }
+    let Some(tab) = tab else {
+        p.not_yet("a column of the owner table");
+        return target;
+    };
+    code_get_column(p, &tab, i32::from(e.i_column), i_tab, target, e.op2)
+}
+
+/// `exprPartidxExprLookup`
+fn part_idx_expr_lookup(p: &mut Parse, e: &Expr, target: i32) -> i32 {
+    let Some(x) = p
+        .idx_part_expr
+        .iter()
+        .find(|x| i32::from(e.i_column) == x.i_idx_col && e.i_table == x.i_data_cur)
+        .cloned()
+    else {
+        return 0;
+    };
+    let addr = if x.b_maybe_null_row {
+        p.vdbe().add_op1(op::IF_NULL_ROW, x.i_idx_cur)
+    } else {
+        0
+    };
+    let mut v = x.expr.clone();
+    let ret = expr_code_target(p, &mut v, target);
+    p.vdbe()
+        .add_op4(op::AFFINITY, ret, 1, 0, P4::Str(vec![x.aff]));
+    if can_return_subtype(p, &x.expr) {
+        p.vdbe().add_op1(op::CLR_SUBTYPE, ret);
+    }
+    if addr != 0 {
+        p.vdbe().jump_here(addr);
+        p.vdbe().change_p3(addr, ret);
+    }
+    ret
 }

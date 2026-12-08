@@ -186,6 +186,9 @@ pub struct Index {
     pub sort_order: Vec<u8>,
     /// `azColl`
     pub coll: Vec<Vec<u8>>,
+    /// Which of `azColl` are C's `sqlite3StrBINARY` (the default, which
+    /// key information leaves out).
+    pub coll_dflt: Vec<bool>,
     /// `pPartIdxWhere`
     pub part_idx_where: Option<Box<Expr>>,
     /// `aColExpr`

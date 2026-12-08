@@ -455,7 +455,7 @@ fn string_to_id(e: &mut Expr) {
 }
 
 /// `sqlite3ExprSkipCollate`
-fn skip_collate(e: &Expr) -> &Expr {
+pub fn skip_collate(e: &Expr) -> &Expr {
     if e.has(ep::SKIP) && e.op == tk::COLLATE {
         if let Some(l) = e.left.as_deref() {
             return skip_collate(l);
@@ -465,7 +465,7 @@ fn skip_collate(e: &Expr) -> &Expr {
 }
 
 /// `sqlite3ExprSkipCollate`, for changing the node.
-fn skip_collate_mut(e: &mut Expr) -> &mut Expr {
+pub fn skip_collate_mut(e: &mut Expr) -> &mut Expr {
     if e.has(ep::SKIP) && e.op == tk::COLLATE && e.left.is_some() {
         return skip_collate_mut(e.left.as_deref_mut().expect("an operand"));
     }
@@ -628,6 +628,9 @@ pub fn add_collate_type(p: &mut Parse, tok: &Token) {
         for x in &mut t.indexes {
             if x.ai_column[0] as usize == i {
                 x.coll[0] = z.clone();
+                if let Some(d) = x.coll_dflt.first_mut() {
+                    *d = false;
+                }
             }
         }
     }
@@ -845,6 +848,8 @@ fn resize_index(x: &mut Index, n: usize) {
     }
     x.coll.truncate(nc);
     x.coll.resize(n, Vec::new());
+    x.coll_dflt.truncate(nc);
+    x.coll_dflt.resize(n, true);
     let nk = usize::from(x.n_key_col) + 1;
     x.ai_row_log_est.truncate(nk);
     x.ai_row_log_est.resize(n, 0);
@@ -897,6 +902,7 @@ fn allocate_index(n_col: usize) -> Index {
         ai_row_log_est: vec![0; n_col + 1],
         sort_order: vec![0; n_col],
         coll: vec![Vec::new(); n_col],
+        coll_dflt: vec![true; n_col],
         n_column: n_col as u16,
         n_key_col: n_col.saturating_sub(1) as u16,
         ..Default::default()
@@ -1121,6 +1127,10 @@ fn convert_to_without_rowid(p: &mut Parse) {
                 pk.n_column -= 1;
             } else {
                 pk.coll[j] = pk.coll[i].clone();
+                let d = pk.coll_dflt.get(i).copied().unwrap_or(true);
+                if let Some(x) = pk.coll_dflt.get_mut(j) {
+                    *x = d;
+                }
                 pk.sort_order[j] = pk.sort_order[i];
                 pk.ai_column[j] = pk.ai_column[i];
                 j += 1;
@@ -1158,6 +1168,7 @@ fn convert_to_without_rowid(p: &mut Parse) {
             if !is_dup_column(x, nk, &pk, i) {
                 x.ai_column[j] = pk.ai_column[i];
                 x.coll[j] = pk.coll[i].clone();
+                x.coll_dflt[j] = pk.coll_dflt.get(i).copied().unwrap_or(true);
                 if pk.sort_order[i] != 0 {
                     x.b_asc_key_bug = true;
                 }
@@ -1179,6 +1190,7 @@ fn convert_to_without_rowid(p: &mut Parse) {
         if !has_column(&pk.ai_column[..j], i as i16) && c.col_flags & colflag::VIRTUAL == 0 {
             pk.ai_column[j] = i as i16;
             pk.coll[j] = column_coll(c).unwrap_or(BINARY).to_vec();
+            pk.coll_dflt[j] = column_coll(c).is_none();
             j += 1;
         }
     }
@@ -1450,6 +1462,8 @@ fn create_index_inner(
         if !p.init_busy() && !locate_coll_seq(p, &z_coll) {
             return;
         }
+        x.coll_dflt[i] =
+            e.op != tk::COLLATE && (j < 0 || column_coll(&tab.cols[j as usize]).is_none());
         x.coll[i] = z_coll;
         x.sort_order[i] = list.a[i].sort_flags & sort_mask;
         if list_taken && x.col_expr.is_none() {
@@ -1470,6 +1484,7 @@ fn create_index_inner(
                 } else {
                     x.ai_column[i] = k.ai_column[jj];
                     x.coll[i] = k.coll[jj].clone();
+                    x.coll_dflt[i] = k.coll_dflt.get(jj).copied().unwrap_or(true);
                     x.sort_order[i] = k.sort_order[jj];
                     i += 1;
                 }

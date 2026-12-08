@@ -10,7 +10,7 @@ use crate::utf::Encoding;
 use crate::util::strings::str_icmp;
 use crate::vdbe::mem::CollSeq;
 use crate::vdbe::opcodes::op;
-use crate::vdbe::program::{FuncDef, Vdbe};
+use crate::vdbe::program::{FuncDef, Vdbe, P4};
 use crate::vdbe::record::KeyInfo;
 
 use super::ast::*;
@@ -173,6 +173,16 @@ impl Parse<'_> {
             // (mayAbort && isMultiWrite: no statement here writes yet.)
             v.comment("usesStmtJournal=0");
         }
+        // codeTableLocks
+        for (i_db, i_tab, w, name) in std::mem::take(&mut self.table_locks) {
+            self.vdbe().add_op4(
+                op::TABLE_LOCK,
+                i_db as i32,
+                i_tab as i32,
+                i32::from(w),
+                P4::Str(name),
+            );
+        }
         if !self.const_expr.is_empty() {
             self.ok_const_factor = false;
             let mut list = std::mem::take(&mut self.const_expr);
@@ -307,4 +317,80 @@ pub fn key_info_from_expr_list(
         k.sort_flags[i - i_start] = l.a[i].sort_flags;
     }
     k
+}
+
+impl Parse<'_> {
+    /// `sqlite3CodeVerifySchema`
+    pub fn code_verify_schema(&mut self, i_db: usize) {
+        self.cookie_mask |= 1u32 << i_db;
+    }
+
+    /// `sqlite3KeyInfoOfIndex`
+    pub fn key_info_of_index(&mut self, idx: &super::schema::Index) -> Option<KeyInfo> {
+        if self.n_err > 0 {
+            return None;
+        }
+        let n_col = usize::from(idx.n_column);
+        let n_key = usize::from(idx.n_key_col);
+        let mut k = if idx.uniq_not_null {
+            key_info_alloc(self, n_key, n_col - n_key)
+        } else {
+            key_info_alloc(self, n_col, 0)
+        };
+        let enc = self.db.enc;
+        for i in 0..n_col {
+            let dflt = idx.coll_dflt.get(i).copied().unwrap_or(true);
+            k.coll[i] = if dflt {
+                None
+            } else {
+                Some(coll_seq(&idx.coll[i], enc))
+            };
+            k.sort_flags[i] = idx.sort_order[i];
+        }
+        Some(k)
+    }
+
+    /// `sqlite3VdbeSetP4KeyInfo`
+    pub fn set_p4_key_info(&mut self, idx: &super::schema::Index) {
+        if let Some(k) = self.key_info_of_index(idx) {
+            self.vdbe().append_p4(P4::KeyInfo(Arc::new(k)));
+        }
+    }
+
+    /// `sqlite3TableLock`
+    pub fn table_lock(&mut self, i_db: usize, i_tab: u32, is_write: bool, name: &[u8]) {
+        if i_db == 1 || !self.db.dbs.get(i_db).is_some_and(|d| d.sharable) {
+            return;
+        }
+        for l in &mut self.table_locks {
+            if l.0 == i_db && l.1 == i_tab {
+                l.2 = l.2 || is_write;
+                return;
+            }
+        }
+        self.table_locks
+            .push((i_db, i_tab, is_write, name.to_vec()));
+    }
+
+    /// `sqlite3OpenTable`
+    pub fn open_table(&mut self, i_cur: i32, i_db: usize, tab: &super::schema::Table, opcode: u8) {
+        self.table_lock(i_db, tab.tnum, opcode == op::OPEN_WRITE, &tab.name);
+        if tab.has_rowid() {
+            let v = self.vdbe();
+            v.add_op4_int(
+                opcode,
+                i_cur,
+                tab.tnum as i32,
+                i_db as i32,
+                i32::from(tab.n_nv_col),
+            );
+            v.comment(tab.name.clone());
+        } else {
+            let pk = tab.indexes[tab.primary_key_index().expect("a primary key")].clone();
+            self.vdbe()
+                .add_op3(opcode, i_cur, pk.tnum as i32, i_db as i32);
+            self.set_p4_key_info(&pk);
+            self.vdbe().comment(tab.name.clone());
+        }
+    }
 }

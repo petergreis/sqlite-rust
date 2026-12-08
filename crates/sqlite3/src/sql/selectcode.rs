@@ -252,8 +252,21 @@ pub fn needs_planner(s: &Select) -> Option<&'static str> {
     }
     let mut cur = Some(s);
     while let Some(x) = cur {
-        if x.src.as_ref().is_some_and(|s| !s.a.is_empty()) {
-            return Some("a FROM clause");
+        if let Some(src) = x.src.as_deref() {
+            for it in &src.a {
+                if it.fg.is_subquery {
+                    return Some("a subquery in FROM");
+                }
+                if it.fg.is_tab_func {
+                    return Some("a table-valued function");
+                }
+                if it.fg.jointype & super::ast::jt::RIGHT != 0 {
+                    return Some("a RIGHT JOIN");
+                }
+            }
+            if !src.a.is_empty() && (x.sel_flags & sf::AGGREGATE != 0 || x.group_by.is_some()) {
+                return Some("an aggregate with a FROM clause");
+            }
         }
         if x.win_defn.is_some() || !x.win.is_empty() {
             return Some("a window function");
@@ -463,9 +476,47 @@ fn push_onto_sorter(
     }
     let mut reg_record = 0;
     if sort.n_ob_sat > 0 {
-        // (A partly satisfied ORDER BY needs a query planner: step 6.)
-        p.not_yet("a partly sorted ORDER BY");
         reg_record = make_sorter_record(p, sort, s, reg_base, n_base);
+        let reg_prev_key = p.n_mem + 1;
+        p.n_mem += sort.n_ob_sat;
+        let n_key = n_expr - sort.n_ob_sat + b_seq;
+        let addr_first = if b_seq != 0 {
+            p.vdbe().add_op1(op::IF_NOT, reg_base + n_expr)
+        } else {
+            p.vdbe().add_op1(op::SEQUENCE_TEST, sort.i_ecursor)
+        };
+        p.vdbe()
+            .add_op3(op::COMPARE, reg_prev_key, reg_base, sort.n_ob_sat);
+        let old = {
+            let o = p.vdbe().get_op(sort.addr_sort_index);
+            o.p2 = n_key + n_data;
+            match &o.p4 {
+                P4::KeyInfo(k) => (**k).clone(),
+                _ => unreachable!("the sorter's key"),
+            }
+        };
+        let mut ki = old.clone();
+        for f in ki.sort_flags.iter_mut().take(usize::from(ki.n_key_field)) {
+            *f = 0;
+        }
+        p.vdbe().change_p4(-1, P4::KeyInfo(Arc::new(ki)));
+        let n_extra = usize::from(old.n_all_field) - usize::from(old.n_key_field) - 1;
+        let k2 = key_info_from_expr_list(p, order_by, sort.n_ob_sat as usize, n_extra);
+        p.vdbe().get_op(sort.addr_sort_index).p4 = P4::KeyInfo(Arc::new(k2));
+        let addr_jmp = p.current_addr();
+        p.vdbe().add_op3(op::JUMP, addr_jmp + 1, 0, addr_jmp + 1);
+        sort.label_bk_out = p.make_label();
+        p.n_mem += 1;
+        sort.reg_return = p.n_mem;
+        p.vdbe()
+            .add_op2(op::GOSUB, sort.reg_return, sort.label_bk_out);
+        p.vdbe().add_op1(op::RESET_SORTER, sort.i_ecursor);
+        if i_limit != 0 {
+            p.vdbe().add_op2(op::IF_NOT, i_limit, sort.label_done);
+        }
+        p.vdbe().jump_here(addr_first);
+        expr_code_move(p, reg_base, reg_prev_key, sort.n_ob_sat);
+        p.vdbe().jump_here(addr_jmp);
     }
     let mut i_skip = 0;
     if i_limit != 0 {
@@ -702,6 +753,10 @@ fn generate_sort_tail(
     dest: &mut SelectDest,
 ) {
     let mut n_column = n_column;
+    if sort.label_done == 0 {
+        // (The loop was not coded: an error, or something not ported.)
+        return;
+    }
     let addr_break = sort.label_done;
     let addr_continue = p.make_label();
     let e_dest = dest.e_dest;
@@ -883,6 +938,7 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
         p.explain_pop();
         return true;
     }
+    simplify_joins(p, s);
     if let Some(w) = needs_planner(s) {
         p.not_yet(w);
         return true;
@@ -893,6 +949,12 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
             p.explain_pop();
         }
         return rc;
+    }
+    if p.b_has_exists {
+        exists_to_join(p, s, &mut Vec::new(), &mut 0);
+    }
+    if s.where_.as_deref().is_some_and(|w| w.op == tk::AND) {
+        propagate_constants(p, s);
     }
     let mut order_by = if dest.e_dest <= srt::FIFO {
         None
@@ -980,15 +1042,39 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
         } else {
             0
         }) | (s.sel_flags & sf::FIXED_LIMIT) as u16;
-        let n_ob = order_by.as_ref().map(|o| o.a.len());
-        let sel_flags = s.sel_flags;
-        let w = where_begin_no_tables(p, s.where_.as_deref(), n_ob, n_result, sel_flags, wctrl);
-        if dist.is_tnct != 0 && w.e_distinct != 0 {
-            dist.e_tnct_type = w.e_distinct;
+        let src = s.src.take().map(|b| *b).unwrap_or_default();
+        let n_select_row = i32::from(s.n_select_row);
+        let r = super::where_::where_begin(
+            p,
+            src,
+            s.where_.as_deref(),
+            order_by.as_deref(),
+            s.e_list.as_deref(),
+            Some(&*s),
+            order_by.as_deref(),
+            wctrl,
+            n_select_row,
+        );
+        let wi = match r {
+            Ok(wi) => wi,
+            Err(src) => {
+                s.src = Some(Box::new(src));
+                p.explain_pop();
+                return true;
+            }
+        };
+        if wi.n_row_out < s.n_select_row {
+            s.n_select_row = wi.n_row_out;
+            if dest.e_dest <= srt::DIST_QUEUE && dest.e_dest >= srt::DIST_FIFO {
+                s.n_select_row -= 30;
+            }
+        }
+        if dist.is_tnct != 0 && wi.e_distinct != 0 {
+            dist.e_tnct_type = wi.e_distinct;
         }
         if let Some(ob) = order_by.as_deref() {
-            sort.n_ob_sat = w.n_ob_sat;
-            sort.label_ob_lopt = w.i_break;
+            sort.n_ob_sat = wi.is_ordered();
+            sort.label_ob_lopt = wi.order_by_limit_opt_label();
             if sort.n_ob_sat == ob.a.len() as i32 {
                 order_by = None;
                 sort.has_order_by = false;
@@ -998,6 +1084,7 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
             p.vdbe().change_to_noop(sort.addr_sort_index);
         }
         let mut ob = order_by.take();
+        let (i_cont, i_brk) = (wi.i_continue, wi.i_break);
         select_inner_loop(
             p,
             s,
@@ -1005,11 +1092,11 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
             ob.as_deref_mut(),
             Some(&dist),
             dest,
-            w.i_break,
-            w.i_break,
+            i_cont,
+            i_brk,
         );
-        // sqlite3WhereEnd
-        p.resolve_label(w.i_break);
+        let src = super::where_::where_end(p, wi);
+        s.src = Some(Box::new(src));
         order_by = ob;
     } else {
         code_aggregate(p, s, &mut sort, &mut order_by, &dist, dest);
@@ -1436,6 +1523,7 @@ fn multi_select_by_merge(
     p.explain_qp(true, "LEFT");
     select_code_inner(p, &mut prior, &mut dest_a, false);
     p.vdbe().end_coroutine(reg_addr_a);
+    p.clear_temp_reg_cache();
     p.vdbe().jump_here(addr1);
     let addr_select_b = p.current_addr() + 1;
     let addr1 = p
@@ -1451,6 +1539,7 @@ fn multi_select_by_merge(
     s.i_limit = saved_limit;
     s.i_offset = saved_offset;
     p.vdbe().end_coroutine(reg_addr_b);
+    p.clear_temp_reg_cache();
     p.noop_comment("SUBR: out-A");
     let addr_out_a = generate_output_subroutine(
         p,
@@ -1886,6 +1975,10 @@ fn code_aggregate(
     dist: &DistinctCtx,
     dest: &mut SelectDest,
 ) {
+    if s.src.as_ref().is_some_and(|x| !x.a.is_empty()) {
+        p.not_yet("an aggregate with a FROM clause");
+        return;
+    }
     let mut group_by = s.group_by.take();
     let mut order_by_grp = false;
     if let Some(gb) = group_by.as_deref_mut() {
@@ -2131,4 +2224,577 @@ fn code_aggregate(
     }
     p.resolve_label(addr_end);
     s.group_by = group_by;
+}
+
+/// One constant `propagateConstants` found: the column (and where it is
+/// in the WHERE clause) and its value.
+struct WhereConstItem {
+    i_table: i32,
+    i_column: i16,
+    path: Vec<super::whereint::Step>,
+    value: Box<Expr>,
+    aff_blob: bool,
+}
+
+/// `WhereConst`
+struct WhereConst {
+    items: Vec<WhereConstItem>,
+    exclude_on: u32,
+    has_aff_blob: bool,
+    n_chng: usize,
+}
+
+/// `constInsert`
+fn const_insert(
+    p: &mut Parse,
+    x: &mut WhereConst,
+    col: &Expr,
+    path: Vec<super::whereint::Step>,
+    value: &Expr,
+    e: &Expr,
+) {
+    if col.has(ep::FIXED_COL) {
+        return;
+    }
+    if super::exprinfo::expr_affinity(p.db, value) != 0 {
+        return;
+    }
+    if !super::exprcode::expr_compare_coll(p, e).map_or(true, |c| c.is_binary) {
+        return;
+    }
+    if super::exprcode::can_return_subtype(p, value) {
+        return;
+    }
+    if x.items
+        .iter()
+        .any(|i| i.i_table == col.i_table && i.i_column == col.i_column)
+    {
+        return;
+    }
+    let aff_blob = super::exprinfo::expr_affinity(p.db, col) <= crate::vdbe::mem::aff::BLOB;
+    if aff_blob {
+        x.has_aff_blob = true;
+    }
+    x.items.push(WhereConstItem {
+        i_table: col.i_table,
+        i_column: col.i_column,
+        path,
+        value: Box::new(value.clone()),
+        aff_blob,
+    });
+}
+
+/// `findConstInWhere`
+fn find_const_in_where(
+    p: &mut Parse,
+    x: &mut WhereConst,
+    e: &Expr,
+    path: &mut Vec<super::whereint::Step>,
+) {
+    use super::whereint::Step;
+    if e.has(x.exclude_on) {
+        return;
+    }
+    if e.op == tk::AND {
+        path.push(Step::Right);
+        find_const_in_where(p, x, e.right.as_deref().expect("an operand"), path);
+        path.pop();
+        path.push(Step::Left);
+        find_const_in_where(p, x, e.left.as_deref().expect("an operand"), path);
+        path.pop();
+        return;
+    }
+    if e.op != tk::EQ {
+        return;
+    }
+    let r = e.right.as_deref().expect("an operand");
+    let l = e.left.as_deref().expect("an operand");
+    if r.op == tk::COLUMN && super::expr::is_constant(Some(&*p), &mut l.clone()) {
+        let mut q = path.clone();
+        q.push(Step::Right);
+        const_insert(p, x, r, q, l, e);
+    }
+    if l.op == tk::COLUMN && super::expr::is_constant(Some(&*p), &mut r.clone()) {
+        let mut q = path.clone();
+        q.push(Step::Left);
+        const_insert(p, x, l, q, r, e);
+    }
+}
+
+/// `propagateConstantExprRewriteOne`: whether to walk the children.
+fn rewrite_one(
+    p: &Parse,
+    x: &mut WhereConst,
+    e: &mut Expr,
+    path: Option<&[super::whereint::Step]>,
+    ignore_aff_blob: bool,
+) -> bool {
+    if e.op != tk::COLUMN {
+        return true;
+    }
+    if e.has(ep::FIXED_COL | x.exclude_on) {
+        return true;
+    }
+    for it in &x.items {
+        if path.is_some_and(|q| q == it.path.as_slice()) {
+            continue;
+        }
+        if it.i_table != e.i_table || it.i_column != e.i_column {
+            continue;
+        }
+        if ignore_aff_blob && it.aff_blob {
+            break;
+        }
+        x.n_chng += 1;
+        e.flags &= !ep::LEAF;
+        e.flags |= ep::FIXED_COL;
+        e.left = Some(super::expr::expr_dup(&it.value));
+        break;
+    }
+    let _ = p;
+    false
+}
+
+/// The walk of `propagateConstantExprRewrite` (`path` is `None` inside a
+/// subquery).
+fn rewrite_walk(
+    p: &Parse,
+    x: &mut WhereConst,
+    e: &mut Expr,
+    path: Option<&mut Vec<super::whereint::Step>>,
+) {
+    use super::whereint::Step;
+    let mut path = path;
+    if x.has_aff_blob && ((e.op >= tk::EQ && e.op <= tk::GE) || e.op == tk::IS) {
+        let lp = path.as_ref().map(|q| {
+            let mut v = q.to_vec();
+            v.push(Step::Left);
+            v
+        });
+        rewrite_one(
+            p,
+            x,
+            e.left.as_deref_mut().expect("an operand"),
+            lp.as_deref(),
+            false,
+        );
+        if super::exprinfo::expr_affinity(p.db, e.left.as_deref().expect("an operand"))
+            != crate::vdbe::mem::aff::TEXT
+        {
+            let rp = path.as_ref().map(|q| {
+                let mut v = q.to_vec();
+                v.push(Step::Right);
+                v
+            });
+            rewrite_one(
+                p,
+                x,
+                e.right.as_deref_mut().expect("an operand"),
+                rp.as_deref(),
+                false,
+            );
+        }
+    }
+    let ignore = x.has_aff_blob;
+    if !rewrite_one(p, x, e, path.as_deref().map(|v| v.as_slice()), ignore) {
+        return;
+    }
+    if e.has(ep::TOKEN_ONLY | ep::LEAF) {
+        return;
+    }
+    if let Some(l) = e.left.as_deref_mut() {
+        if let Some(q) = path.as_deref_mut() {
+            q.push(Step::Left);
+            rewrite_walk(p, x, l, Some(q));
+            q.pop();
+        } else {
+            rewrite_walk(p, x, l, None);
+        }
+    }
+    if let Some(r) = e.right.as_deref_mut() {
+        if let Some(q) = path.as_deref_mut() {
+            q.push(Step::Right);
+            rewrite_walk(p, x, r, Some(q));
+            q.pop();
+        } else {
+            rewrite_walk(p, x, r, None);
+        }
+    } else {
+        match &mut e.x {
+            ExprX::List(l) => {
+                for (i, it) in l.a.iter_mut().enumerate() {
+                    if let Some(c) = it.expr.as_deref_mut() {
+                        if let Some(q) = path.as_deref_mut() {
+                            q.push(Step::List(i as u16));
+                            rewrite_walk(p, x, c, Some(q));
+                            q.pop();
+                        } else {
+                            rewrite_walk(p, x, c, None);
+                        }
+                    }
+                }
+            }
+            ExprX::Select(s) => rewrite_select(p, x, s),
+            ExprX::None => {}
+        }
+    }
+}
+
+/// The subquery part of the rewrite walk (`sqlite3SelectWalkNoop`).
+fn rewrite_select(p: &Parse, x: &mut WhereConst, s: &mut Select) {
+    let mut cur = Some(s);
+    while let Some(s) = cur {
+        for l in [
+            s.e_list.as_deref_mut(),
+            s.group_by.as_deref_mut(),
+            s.order_by.as_deref_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for it in &mut l.a {
+                if let Some(c) = it.expr.as_deref_mut() {
+                    rewrite_walk(p, x, c, None);
+                }
+            }
+        }
+        for e in [
+            s.where_.as_deref_mut(),
+            s.having.as_deref_mut(),
+            s.limit.as_deref_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            rewrite_walk(p, x, e, None);
+        }
+        if let Some(src) = s.src.as_deref_mut() {
+            for it in &mut src.a {
+                if let super::ast::SrcU4::Subq(q) = &mut it.u4 {
+                    rewrite_select(p, x, &mut q.select);
+                }
+                if let super::ast::OnOrUsing::On(on) = &mut it.u3 {
+                    rewrite_walk(p, x, on, None);
+                }
+                if let super::ast::SrcU1::FuncArg(Some(a)) = &mut it.u1 {
+                    for it in &mut a.a {
+                        if let Some(c) = it.expr.as_deref_mut() {
+                            rewrite_walk(p, x, c, None);
+                        }
+                    }
+                }
+            }
+        }
+        cur = s.prior.as_deref_mut();
+    }
+}
+
+/// `propagateConstants`
+fn propagate_constants(p: &mut Parse, s: &mut Select) -> usize {
+    let mut n_chng = 0;
+    loop {
+        let exclude_on = if s
+            .src
+            .as_ref()
+            .is_some_and(|x| !x.a.is_empty() && x.a[0].fg.jointype & super::ast::jt::LTORJ != 0)
+        {
+            ep::INNER_ON | ep::OUTER_ON
+        } else {
+            ep::OUTER_ON
+        };
+        let mut x = WhereConst {
+            items: Vec::new(),
+            exclude_on,
+            has_aff_blob: false,
+            n_chng: 0,
+        };
+        let Some(w) = s.where_.take() else { break };
+        find_const_in_where(p, &mut x, &w, &mut Vec::new());
+        let mut w = w;
+        if !x.items.is_empty() {
+            rewrite_walk(p, &mut x, &mut w, Some(&mut Vec::new()));
+            n_chng += x.n_chng;
+        }
+        s.where_ = Some(w);
+        if x.n_chng == 0 {
+            break;
+        }
+    }
+    n_chng
+}
+
+/// `unsetJoinExpr`
+fn unset_join_expr(e: Option<&mut Expr>, i_table: i32, nullable: bool) {
+    let mut cur = e;
+    while let Some(p) = cur {
+        if i_table < 0 || (p.has(ep::OUTER_ON) && p.w == i_table) {
+            p.flags &= !(ep::OUTER_ON | ep::INNER_ON);
+            if i_table >= 0 {
+                p.flags |= ep::INNER_ON;
+            }
+        }
+        if p.op == tk::COLUMN && p.i_table == i_table && !nullable {
+            p.flags &= !ep::CAN_BE_NULL;
+        }
+        if p.op == tk::FUNCTION {
+            if let ExprX::List(l) = &mut p.x {
+                for it in &mut l.a {
+                    unset_join_expr(it.expr.as_deref_mut(), i_table, nullable);
+                }
+            }
+        }
+        unset_join_expr(p.left.as_deref_mut(), i_table, nullable);
+        cur = p.right.as_deref_mut();
+    }
+}
+
+/// The outer-join strength reduction at the start of `sqlite3Select`:
+/// a LEFT JOIN whose right table the WHERE clause needs to be non-NULL is
+/// an inner join.
+fn simplify_joins(p: &mut Parse, s: &mut Select) {
+    use super::ast::jt;
+    if s.prior.is_some() {
+        return;
+    }
+    let n = s.src.as_ref().map_or(0, |x| x.a.len());
+    for i in 0..n {
+        let (jointype, i_cursor) = {
+            let it = &s.src.as_ref().expect("a FROM clause").a[i];
+            (it.fg.jointype, it.i_cursor)
+        };
+        if jointype & (jt::LEFT | jt::LTORJ) != 0
+            && super::exprinfo::implies_non_null_row(
+                p.db,
+                s.where_.as_deref(),
+                i_cursor,
+                jointype & jt::LTORJ != 0,
+            )
+        {
+            if jointype & jt::LEFT != 0 {
+                let it = &mut s.src.as_mut().expect("a FROM clause").a[i];
+                if jointype & jt::RIGHT != 0 {
+                    it.fg.jointype &= !jt::LEFT;
+                } else {
+                    it.fg.jointype &= !(jt::LEFT | jt::OUTER);
+                    unset_join_expr(s.where_.as_deref_mut(), i_cursor, false);
+                }
+            }
+            if jointype & jt::LTORJ != 0 {
+                let src = s.src.as_mut().expect("a FROM clause");
+                for j in i + 1..n {
+                    let jt2 = src.a[j].fg.jointype;
+                    if jt2 & jt::RIGHT != 0 {
+                        if jt2 & jt::LEFT != 0 {
+                            src.a[j].fg.jointype &= !jt::RIGHT;
+                        } else {
+                            src.a[j].fg.jointype &= !(jt::RIGHT | jt::OUTER);
+                            let c = src.a[j].i_cursor;
+                            unset_join_expr(s.where_.as_deref_mut(), c, true);
+                        }
+                    }
+                }
+                let src = s.src.as_mut().expect("a FROM clause");
+                for j in (0..n).rev() {
+                    src.a[j].fg.jointype &= !jt::LTORJ;
+                    if src.a[j].fg.jointype & jt::RIGHT != 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `sqlite3ExprColUsed`
+pub fn expr_col_used(p: &Parse, e: &Expr) -> u64 {
+    let n = i32::from(e.i_column);
+    let gen = super::exprinfo::expr_tab(e)
+        .and_then(|t| {
+            super::exprinfo::with_tab(p.db, t, |tb| {
+                (tb.tab_flags & super::schema::tf::HAS_GENERATED != 0
+                    && tb
+                        .cols
+                        .get(n as usize)
+                        .is_some_and(|c| c.col_flags & super::schema::colflag::GENERATED != 0))
+                .then_some(tb.cols.len())
+            })
+        })
+        .flatten();
+    match gen {
+        Some(nc) if nc >= 64 => u64::MAX,
+        Some(nc) => (1u64 << nc) - 1,
+        None => 1u64 << n.min(63),
+    }
+}
+
+/// `renumberCursorsCb`
+struct RenumberCursors<'m> {
+    map: &'m [i32],
+}
+
+impl RenumberCursors<'_> {
+    /// `renumberCursorDoMapping`
+    fn map(&self, c: &mut i32) {
+        let i = *c;
+        if i < self.map[0] && self.map[(i + 1) as usize] > 0 {
+            *c = self.map[(i + 1) as usize];
+        }
+    }
+}
+
+impl super::walker::Walker for RenumberCursors<'_> {
+    fn expr(&mut self, e: &mut Expr) -> super::walker::Wrc {
+        if e.op == tk::COLUMN || e.op == tk::IF_NULL_ROW {
+            let mut c = e.i_table;
+            self.map(&mut c);
+            e.i_table = c;
+        }
+        if e.has(ep::OUTER_ON | ep::INNER_ON) {
+            let mut c = e.w;
+            self.map(&mut c);
+            e.w = c;
+        }
+        super::walker::Wrc::Continue
+    }
+
+    fn select(&mut self, _s: &mut Select) -> Option<super::walker::Wrc> {
+        Some(super::walker::Wrc::Continue)
+    }
+}
+
+/// `srclistRenumberCursors`
+fn srclist_renumber_cursors(
+    p: &mut Parse,
+    map: &mut [i32],
+    src: Option<&mut super::ast::SrcList>,
+    i_except: i32,
+) {
+    let Some(src) = src else { return };
+    for (i, it) in src.a.iter_mut().enumerate() {
+        if i as i32 == i_except {
+            continue;
+        }
+        let k = (it.i_cursor + 1) as usize;
+        if !it.fg.is_recursive || map[k] == 0 {
+            map[k] = p.n_tab;
+            p.n_tab += 1;
+        }
+        it.i_cursor = map[k];
+        if let super::ast::SrcU4::Subq(q) = &mut it.u4 {
+            let mut cur = Some(&mut *q.select);
+            while let Some(s) = cur {
+                srclist_renumber_cursors(p, map, s.src.as_deref_mut(), -1);
+                cur = s.prior.as_deref_mut();
+            }
+        }
+    }
+}
+
+/// `renumberCursors`
+pub fn renumber_cursors(p: &mut Parse, s: &mut Select, i_except: i32, map: &mut [i32]) {
+    srclist_renumber_cursors(p, map, s.src.as_deref_mut(), i_except);
+    let mut w = RenumberCursors { map };
+    super::walker::walk_select(&mut w, Some(s));
+}
+
+/// `recomputeColumnsUsed`
+pub fn recompute_columns_used(p: &Parse, s: &mut Select, i_item: usize) {
+    struct W<'r, 'a> {
+        p: &'r Parse<'a>,
+        cur: i32,
+        used: u64,
+    }
+    impl super::walker::Walker for W<'_, '_> {
+        fn expr(&mut self, e: &mut Expr) -> super::walker::Wrc {
+            if e.op == tk::COLUMN && e.i_table == self.cur && e.i_column >= 0 {
+                self.used |= expr_col_used(self.p, e);
+            }
+            super::walker::Wrc::Continue
+        }
+        fn select(&mut self, _s: &mut Select) -> Option<super::walker::Wrc> {
+            Some(super::walker::Wrc::Continue)
+        }
+    }
+    let cur = s.src.as_ref().expect("a FROM clause").a[i_item].i_cursor;
+    let mut w = W { p, cur, used: 0 };
+    super::walker::walk_select(&mut w, Some(s));
+    s.src.as_mut().expect("a FROM clause").a[i_item].col_used = w.used;
+}
+
+/// `existsToJoin`: `EXISTS (SELECT ... FROM t WHERE x)` in the WHERE
+/// clause made into a join with `t` (marked `fromExists`).
+fn exists_to_join(
+    p: &mut Parse,
+    s: &mut Select,
+    path: &mut Vec<super::whereint::Step>,
+    n_conv: &mut usize,
+) {
+    use super::whereint::{node_at_mut, Step};
+    let full = |path: &[Step], n: usize| {
+        let mut v = vec![Step::Left; n];
+        v.extend_from_slice(path);
+        v
+    };
+    let ok = {
+        let Some(w) = s.where_.as_deref_mut() else {
+            return;
+        };
+        let e = node_at_mut(w, &full(path, *n_conv));
+        p.n_err == 0
+            && !e.has(ep::OUTER_ON | ep::INNER_ON)
+            && s.src.as_ref().is_some_and(|x| x.a.len() < 64)
+            && s.limit.as_deref().map_or(true, |l| l.right.is_none())
+    };
+    if !ok {
+        return;
+    }
+    let op = node_at_mut(
+        s.where_.as_deref_mut().expect("a WHERE clause"),
+        &full(path, *n_conv),
+    )
+    .op;
+    if op == tk::AND {
+        path.push(Step::Left);
+        exists_to_join(p, s, path, n_conv);
+        path.pop();
+        path.push(Step::Right);
+        exists_to_join(p, s, path, n_conv);
+        path.pop();
+    } else if op == tk::EXISTS {
+        let at = full(path, *n_conv);
+        let e = node_at_mut(s.where_.as_deref_mut().expect("a WHERE clause"), &at);
+        let transformable = e.select().is_some_and(|sub| {
+            sub.src.as_ref().is_some_and(|x| x.a.len() == 1)
+                && sub.sel_flags & sf::AGGREGATE == 0
+                && !sub.src.as_ref().is_some_and(|x| x.a[0].fg.is_subquery)
+                && sub.limit.is_none()
+                && sub.prior.is_none()
+        });
+        if !transformable {
+            return;
+        }
+        let ExprX::Select(mut sub) = std::mem::take(&mut e.x) else {
+            unreachable!()
+        };
+        let mut map = vec![0i32; (p.n_tab + 2) as usize];
+        map[0] = p.n_tab + 1;
+        renumber_cursors(p, &mut sub, -1, &mut map);
+        let e = node_at_mut(s.where_.as_deref_mut().expect("a WHERE clause"), &at);
+        *e = Expr::new(tk::INTEGER);
+        e.i_value = 1;
+        e.flags |= ep::INT_VALUE;
+        let mut sub_src = sub.src.take().expect("a FROM clause");
+        sub_src.a[0].fg.from_exists = true;
+        let src = s.src.get_or_insert_with(Default::default);
+        let ltorj = sub_src.a[0].fg.jointype & super::ast::jt::LTORJ;
+        src.a.append(&mut sub_src.a);
+        src.a[0].fg.jointype |= ltorj;
+        if let Some(sw) = sub.where_.take() {
+            let w = s.where_.take();
+            s.where_ = Some(super::expr::p_expr(p, tk::AND, w, Some(sw)));
+            *n_conv += 1;
+        }
+        let n = s.src.as_ref().expect("a FROM clause").a.len();
+        recompute_columns_used(p, s, n - 1);
+    }
 }

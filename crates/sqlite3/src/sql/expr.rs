@@ -818,6 +818,8 @@ pub fn p_expr_is(p: &mut Parse, op: u8, left: Box<Expr>, right: Box<Expr>) -> Bo
 pub mod func {
     #![allow(missing_docs)]
     pub const ENCMASK: u32 = 0x0003;
+    pub const LIKE: u32 = 0x0004;
+    pub const CASE: u32 = 0x0008;
     pub const UNLIKELY: u32 = 0x0400;
     pub const CONSTANT: u32 = 0x0800;
     pub const MINMAX: u32 = 0x1000;
@@ -837,6 +839,10 @@ pub mod func {
 struct ConstWalker<'p, 'a> {
     p: Option<&'p Parse<'a>>,
     code: i32,
+    /// `u.iCur` (with code 3)
+    i_cur: i32,
+    /// `exprSelectWalkTableConstant` instead of `sqlite3SelectWalkFail`.
+    allow_subq: bool,
 }
 
 impl Walker for ConstWalker<'_, '_> {
@@ -876,6 +882,9 @@ impl Walker for ConstWalker<'_, '_> {
                 if e.has(ep::FIXED_COL) && self.code != 2 {
                     return Wrc::Continue;
                 }
+                if self.code == 3 && e.i_table == self.i_cur {
+                    return Wrc::Continue;
+                }
                 abort(self)
             }
             tk::IF_NULL_ROW | tk::REGISTER | tk::DOT | tk::RAISE => abort(self),
@@ -897,7 +906,10 @@ impl Walker for ConstWalker<'_, '_> {
     }
 
     /// `sqlite3SelectWalkFail`: a subquery is never constant.
-    fn select(&mut self, _s: &mut Select) -> Option<Wrc> {
+    fn select(&mut self, s: &mut Select) -> Option<Wrc> {
+        if self.allow_subq && s.sel_flags & super::ast::sf::CORRELATED == 0 {
+            return Some(Wrc::Prune);
+        }
         self.code = 0;
         Some(Wrc::Abort)
     }
@@ -928,7 +940,25 @@ impl ConstWalker<'_, '_> {
 
 /// `exprIsConst`
 fn expr_is_const(p: Option<&Parse>, e: &mut Expr, code: i32) -> bool {
-    let mut w = ConstWalker { p, code };
+    let mut w = ConstWalker {
+        p,
+        code,
+        i_cur: 0,
+        allow_subq: false,
+    };
+    walk_expr_nn(&mut w, e);
+    w.code != 0
+}
+
+/// `sqlite3ExprIsTableConstant`: whether `e` is constant but for the
+/// columns of cursor `i_cur`.
+pub fn is_table_constant(e: &mut Expr, i_cur: i32, allow_subq: bool) -> bool {
+    let mut w = ConstWalker {
+        p: None,
+        code: 3,
+        i_cur,
+        allow_subq,
+    };
     walk_expr_nn(&mut w, e);
     w.code != 0
 }

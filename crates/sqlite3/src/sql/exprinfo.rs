@@ -627,3 +627,239 @@ pub fn references_src_list(e: &Expr, src: Option<&SrcList>) -> i32 {
         -1
     }
 }
+
+/// `sqlite3ExprAffinity` of an expression of the table `tab` (an index
+/// expression, whose columns refer to their table as the owner).
+pub fn expr_affinity_tab(tab: &Table, e: &Expr) -> u8 {
+    let mut e = e;
+    let mut op = e.op;
+    loop {
+        if op == tk::COLUMN {
+            return table_column_affinity(tab, e.i_column);
+        }
+        if op == tk::CAST {
+            return affinity_type(e.token.as_deref().unwrap_or_default(), None);
+        }
+        if op == tk::FUNCTION && e.aff_expr == AFF_DEFER {
+            if let Some(f) = e.list().and_then(|l| l.a[0].expr.as_deref()) {
+                return expr_affinity_tab(tab, f);
+            }
+        }
+        if e.has(ep::SKIP | ep::IF_NULL_ROW) {
+            if let Some(l) = e.left.as_deref() {
+                e = l;
+                op = e.op;
+                continue;
+            }
+        }
+        break;
+    }
+    e.aff_expr
+}
+
+/// `exprImpliesNotNull`
+fn expr_implies_not_null(p: &Expr, nn: &Expr, i_tab: i32, seen_not: bool) -> bool {
+    if expr_compare(Some(p), Some(nn), i_tab) == 0 {
+        return nn.op != tk::NULL;
+    }
+    let left = || p.left.as_deref();
+    let rec = |x: Option<&Expr>, s: bool| x.is_some_and(|x| expr_implies_not_null(x, nn, i_tab, s));
+    match p.op {
+        tk::IN => {
+            if seen_not && p.has(ep::X_IS_SELECT) {
+                return false;
+            }
+            rec(left(), true)
+        }
+        tk::BETWEEN => {
+            if seen_not {
+                return false;
+            }
+            let l = p.list().expect("bounds");
+            rec(l.a[0].expr.as_deref(), true)
+                || rec(l.a[1].expr.as_deref(), true)
+                || rec(left(), true)
+        }
+        tk::EQ
+        | tk::NE
+        | tk::LT
+        | tk::LE
+        | tk::GT
+        | tk::GE
+        | tk::PLUS
+        | tk::MINUS
+        | tk::BITOR
+        | tk::LSHIFT
+        | tk::RSHIFT
+        | tk::CONCAT => rec(p.right.as_deref(), true) || rec(left(), true),
+        tk::STAR | tk::REM | tk::BITAND | tk::SLASH => {
+            rec(p.right.as_deref(), seen_not) || rec(left(), seen_not)
+        }
+        tk::SPAN | tk::COLLATE | tk::UPLUS | tk::UMINUS => rec(left(), seen_not),
+        tk::TRUTH => {
+            if seen_not || p.op2 != tk::IS {
+                return false;
+            }
+            rec(left(), true)
+        }
+        tk::BITNOT | tk::NOT => rec(left(), true),
+        _ => false,
+    }
+}
+
+/// `sqlite3ExprImpliesExpr`: whether `e1` being true means `e2` is (C's
+/// `iif()` case is left out).
+pub fn expr_implies_expr(e1: &Expr, e2: &Expr, i_tab: i32) -> bool {
+    if expr_compare(Some(e1), Some(e2), i_tab) == 0 {
+        return true;
+    }
+    if e2.op == tk::OR
+        && (expr_implies_expr(e1, e2.left.as_deref().expect("an operand"), i_tab)
+            || expr_implies_expr(e1, e2.right.as_deref().expect("an operand"), i_tab))
+    {
+        return true;
+    }
+    if e2.op == tk::NOTNULL
+        && expr_implies_not_null(e1, e2.left.as_deref().expect("an operand"), i_tab, false)
+    {
+        return true;
+    }
+    if e1.op == tk::CASE && e1.left.is_none() {
+        if let Some(l) = e1.list() {
+            let not_true = |x: &Expr| {
+                let x = super::expr::skip_collate_and_likely(x);
+                x.op == tk::NULL
+                    || (x.op == tk::TRUEFALSE && !super::expr::truth_value(x))
+                    || (x.has(ep::INT_VALUE) && x.i_value == 0)
+            };
+            if l.a.len() == 2 || (l.a.len() == 3 && l.a[2].expr.as_deref().is_some_and(not_true)) {
+                return expr_implies_expr(l.a[0].expr.as_deref().expect("a condition"), e2, i_tab);
+            }
+        }
+    }
+    false
+}
+
+/// The walk of `impliesNotNullRow`: `Some(true)` when a column of
+/// `i_cur` is found (`WRC_Abort` with `eCode` 1).
+fn implies_not_null_row(
+    db: &Connection,
+    e: &Expr,
+    i_cur: i32,
+    is_rj: bool,
+    code: &mut bool,
+) -> bool {
+    // Returns false to abort.
+    if e.has(ep::OUTER_ON) {
+        return true;
+    }
+    if e.has(ep::INNER_ON) && is_rj {
+        return true;
+    }
+    let is_vtab_col = |x: Option<&Expr>| {
+        x.is_some_and(|x| {
+            x.op == tk::COLUMN
+                && expr_tab(x)
+                    .and_then(|t| with_tab(db, t, Table::is_virtual))
+                    .unwrap_or(false)
+        })
+    };
+    let walk = |x: &Expr, code: &mut bool| implies_not_null_row(db, x, i_cur, is_rj, code);
+    let both = |a: &Expr, b: &Expr, code: &mut bool| {
+        if !*code {
+            walk(a, code);
+            if *code {
+                *code = false;
+                walk(b, code);
+            }
+        }
+    };
+    match e.op {
+        tk::ISNOT
+        | tk::ISNULL
+        | tk::NOTNULL
+        | tk::IS
+        | tk::VECTOR
+        | tk::FUNCTION
+        | tk::TRUTH
+        | tk::CASE => return true,
+        tk::COLUMN => {
+            if e.i_table == i_cur {
+                *code = true;
+                return false;
+            }
+            return true;
+        }
+        tk::OR | tk::AND => {
+            both(
+                e.left.as_deref().expect("an operand"),
+                e.right.as_deref().expect("an operand"),
+                code,
+            );
+            return true;
+        }
+        tk::IN => {
+            if e.list().is_some_and(|l| !l.a.is_empty()) {
+                return walk(e.left.as_deref().expect("an operand"), code);
+            }
+            return true;
+        }
+        tk::BETWEEN => {
+            if !walk(e.left.as_deref().expect("an operand"), code) {
+                return false;
+            }
+            let l = e.list().expect("bounds");
+            both(
+                l.a[0].expr.as_deref().expect("a bound"),
+                l.a[1].expr.as_deref().expect("a bound"),
+                code,
+            );
+            return true;
+        }
+        tk::EQ | tk::NE | tk::LT | tk::LE | tk::GT | tk::GE
+            if is_vtab_col(e.left.as_deref()) || is_vtab_col(e.right.as_deref()) =>
+        {
+            return true;
+        }
+        _ => {}
+    }
+    if e.has(ep::TOKEN_ONLY | ep::LEAF) {
+        return true;
+    }
+    if let Some(l) = e.left.as_deref() {
+        if !walk(l, code) {
+            return false;
+        }
+    }
+    if let Some(r) = e.right.as_deref() {
+        if !walk(r, code) {
+            return false;
+        }
+    } else if let ExprX::List(l) = &e.x {
+        for x in l.a.iter().filter_map(|i| i.expr.as_deref()) {
+            if !walk(x, code) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// `sqlite3ExprImpliesNonNullRow`
+pub fn implies_non_null_row(db: &Connection, e: Option<&Expr>, i_tab: i32, is_rj: bool) -> bool {
+    let Some(e) = e else { return false };
+    let mut p = super::expr::skip_collate_and_likely(e);
+    if p.op == tk::NOTNULL {
+        p = p.left.as_deref().expect("an operand");
+    } else {
+        while p.op == tk::AND {
+            if implies_non_null_row(db, p.left.as_deref(), i_tab, is_rj) {
+                return true;
+            }
+            p = p.right.as_deref().expect("an operand");
+        }
+    }
+    let mut code = false;
+    implies_not_null_row(db, p, i_tab, is_rj, &mut code);
+    code
+}

@@ -149,7 +149,9 @@ fn programs_match_c() {
         let hexsql = f[1].to_string();
         let sql = unhex(f[1]);
         let mut dbs: Vec<(String, u8, Option<SchemaRows>)> = Vec::new();
+        let mut sharable: Vec<bool> = Vec::new();
         let (mut col_flags, mut like_builtin) = (0u64, true);
+        let mut db_enc = Encoding::Utf8;
         while i < lines.len()
             && matches!(lines[i].as_bytes().first(), Some(b'F' | b'B' | b'r' | b'a'))
         {
@@ -158,6 +160,11 @@ fn programs_match_c() {
                 "F" => {
                     col_flags = u64::from_str_radix(g[1], 16).unwrap();
                     like_builtin = g[2] == "1";
+                    db_enc = match g.get(3).copied() {
+                        Some("2") => Encoding::Utf16le,
+                        Some("3") => Encoding::Utf16be,
+                        _ => Encoding::Utf8,
+                    };
                 }
                 "B" => {
                     let src = (g[3] == "1").then(|| SchemaRows {
@@ -166,6 +173,7 @@ fn programs_match_c() {
                     });
                     let name = String::from_utf8(unhex(g[2])).unwrap();
                     dbs.push((name, g[4].parse().unwrap(), src));
+                    sharable.push(g.get(6).copied() == Some("1"));
                 }
                 "r" => {
                     let r = rows[&g[1].parse::<usize>().unwrap()].clone();
@@ -182,6 +190,16 @@ fn programs_match_c() {
         i += 1;
         let c_n_op: usize = r[2].parse().unwrap();
         let c_msg = unhex(r[3]);
+        let mut cookies: Vec<(i32, i32)> = Vec::new();
+        if lines.get(i).is_some_and(|l| l.starts_with("G")) {
+            let g: Vec<i32> = lines[i]
+                .split(' ')
+                .skip(1)
+                .map(|x| x.parse().unwrap())
+                .collect();
+            cookies = g.chunks(2).map(|c| (c[0], c[1])).collect();
+            i += 1;
+        }
         let c_hash = if c_n_op > 0 {
             let d: Vec<&str> = lines[i].split(' ').collect();
             i += 1;
@@ -198,8 +216,13 @@ fn programs_match_c() {
             n_skip += 1;
             continue;
         }
-        let mut db = Connection::new(Encoding::Utf8);
-        db.flags = (db.flags & !(flags::FULL_COL_NAMES | flags::SHORT_COL_NAMES)) | col_flags;
+        let mut db = Connection::new(db_enc);
+        db.flags = (db.flags
+            & !(flags::FULL_COL_NAMES
+                | flags::SHORT_COL_NAMES
+                | flags::AUTO_INDEX
+                | flags::REVERSE_ORDER))
+            | col_flags;
         db.dbs.clear();
         let mut srcs = Vec::new();
         for (name, fmt, src) in dbs {
@@ -214,12 +237,32 @@ fn programs_match_c() {
             n_skip += 1;
             continue;
         }
+        // The schema cookies and generations C's program saw.
+        for (d, (cookie, gen)) in db.dbs.iter_mut().zip(&cookies) {
+            d.schema_cookie = *cookie;
+            d.generation = *gen;
+        }
+        for (d, s) in db.dbs.iter_mut().zip(&sharable) {
+            d.sharable = *s;
+        }
         sqlite3::os::set_prng_seed(1);
         sqlite3::random::randomness(&mut []);
         let mut p = Parse::new(&mut db, &sql);
         p.code_select = true;
         p.explain_always = true;
         run_parser(&mut p);
+        // The schema cookies and generations are C's (the port reads its
+        // schemas from rows, not files).
+        if let Some(v) = p.v.as_deref_mut() {
+            for o in &mut v.ops {
+                if o.opcode == sqlite3::vdbe::opcodes::op::TRANSACTION {
+                    if let Some((c, g)) = cookies.get(o.p1 as usize) {
+                        o.p3 = *c;
+                        o.p4 = sqlite3::vdbe::program::P4::Int32(*g);
+                    }
+                }
+            }
+        }
         // (Eponymous virtual tables -- json_each, pragma_table_info, ...
         // -- come with Phase 8.)
         if p.z_err_msg.as_deref().is_some_and(|m| {

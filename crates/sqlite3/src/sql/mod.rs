@@ -30,6 +30,10 @@ pub mod tk;
 pub mod treeview;
 pub mod trigger;
 pub mod walker;
+pub mod where_;
+pub mod wherecode;
+pub mod whereexpr;
+pub mod whereint;
 pub mod window;
 
 pub use grammar::run_parser;

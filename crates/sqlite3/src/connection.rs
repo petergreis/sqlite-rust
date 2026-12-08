@@ -90,6 +90,9 @@ pub struct Db {
     pub schema_cookie: i32,
     /// `pSchema->iGeneration`
     pub generation: i32,
+    /// `sqlite3BtreeSharable(pBt)`: the b-tree is in shared-cache mode
+    /// (its tables are locked: `OP_TableLock`).
+    pub sharable: bool,
     /// `pSchema->file_format`: 0 until the schema is read.
     pub file_format: u8,
     /// `pSchema->cache_size`: pages, or KiB if negative (`PRAGMA
@@ -114,6 +117,7 @@ impl Db {
             safety_level: 3,
             schema_cookie: 0,
             generation: 0,
+            sharable: false,
             file_format: 0,
             cache_size: DEFAULT_CACHE_SIZE,
             schema_loaded: false,
@@ -197,6 +201,8 @@ pub mod flags {
     pub const DQS_DDL: u64 = 0x2000_0000;
     pub const DQS_DML: u64 = 0x4000_0000;
     pub const ENABLE_VIEW: u64 = 0x8000_0000;
+    pub const AUTO_INDEX: u64 = 0x0000_8000;
+    pub const REVERSE_ORDER: u64 = 0x0000_1000;
 }
 
 /// A database connection (the part of C's `sqlite3` ported so far).
@@ -342,7 +348,8 @@ impl Connection {
                 | flags::SHORT_COL_NAMES
                 | flags::ENABLE_VIEW
                 | flags::DQS_DDL
-                | flags::DQS_DML,
+                | flags::DQS_DML
+                | flags::AUTO_INDEX,
             interrupt: InterruptHandle::default(),
             n_change: 0,
             n_total_change: 0,

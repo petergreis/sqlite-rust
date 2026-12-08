@@ -114,6 +114,11 @@ pub struct Parse<'a> {
     pub within_rj_subrtn: u8,
     /// `mSubrtnSig`
     pub m_subrtn_sig: u8,
+    /// `aTableLock`: (`iDb`, `iTab`, `isWriteLock`, `zLockName`).
+    pub table_locks: Vec<(usize, u32, bool, Vec<u8>)>,
+    /// `pIdxPartExpr`: columns whose values partial indexes fix
+    /// (newest first).
+    pub idx_part_expr: Vec<super::where_::IdxPartExpr>,
     /// `nQueryLoop`
     pub n_query_loop: i16,
     /// The aggregate contexts of the SELECTs being coded (`AggInfo`);
@@ -185,6 +190,8 @@ impl<'a> Parse<'a> {
             within_rj_subrtn: 0,
             m_subrtn_sig: 0,
             n_query_loop: 0,
+            idx_part_expr: Vec::new(),
+            table_locks: Vec::new(),
             agg_infos: Vec::new(),
             code_select: false,
             explain_always: false,

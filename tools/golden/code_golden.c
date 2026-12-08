@@ -144,7 +144,8 @@ static char *snapshot(sqlite3 *db){
       }
       sqlite3_finalize(pStmt);
       sqlite3_free(zSql);
-      fprintf(f, " %d %d\n", db->aDb[i].pSchema->file_format, mx);
+      fprintf(f, " %d %d %d\n", db->aDb[i].pSchema->file_format, mx,
+              sqlite3BtreeSharable(pBt));
       zSql = sqlite3_mprintf(
           "SELECT type,name,tbl_name,rootpage,sql FROM \"%w\".%s ORDER BY rowid",
           zDb, i==1 ? "sqlite_temp_master" : "sqlite_master");
@@ -218,9 +219,10 @@ static void doStatement(sqlite3 *db, const char *zSql, int nSql){
   zSnap = snapshot(db);
   {
     FuncDef *pLike = sqlite3FindFunction(db, "like", 2, SQLITE_UTF8, 0);
-    char *zF = sqlite3_mprintf("F %llx %d\n",
-        (unsigned long long)(db->flags & (SQLITE_FullColNames|SQLITE_ShortColNames)),
-        pLike ? (pLike->funcFlags & SQLITE_FUNC_CONSTANT)!=0 : 1);
+    char *zF = sqlite3_mprintf("F %llx %d %d\n",
+        (unsigned long long)(db->flags & (SQLITE_FullColNames|SQLITE_ShortColNames
+                                          |SQLITE_AutoIndex|SQLITE_ReverseOrder)),
+        pLike ? (pLike->funcFlags & SQLITE_FUNC_CONSTANT)!=0 : 1, ENC(db));
     char *zNew = sqlite3_mprintf("%s%s", zF, zSnap);
     sqlite3_free(zF);
     free(zSnap);
@@ -254,6 +256,15 @@ static void doStatement(sqlite3 *db, const char *zSql, int nSql){
     printf("> %d %d ", rc, nOp);
     hex((const unsigned char*)zMsg, (int)strlen(zMsg));
     printf("\n");
+    {
+      int iDb;
+      printf("G");
+      for(iDb=0; iDb<db->nDb; iDb++){
+        Schema *pS = db->aDb[iDb].pSchema;
+        printf(" %d %d", pS ? pS->schema_cookie : 0, pS ? pS->iGeneration : 0);
+      }
+      printf("\n");
+    }
     if( zList ){
       if( bFull ){
         char *e;
