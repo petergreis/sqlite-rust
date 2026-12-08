@@ -68,6 +68,8 @@ pub struct AggInfo {
     pub funcs: Vec<AggFunc>,
     /// `selId`
     pub sel_id: u32,
+    /// The cursors of the FROM clause (`pNC->pSrcList`).
+    pub cursors: Vec<i32>,
 }
 
 impl AggInfo {
@@ -104,8 +106,9 @@ impl Walker for Analyzer<'_, '_> {
     fn expr(&mut self, e: &mut Expr) -> Wrc {
         match e.op {
             tk::IF_NULL_ROW | tk::AGG_COLUMN | tk::COLUMN => {
-                // (No FROM clause yet: columns come with step 6.)
-                self.p.not_yet("a column in an aggregate");
+                if self.p.agg_infos[self.ai].cursors.contains(&e.i_table) {
+                    find_or_create_column(self.p, self.ai, e);
+                }
                 Wrc::Continue
             }
             tk::AGG_FUNCTION => {
@@ -320,4 +323,64 @@ pub fn is_constant_or_group_by(p: &mut Parse, e: &mut Expr, group_by: &ExprList)
         }
     }
     true
+}
+
+/// `findOrCreateAggInfoColumn`
+fn find_or_create_column(p: &mut Parse, ai: usize, e: &mut Expr) {
+    let mx = p.limit(crate::connection::limit::COLUMN) as usize;
+    let info = &p.agg_infos[ai];
+    let k = info.cols.iter().position(|c| {
+        c.i_table == e.i_table && c.i_column == i32::from(e.i_column) && e.op != tk::IF_NULL_ROW
+    });
+    let k = match k {
+        Some(k) => k,
+        None => {
+            let mut k = info.cols.len();
+            let mut sorter = -1;
+            if let Some(gb) = info.group_by.as_deref() {
+                if e.op != tk::IF_NULL_ROW {
+                    for (j, t) in gb.a.iter().enumerate() {
+                        let pe = t.expr.as_deref().expect("a term");
+                        if pe.op == tk::COLUMN
+                            && pe.i_table == e.i_table
+                            && pe.i_column == e.i_column
+                        {
+                            sorter = j as i32;
+                            break;
+                        }
+                    }
+                }
+            }
+            if k > mx {
+                p.error_msg(format!("more than {mx} aggregate terms"));
+                k = mx;
+            }
+            let info = &mut p.agg_infos[ai];
+            if sorter < 0 {
+                sorter = info.n_sorting_column as i32;
+                info.n_sorting_column += 1;
+            }
+            let mut c = Box::new(e.clone());
+            c.vva_flags |= ep::VVA_NO_REDUCE;
+            c.agg = (ai + 1) as u16;
+            if c.op == tk::COLUMN {
+                c.op = tk::AGG_COLUMN;
+            }
+            c.i_agg = k as i16;
+            info.cols.push(AggCol {
+                tab: super::exprinfo::expr_tab(e).cloned(),
+                c_expr: c,
+                i_table: e.i_table,
+                i_column: i32::from(e.i_column),
+                i_sorter_column: sorter,
+            });
+            k
+        }
+    };
+    e.vva_flags |= ep::VVA_NO_REDUCE;
+    e.agg = (ai + 1) as u16;
+    if e.op == tk::COLUMN {
+        e.op = tk::AGG_COLUMN;
+    }
+    e.i_agg = k as i16;
 }

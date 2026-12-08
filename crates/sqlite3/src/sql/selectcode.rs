@@ -113,115 +113,6 @@ struct DistinctCtx {
     addr_tnct: i32,
 }
 
-/// What `sqlite3WhereBegin` decides when there are no tables.
-#[derive(Debug, Default)]
-struct WhereInfo {
-    i_break: i32,
-    n_ob_sat: i32,
-    e_distinct: u8,
-}
-
-/// `sqlite3WhereBegin` for a SELECT without a FROM clause: the constant
-/// WHERE terms jump to the end; ORDER BY is satisfied; DISTINCT is
-/// ordered.
-fn where_begin_no_tables(
-    p: &mut Parse,
-    where_: Option<&Expr>,
-    n_order_by: Option<usize>,
-    n_result: usize,
-    sel_flags: u32,
-    wctrl: u16,
-) -> WhereInfo {
-    let mut w = WhereInfo {
-        i_break: p.make_label(),
-        ..Default::default()
-    };
-    let mut wctrl = wctrl;
-    let mut n_order_by = n_order_by;
-    if let Some(n) = n_order_by {
-        w.n_ob_sat = n as i32;
-    }
-    if wctrl & wf::WANT_DISTINCT != 0 {
-        w.e_distinct = distinct::UNIQUE;
-    }
-    if sel_flags & sf::MULTI_VALUE == 0 {
-        p.explain_qp(false, "SCAN CONSTANT ROW");
-    }
-    // sqlite3WhereSplit and the constant terms.
-    if let Some(e) = where_ {
-        code_where_terms(p, e, w.i_break);
-    }
-    p.subq_columns.clear();
-    if wctrl & wf::WANT_DISTINCT != 0 && n_order_by.is_none() {
-        wctrl |= wf::DISTINCTBY;
-        n_order_by = Some(n_result);
-    }
-    // wherePathSolver with no loops: everything is in order.
-    if let Some(n) = n_order_by {
-        w.n_ob_sat = n as i32;
-        if wctrl & wf::DISTINCTBY != 0 {
-            w.e_distinct = distinct::ORDERED;
-        }
-    }
-    w
-}
-
-/// The terms of a WHERE clause as `sqlite3WhereSplit` and
-/// `sqlite3WhereExprAnalyze` leave them when there are no tables: split on
-/// AND (each without its COLLATE and likely()), and row-value equalities
-/// split into one term per field (`exprAnalyze`, which goes through the
-/// terms from the last); each coded as a jump to `dest` when false.
-fn code_where_terms(p: &mut Parse, e: &Expr, dest: i32) {
-    fn split(e: &Expr, out: &mut Vec<(Box<Expr>, bool)>) {
-        let e2 = super::expr::skip_collate_and_likely(e);
-        if e2.op == tk::AND {
-            split(e2.left.as_deref().expect("an operand"), out);
-            split(e2.right.as_deref().expect("an operand"), out);
-        } else {
-            out.push((Box::new(e2.clone()), false));
-        }
-    }
-    fn analyze(p: &mut Parse, terms: &mut Vec<(Box<Expr>, bool)>, idx: usize) {
-        let e = terms[idx].0.clone();
-        if e.op != tk::EQ && e.op != tk::IS {
-            return;
-        }
-        let (l, r) = (
-            e.left.as_deref().expect("an operand"),
-            e.right.as_deref().expect("an operand"),
-        );
-        let n = super::exprcode::expr_vector_size(l);
-        if n > 1
-            && super::exprcode::expr_vector_size(r) == n
-            && (l.op != tk::SELECT || r.op != tk::SELECT)
-        {
-            for i in 0..n {
-                let fl = super::expr::for_vector_field(p, l, i, n);
-                let fr = super::expr::for_vector_field(p, r, i, n);
-                let mut ne = super::expr::p_expr(p, e.op, Some(fl), Some(fr));
-                // transferJoinMarkings
-                ne.flags |= e.flags & (ep::OUTER_ON | ep::INNER_ON);
-                ne.w = e.w;
-                let x = super::expr::skip_collate_and_likely(&ne).clone();
-                terms.push((Box::new(x), false));
-                let k = terms.len() - 1;
-                analyze(p, terms, k);
-            }
-            terms[idx].1 = true;
-        }
-    }
-    let mut terms = Vec::new();
-    split(e, &mut terms);
-    for i in (0..terms.len()).rev() {
-        analyze(p, &mut terms, i);
-    }
-    for (t, virt) in &mut terms {
-        if !*virt {
-            if_false(p, t, dest, JUMPIFNULL);
-        }
-    }
-}
-
 use super::tk;
 
 /// Whether `s` (or a SELECT inside it) has a FROM clause or something
@@ -263,9 +154,6 @@ pub fn needs_planner(s: &Select) -> Option<&'static str> {
                 if it.fg.jointype & super::ast::jt::RIGHT != 0 {
                     return Some("a RIGHT JOIN");
                 }
-            }
-            if !src.a.is_empty() && (x.sel_flags & sf::AGGREGATE != 0 || x.group_by.is_some()) {
-                return Some("an aggregate with a FROM clause");
             }
         }
         if x.win_defn.is_some() || !x.win.is_empty() {
@@ -1647,14 +1535,28 @@ const OPFLAG_PERMUTE: u16 = 0x01;
 /// `minMaxQuery`: whether the aggregate `f` is a `min()` or `max()` the
 /// planner can answer from an index (here only whether it hands an ORDER
 /// BY to `sqlite3WhereBegin`).
-fn min_max_query(f: &Expr) -> bool {
-    let Some(l) = f.list() else { return false };
+fn min_max_query(p: &Parse, f: &Expr) -> (u16, Option<Box<ExprList>>) {
+    let Some(l) = f.list() else { return (0, None) };
     if l.a.len() != 1 || f.has(ep::WIN_FUNC) {
-        return false;
+        return (0, None);
     }
     let name = f.token.as_deref().unwrap_or_default();
-    crate::util::strings::str_icmp(name, b"min") == 0
-        || crate::util::strings::str_icmp(name, b"max") == 0
+    let (ret, sort_flags) = if crate::util::strings::str_icmp(name, b"min") == 0 {
+        let a = l.a[0].expr.as_deref().expect("an argument");
+        let sf = if super::exprinfo::expr_can_be_null(p.db, a) {
+            crate::vdbe::record::KEYINFO_ORDER_BIGNULL
+        } else {
+            0
+        };
+        (wf::ORDERBY_MIN, sf)
+    } else if crate::util::strings::str_icmp(name, b"max") == 0 {
+        (wf::ORDERBY_MAX, KEYINFO_ORDER_DESC)
+    } else {
+        return (0, None);
+    };
+    let mut ob = super::expr::list_dup(l);
+    ob.a[0].sort_flags = sort_flags;
+    (ret, Some(ob))
 }
 
 /// `havingToWhere`: moves the HAVING terms that depend only on the GROUP
@@ -1975,10 +1877,6 @@ fn code_aggregate(
     dist: &DistinctCtx,
     dest: &mut SelectDest,
 ) {
-    if s.src.as_ref().is_some_and(|x| !x.a.is_empty()) {
-        p.not_yet("an aggregate with a FROM clause");
-        return;
-    }
     let mut group_by = s.group_by.take();
     let mut order_by_grp = false;
     if let Some(gb) = group_by.as_deref_mut() {
@@ -2007,6 +1905,10 @@ fn code_aggregate(
         sel_id: s.sel_id,
         n_sorting_column: group_by.as_ref().map_or(0, |g| g.a.len() as u32),
         group_by: group_by.clone(),
+        cursors: s
+            .src
+            .as_ref()
+            .map_or_else(Vec::new, |x| x.a.iter().map(|it| it.i_cursor).collect()),
         ..Default::default()
     });
     super::agg::analyze_agg_list(p, ai, s.e_list.as_deref_mut());
@@ -2018,10 +1920,13 @@ fn code_aggregate(
         super::agg::analyze_aggregates(p, ai, s.having.as_deref_mut());
     }
     p.agg_infos[ai].n_accumulator = p.agg_infos[ai].cols.len() as i32;
-    let min_max = group_by.is_none()
-        && s.having.is_none()
-        && p.agg_infos[ai].funcs.len() == 1
-        && min_max_query(&p.agg_infos[ai].funcs[0].f_expr);
+    let (min_max_flag, min_max_ob) =
+        if group_by.is_none() && s.having.is_none() && p.agg_infos[ai].funcs.len() == 1 {
+            let fe = p.agg_infos[ai].funcs[0].f_expr.clone();
+            min_max_query(p, &fe)
+        } else {
+            (0, None)
+        };
     super::agg::analyze_agg_func_args(p, ai);
     if p.n_err > 0 {
         s.group_by = group_by;
@@ -2030,10 +1935,21 @@ fn code_aggregate(
     let sel_id = s.sel_id;
     if let Some(gb) = group_by.as_deref_mut() {
         let n_gb = gb.a.len() as i32;
-        let dist_flag = {
+        let mut distinct_list: Option<ExprList> = None;
+        {
             let f = &p.agg_infos[ai].funcs;
-            f.len() == 1 && f[0].i_distinct >= 0 && agg_args(&f[0].f_expr).is_some()
-        };
+            if f.len() == 1 && f[0].i_distinct >= 0 {
+                if let Some(a0) = agg_args(&f[0].f_expr).and_then(|l| l.a[0].expr.as_deref()) {
+                    let mut l = gb.clone();
+                    l.a.push(super::ast::ExprListItem {
+                        expr: Some(super::expr::expr_dup(a0)),
+                        ..Default::default()
+                    });
+                    distinct_list = Some(l);
+                }
+            }
+        }
+        let dist_flag = distinct_list.is_some();
         p.agg_infos[ai].sorting_idx = p.n_tab;
         p.n_tab += 1;
         let n_col = p.agg_infos[ai].cols.len();
@@ -2076,39 +1992,118 @@ fn code_aggregate(
             } else {
                 0
             });
-        let w = where_begin_no_tables(
+        let src = s.src.take().map(|b| *b).unwrap_or_default();
+        let r = super::where_::where_begin(
             p,
+            src,
             s.where_.as_deref(),
-            Some(gb.a.len()),
-            gb.a.len() + 1,
-            s.sel_flags,
+            Some(&*gb),
+            distinct_list.as_ref(),
+            Some(&*s),
+            order_by.as_deref(),
             wctrl,
+            0,
         );
+        let mut wi = match r {
+            Ok(wi) => Some(wi),
+            Err(src) => {
+                s.src = Some(Box::new(src));
+                s.group_by = group_by;
+                return;
+            }
+        };
         assign_aggregate_registers(p, ai);
-        let e_dist = w.e_distinct;
-        if w.n_ob_sat != n_gb {
-            // (Rows in no particular order come with step 6.)
-            p.not_yet("a sorted GROUP BY");
-            s.group_by = group_by;
-            return;
+        let e_dist = wi.as_ref().map_or(0, |w| w.e_distinct);
+        let group_by_sort = wi.as_ref().is_some_and(|w| w.is_ordered() != n_gb);
+        let mut sort_p_tab = 0;
+        let mut sort_out = 0;
+        if group_by_sort {
+            let what = if dist.is_tnct != 0 && s.sel_flags & sf::DISTINCT == 0 {
+                "DISTINCT"
+            } else {
+                "GROUP BY"
+            };
+            p.explain_qp(false, format!("USE TEMP B-TREE FOR {what}"));
+            let mut n_col = n_gb;
+            let mut j = n_gb;
+            for c in &p.agg_infos[ai].cols {
+                if c.i_sorter_column >= j {
+                    n_col += 1;
+                    j += 1;
+                }
+            }
+            let reg_base = p.get_temp_range(n_col);
+            expr_code_expr_list(p, gb, reg_base, 0, 0);
+            let mut j = n_gb;
+            p.agg_infos[ai].direct_mode = true;
+            for i in 0..p.agg_infos[ai].cols.len() {
+                if p.agg_infos[ai].cols[i].i_sorter_column >= j {
+                    let mut c = p.agg_infos[ai].cols[i].c_expr.clone();
+                    expr_code(p, &mut c, j + reg_base);
+                    j += 1;
+                }
+            }
+            p.agg_infos[ai].direct_mode = false;
+            let reg_record = p.get_temp_reg();
+            p.vdbe()
+                .add_op3(op::MAKE_RECORD, reg_base, n_col, reg_record);
+            p.vdbe().add_op2(op::SORTER_INSERT, sorting_idx, reg_record);
+            p.release_temp_reg(reg_record);
+            p.release_temp_range(reg_base, n_col);
+            let src = super::where_::where_end(p, wi.take().expect("the loops"));
+            s.src = Some(Box::new(src));
+            sort_p_tab = p.n_tab;
+            p.n_tab += 1;
+            p.agg_infos[ai].sorting_idx_ptab = sort_p_tab;
+            sort_out = p.get_temp_reg();
+            p.vdbe()
+                .add_op3(op::OPEN_PSEUDO, sort_p_tab, sort_out, n_col);
+            p.vdbe().add_op2(op::SORTER_SORT, sorting_idx, addr_end);
+            p.comment("GROUP BY sort");
+            p.agg_infos[ai].use_sorting_idx = true;
+        }
+        if order_by_grp && (group_by_sort || wi.as_ref().is_some_and(|w| w.sorted)) {
+            *order_by = None;
+            sort.has_order_by = false;
+            p.vdbe().change_to_noop(sort.addr_sort_index);
+        }
+        let addr_top_of_loop = p.current_addr();
+        if group_by_sort {
+            p.vdbe()
+                .add_op3(op::SORTER_DATA, sorting_idx, sort_out, sort_p_tab);
         }
         for j in 0..gb.a.len() {
             let i_order_by_col = usize::from(gb.a[j].i_order_by_col);
-            p.agg_infos[ai].direct_mode = true;
-            expr_code(
-                p,
-                gb.a[j].expr.as_deref_mut().expect("a term"),
-                i_bmem + j as i32,
-            );
+            if group_by_sort {
+                p.vdbe()
+                    .add_op3(op::COLUMN, sort_p_tab, j as i32, i_bmem + j as i32);
+            } else {
+                p.agg_infos[ai].direct_mode = true;
+                expr_code(
+                    p,
+                    gb.a[j].expr.as_deref_mut().expect("a term"),
+                    i_bmem + j as i32,
+                );
+            }
             if i_order_by_col > 0 {
                 let x = s
                     .e_list
                     .as_deref_mut()
                     .and_then(|l| l.a[i_order_by_col - 1].expr.as_deref_mut())
                     .expect("a result column");
-                let base = super::expr::skip_collate_and_likely(x).op;
+                let mut path_x: &mut Expr = x;
+                loop {
+                    let base_op = super::expr::skip_collate_and_likely(path_x).op;
+                    if base_op == tk::IF_NULL_ROW {
+                        let b = super::resolve::skip_collate_and_likely_mut(path_x);
+                        path_x = b.left.as_deref_mut().expect("an operand");
+                        continue;
+                    }
+                    break;
+                }
+                let base = super::expr::skip_collate_and_likely(path_x).op;
                 if base != tk::AGG_COLUMN && base != tk::REGISTER {
-                    super::exprcode::expr_to_register(x, i_amem + j as i32);
+                    super::exprcode::expr_to_register(path_x, i_amem + j as i32);
                 }
             }
         }
@@ -2127,9 +2122,14 @@ fn code_aggregate(
         update_accumulator(p, i_use_flag, ai, e_dist);
         p.vdbe().add_op2(op::INTEGER, 1, i_use_flag);
         p.comment(format!("indicate data in accumulator {sel_id}"));
-        // sqlite3WhereEnd
-        p.resolve_label(w.i_break);
-        p.vdbe().change_to_noop(addr_sorting_idx);
+        if group_by_sort {
+            p.vdbe()
+                .add_op2(op::SORTER_NEXT, sorting_idx, addr_top_of_loop);
+        } else {
+            let src = super::where_::where_end(p, wi.take().expect("the loops"));
+            s.src = Some(Box::new(src));
+            p.vdbe().change_to_noop(addr_sorting_idx);
+        }
         p.vdbe().add_op2(op::GOSUB, reg_output_row, addr_output_row);
         p.comment(format!("output final row of {sel_id}"));
         p.vdbe().add_op2(op::GOTO, 0, addr_end);
@@ -2171,38 +2171,98 @@ fn code_aggregate(
             let (d, a) = (f.i_distinct, f.i_dist_addr);
             fix_distinct_open_eph(p, e_dist, d, a);
         }
+    } else if let Some((i_db, tab, best)) = is_simple_count(p, s, ai) {
+        let i_csr = p.n_tab;
+        p.n_tab += 1;
+        p.code_verify_schema(i_db);
+        p.table_lock(i_db, tab.tnum, false, &tab.name);
+        let (i_root, key) = match &best {
+            Some(ix) => (ix.tnum, p.key_info_of_index(ix)),
+            None => (tab.tnum, None),
+        };
+        p.vdbe()
+            .add_op4_int(op::OPEN_READ, i_csr, i_root as i32, i_db as i32, 1);
+        if let Some(k) = key {
+            p.vdbe().change_p4(-1, P4::KeyInfo(Arc::new(k)));
+        }
+        assign_aggregate_registers(p, ai);
+        let r = p.agg_infos[ai].func_reg(0);
+        p.vdbe().add_op2(op::COUNT, i_csr, r);
+        p.vdbe().add_op1(op::CLOSE, i_csr);
+        if p.vdbe().explain == 2 {
+            let cover = best
+                .as_ref()
+                .filter(|ix| tab.has_rowid() || !ix.is_primary_key());
+            match cover {
+                Some(ix) => p.explain_qp(
+                    false,
+                    format!(
+                        "SCAN {} USING COVERING INDEX {}",
+                        crate::util::bstr::bstr(&tab.name),
+                        crate::util::bstr::bstr(&ix.name)
+                    ),
+                ),
+                None => p.explain_qp(
+                    false,
+                    format!("SCAN {}", crate::util::bstr::bstr(&tab.name)),
+                ),
+            };
+        }
+        *order_by = None;
+        if let Some(h) = s.having.as_deref_mut() {
+            if_false(p, h, addr_end, JUMPIFNULL);
+        }
+        select_inner_loop(p, s, None, None, None, dest, addr_end, addr_end);
     } else {
         let mut reg_acc = 0;
-        let mut n_distinct = None;
+        let mut distinct_list: Option<ExprList> = None;
         if p.agg_infos[ai].n_accumulator != 0 {
-            let needcoll = p.agg_infos[ai].funcs.iter().any(|f| {
-                !f.f_expr.has(ep::WIN_FUNC)
-                    && f.func.func_flags & super::codegen::funcflag::NEEDCOLL != 0
-            });
-            if !needcoll {
+            let mut i = 0;
+            let funcs = &p.agg_infos[ai].funcs;
+            while i < funcs.len() {
+                if !funcs[i].f_expr.has(ep::WIN_FUNC)
+                    && funcs[i].func.func_flags & super::codegen::funcflag::NEEDCOLL != 0
+                {
+                    break;
+                }
+                i += 1;
+            }
+            if i == funcs.len() {
                 p.n_mem += 1;
                 reg_acc = p.n_mem;
                 p.vdbe().add_op2(op::INTEGER, 0, reg_acc);
             }
         } else if p.agg_infos[ai].funcs.len() == 1 && p.agg_infos[ai].funcs[0].i_distinct >= 0 {
-            n_distinct = agg_args(&p.agg_infos[ai].funcs[0].f_expr).map(|l| l.a.len());
+            distinct_list = agg_args(&p.agg_infos[ai].funcs[0].f_expr).cloned();
         }
-        assign_aggregate_registers(p, ai);
-        reset_accumulator(p, ai);
-        let wctrl = if n_distinct.is_some() {
+        let dist_flag = if distinct_list.is_some() {
             wf::WANT_DISTINCT | wf::AGG_DISTINCT
         } else {
             0
-        } | if min_max { wf::ORDERBY_MIN } else { 0 };
-        let w = where_begin_no_tables(
+        };
+        assign_aggregate_registers(p, ai);
+        reset_accumulator(p, ai);
+        let src = s.src.take().map(|b| *b).unwrap_or_default();
+        let r = super::where_::where_begin(
             p,
+            src,
             s.where_.as_deref(),
-            if min_max { Some(1) } else { None },
-            n_distinct.unwrap_or(0),
-            s.sel_flags,
-            wctrl,
+            min_max_ob.as_deref(),
+            distinct_list.as_ref(),
+            Some(&*s),
+            order_by.as_deref(),
+            min_max_flag | dist_flag,
+            0,
         );
-        let e_dist = w.e_distinct;
+        let wi = match r {
+            Ok(wi) => wi,
+            Err(src) => {
+                s.src = Some(Box::new(src));
+                s.group_by = group_by;
+                return;
+            }
+        };
+        let e_dist = wi.e_distinct;
         update_accumulator(p, reg_acc, ai, e_dist);
         if e_dist != distinct::NOOP {
             if let Some(f) = p.agg_infos[ai].funcs.first() {
@@ -2213,8 +2273,11 @@ fn code_aggregate(
         if reg_acc != 0 {
             p.vdbe().add_op2(op::INTEGER, 1, reg_acc);
         }
-        // sqlite3WhereEnd
-        p.resolve_label(w.i_break);
+        if min_max_flag != 0 {
+            wi.min_max_opt_early_out(p);
+        }
+        let src = super::where_::where_end(p, wi);
+        s.src = Some(Box::new(src));
         finalize_agg_functions(p, ai);
         *order_by = None;
         if let Some(h) = s.having.as_deref_mut() {
@@ -2224,6 +2287,60 @@ fn code_aggregate(
     }
     p.resolve_label(addr_end);
     s.group_by = group_by;
+}
+
+/// `isSimpleCount`: for `SELECT count(*) FROM tab`, the table's database,
+/// the table, and the narrowest index to count.
+fn is_simple_count(
+    p: &Parse,
+    s: &Select,
+    ai: usize,
+) -> Option<(usize, super::schema::Table, Option<super::schema::Index>)> {
+    let info = &p.agg_infos[ai];
+    let src = s.src.as_deref()?;
+    if s.where_.is_some()
+        || s.e_list.as_ref().map_or(0, |l| l.a.len()) != 1
+        || src.a.len() != 1
+        || src.a[0].fg.is_subquery
+        || info.funcs.len() != 1
+        || s.having.is_some()
+    {
+        return None;
+    }
+    let it = &src.a[0];
+    let Some(super::ast::TabRef::Schema { i_db, .. }) = &it.tab else {
+        return None;
+    };
+    let tab = super::exprinfo::with_tab(p.db, it.tab.as_ref()?, super::schema::Table::clone)?;
+    if !tab.is_ordinary() {
+        return None;
+    }
+    let e = s.e_list.as_ref()?.a[0].expr.as_deref()?;
+    if e.op != tk::AGG_FUNCTION || usize::from(e.agg) != ai + 1 {
+        return None;
+    }
+    if info.funcs[0].func.func_flags & super::codegen::funcflag::COUNT == 0 {
+        return None;
+    }
+    if e.has(ep::DISTINCT | ep::WIN_FUNC) {
+        return None;
+    }
+    let mut best: Option<super::schema::Index> = None;
+    if !tab.has_rowid() {
+        best = tab.primary_key_index().map(|i| tab.indexes[i].clone());
+    }
+    if !it.fg.not_indexed {
+        for ix in &tab.indexes {
+            if !ix.b_unordered
+                && ix.sz_idx_row < tab.sz_tab_row
+                && ix.part_idx_where.is_none()
+                && best.as_ref().map_or(true, |b| ix.sz_idx_row < b.sz_idx_row)
+            {
+                best = Some(ix.clone());
+            }
+        }
+    }
+    Some((*i_db, tab, best))
 }
 
 /// One constant `propagateConstants` found: the column (and where it is

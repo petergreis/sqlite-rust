@@ -678,9 +678,11 @@ statements see the tables earlier ones made), run in order.  The steps:
    (full scans, rowid and index lookups and ranges, IN loops, skip-scans,
    LIKE ranges, partial indexes, joins and LEFT JOINs, ORDER BY and
    DISTINCT by index, the solver's costs), the outer-join strength
-   reduction, `propagateConstants` and `existsToJoin`.  Still to come:
-   subqueries in FROM (and so views and CTEs), aggregates with a FROM
-   clause, automatic indexes, Bloom filters, the OR-of-indexes loop,
+   reduction, `propagateConstants` and `existsToJoin`.  6b ✅: aggregates
+   with a FROM clause (the GROUP BY sorter, GROUP BY by index, `count(*)`
+   of a table, the min/max optimization, DISTINCT aggregates by index).
+   Still to come: subqueries in FROM (and so views and CTEs), automatic
+   indexes, Bloom filters, the OR-of-indexes loop,
    indexes on expressions, generated columns, RIGHT JOIN, and IN with a
    table on the right.
 7. `INSERT`, `UPDATE`, `DELETE`, `UPSERT`, `RETURNING`; triggers and
@@ -709,7 +711,7 @@ statements see the tables earlier ones made), run in order.  The steps:
 | `build.c` (`sqlite3LocateTable`, `sqlite3LocateTableItem`) | `sql/build.rs` | 3b ✅ | Reads the schemas first unless they are known to be valid; `no such table` / `no such view`, `LOCATE_NOERR`.  Eponymous virtual tables come with Phase 8. |
 | (none: a picture of the schema for the tests) | `sql/schema_dump.rs` | 3a ✅ | Printed the same way by `tools/golden/schema_golden.c` from C's structures. |
 | `treeview.c` | `sql/treeview.rs` | ✅ | `TreeView` with C's push/pop state (including the 100-level cap and the 999-byte line buffer), and the views of `Expr`, `ExprList`, `IdList`, `SrcList` (with `%!S`), `Select`, `With`, `Window`, `Upsert`, and the INSERT, UPDATE and DELETE summaries.  Pointers print as 0, as C's do with `sqlite3TreeTrace` bit `0x100000`.  Resolved trees too: FROM items with their tables (from a copy of the schema, `set_tables`), CTE use counts, the column lists of subqueries, a SELECT's window functions, WITH clauses pushed inside another.  The views of objects not ported yet (triggers) come with them. |
-| `expr.c` (the code generator), `select.c` (`sqlite3Select` and what it calls, for SELECTs without a FROM clause) | `sql/exprcode.rs`, `sql/selectcode.rs` | 5 ✅ | `sqlite3ExprCodeTarget` (every expression kind: columns of the aggregate context, vectors, `CASE`, `BETWEEN`, `IN` with its subroutine and Bloom filter, `EXISTS` and scalar subqueries with reuse of subroutines by signature, inline functions, `likely()`, the comparison short-cuts, `RAISE` is step 7), `ExprCodeTemp`, `ExprCodeFactorable` and the constant factoring of `sqlite3ExprCodeRunJustOnce`, `ExprCodeExprList`, `ExprIfTrue`/`IfFalse` (with the AND/OR simplification), `FindInIndex` for SELECTs without a FROM clause.  `sqlite3Select`: `selectInnerLoop` (every destination but the queue ones, which need recursive CTEs), DISTINCT (ordered, unordered, unique and the DISTINCT-to-GROUP-BY rewrite), the sorter (`pushOntoSorter`, `generateSortTail`), LIMIT and OFFSET, `multiSelect` (UNION ALL, VALUES lists, and `multiSelectByMerge`, which C 3.54 uses for every other compound), aggregates (`analyzeAggregate`, `havingToWhere`, `resetAccumulator`, `updateAccumulator` with DISTINCT and ORDER BY arguments, `finalizeAggFunctions`, GROUP BY in its in-order form).  `sqlite3WhereBegin` and `WhereEnd` are coded for the no-table case only (step 6). |
+| `expr.c` (the code generator), `select.c` (`sqlite3Select` and what it calls, for SELECTs without a FROM clause) | `sql/exprcode.rs`, `sql/selectcode.rs` | 5 ✅ | `sqlite3ExprCodeTarget` (every expression kind: columns of the aggregate context, vectors, `CASE`, `BETWEEN`, `IN` with its subroutine and Bloom filter, `EXISTS` and scalar subqueries with reuse of subroutines by signature, inline functions, `likely()`, the comparison short-cuts, `RAISE` is step 7), `ExprCodeTemp`, `ExprCodeFactorable` and the constant factoring of `sqlite3ExprCodeRunJustOnce`, `ExprCodeExprList`, `ExprIfTrue`/`IfFalse` (with the AND/OR simplification), `FindInIndex` for SELECTs without a FROM clause.  `sqlite3Select`: `selectInnerLoop` (every destination but the queue ones, which need recursive CTEs), DISTINCT (ordered, unordered, unique and the DISTINCT-to-GROUP-BY rewrite), the sorter (`pushOntoSorter`, `generateSortTail`), LIMIT and OFFSET, `multiSelect` (UNION ALL, VALUES lists, and `multiSelectByMerge`, which C 3.54 uses for every other compound), aggregates (`analyzeAggregate`, `havingToWhere`, `resetAccumulator`, `updateAccumulator` with DISTINCT and ORDER BY arguments, `finalizeAggFunctions`, GROUP BY with the sorter or by index, `isSimpleCount`, `minMaxQuery` (6b)). |
 | `whereInt.h`, `whereexpr.c` | `sql/whereint.rs`, `sql/whereexpr.rs` | 6a ✅ | `WhereTerm`, `WhereClause`, `WhereMaskSet`; `sqlite3WhereSplit`, `exprAnalyze` (commuted copies, BETWEEN, OR terms with their AND sub-clauses and the OR-to-IN rewrite, `whereCombineDisjuncts`, LIKE and GLOB prefixes, `IS NOT NULL`, row values and vector IN slices), the usage masks.  A term owns its expression; the terms of a sub-clause record where they came from, and are copied back into the OR term once analyzed (C changes them in place). |
 | `where.c` | `sql/where_.rs` | 6a ✅ | `WhereScan` (with the equivalence classes), `sqlite3WhereFindTerm`, `isDistinctRedundant`, the loop builders (`whereLoopAddBtree`, `whereLoopAddBtreeIndex`, `whereLoopAddOr`, `whereLoopAddAll`, `whereLoopInsert` with its subset tests), the estimates without STAT4, `wherePathSatisfiesOrderBy`, `whereSortingCost`, `computeMxChoice` (the star-query heuristic), `wherePathSolver`, `whereInterstageHeuristic`, `whereShortCut`, `whereOmitNoopJoin`, the Bloom-filter usefulness test, `sqlite3WhereBegin` and `sqlite3WhereEnd` (the index-cursor rewrite, skip-ahead DISTINCT, IN loops, LEFT JOIN null rows). The FROM clause moves into the `WhereInfo` until `WhereEnd` gives it back. |
 | `wherecode.c` | `sql/wherecode.rs` | 6a ✅ | `sqlite3WhereCodeOneLoopStart` for rowid lookups and ranges, index seeks and ranges (with NULL-skipping, BIGNULL, the LIKE retry counter, `OP_SeekScan`, deferred seeks), full scans and co-routines; `disableTerm`, `codeEqualityTerm`, `codeINTerm`, `codeAllEqualityTerms`, the transitive constraints, the plan text of `EXPLAIN QUERY PLAN`. |
@@ -805,13 +807,14 @@ Checks for step 3a:
 
 Checks for step 6:
 
-* `golden_code` (as for step 5): 5,685 SELECT statements compared (4,481
-  programs, 1,204 errors), all matching.  Skipped (4,052): aggregates
-  with a FROM clause (2,828), subqueries in FROM (594), window functions
-  (314), IN with a table on the right (103), RIGHT JOIN (44), automatic
-  indexes (25), generated columns (17), indexes on expressions (12), the
-  OR-of-indexes loop (12), vector IN on an index (9), a Bloom filter (1),
-  and the step-4 skips.  The harness now records the planner's
+* `golden_code` (as for step 5): 6,588 SELECT statements compared (5,382
+  programs, 1,206 errors), all matching.  Skipped (3,149): IN with a
+  table on the right (1,993), subqueries in FROM (596), window functions
+  (332), RIGHT JOIN (44), automatic indexes (29), indexes on expressions
+  (23), generated columns (17), the OR-of-indexes loop (12), vector IN on
+  an index (9), a Bloom filter (1), and the step-4 skips.  (After 6a,
+  2,828 aggregates with a FROM clause were skipped before anything else
+  was looked at; many of them use IN with a table on the right.)  The harness now records the planner's
   connection flags (automatic indexes, `reverse_unordered_selects`), the
   text encoding, which b-trees are in shared-cache mode (for
   `OP_TableLock`), and the schema cookie and generation each program
