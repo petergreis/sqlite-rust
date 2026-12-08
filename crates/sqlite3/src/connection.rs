@@ -147,6 +147,7 @@ pub mod flags {
     pub const DEFER_FKS: u64 = 0x0008_0000;
     pub const CORRUPT_RD_ONLY: u64 = 0x0002 << 32;
     pub const TRIGGER_EQP: u64 = 0x0100_0000;
+    pub const FOREIGN_KEYS: u64 = 0x0000_4000;
 }
 
 /// A database connection (the part of C's `sqlite3` ported so far).
@@ -390,6 +391,15 @@ impl Connection {
         let e = self.err.get_or_insert_with(Mem::null);
         e.set_str(msg.as_ref(), Some(Encoding::Utf8));
         e.flags |= crate::vdbe::mem::flags::TERM;
+    }
+
+    /// `sqlite3ErrorWithMsg` with an optional message: without one, as
+    /// [`error`](Self::error).
+    pub fn error_with_opt_msg(&mut self, code: ErrorCode, msg: Option<&str>) {
+        match msg {
+            Some(m) => self.error_with_msg(code, m),
+            None => self.error(code),
+        }
     }
 
     /// `sqlite3ErrorClear`

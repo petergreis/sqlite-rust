@@ -343,7 +343,7 @@ closing a `BTREE_SINGLE` b-tree with its last cursor, the
 without it), and `sqlite3BtreeSchema` (the connection layer keeps its
 schema itself).
 
-### Phase 5: VDBE (in progress)
+### Phase 5: VDBE ✅
 
 `vdbe.c` (9573), `vdbeaux.c` (5771), `vdbemem.c` (2280), `vdbeapi.c`
 (2746), `vdbeblob.c` (534), `vdbesort.c` (2947), `vdbetrace.c` (192),
@@ -355,7 +355,12 @@ opcodes, program structure and `EXPLAIN`, (3) the interpreter, in three
 parts (3a registers, control flow and expressions; 3b cursors, the b-tree
 opcodes and transactions; 3c in three parts: 3c-1 the sorter and RowSets,
 3c-2 triggers and foreign keys, 3c-3 functions and aggregates), (4) blob
-handles and the statement API.  Steps 1 to 3 are done.
+handles and the statement API (4a the statement API, 4b blob handles).
+All four are done.  What remains of the VDBE needs later phases: the
+opcodes that need the schema, pragmas or virtual tables (Phases 6 to 8),
+`vdbetrace.c` (`sqlite3_expanded_sql`, with the trace hooks of Phase 7)
+and `vdbevtab.c` (the `bytecode` and `tables_used` virtual tables,
+Phase 8).
 
 | C source | Rust | Status | Notes |
 |---|---|---|---|
@@ -367,7 +372,7 @@ handles and the statement API.  Steps 1 to 3 are done.
 | `vdbeapi.c` (part): `sqlite3_context`, `sqlite3_result_*`, `sqlite3_aggregate_context`, `sqlite3_get_auxdata`/`set_auxdata` | `vdbe/func.rs` | ✅ | Function implementations are a scalar closure or an `AggregateFunction` (step, finalize, and value and inverse for window functions) in `FuncDef::imp`; a function sees its arguments as the registers (`&mut [Mem]`), as C's `argv` does.  The rest of `vdbeapi.c` is in `vdbe/api.rs`. |
 | `vdbeapi.c`: prepared statements; `sqlite3Reprepare` (`prepare.c`); the error state of `main.c` | `vdbe/api.rs`, `connection.rs` | ✅ | Step 4a: `Statement` (`sqlite3_stmt`) with `step` (the automatic re-prepare loop, `SQLITE_MAX_SCHEMA_RETRY`, legacy versus `_v2` error codes), `reset`, `finalize`, the bind family (expiry through `expmask`/`smimask`, the length limit, UTF-16 with byte-order marks, pointers, zero-blobs), `clear_bindings`, `transfer_bindings`, parameter names and numbers, the column family with C's in-place conversions, column names (with the `EXPLAIN` names and `SQLITE_ENABLE_COLUMN_METADATA`'s database, table and origin names), `sqlite3_stmt_explain`, `sqlite3_stmt_status`, `busy`, `readonly`, `isexplain`, `expired`, `sql`, and `EXPLAIN` rows (`sqlite3VdbeList`).  The `sqlite3_value_*` accessors are methods on `Mem`.  The connection keeps `errCode`, `pErr`, `errMask` and `errByteOffset` with `sqlite3Error`, `ErrorWithMsg`, `ErrorClear`, `ApiExit`, `errcode`, `extended_errcode`, `errmsg`, `errmsg16`, `extended_result_codes`, `error_offset`; `sqlite3ExpirePreparedStatements`, `sqlite3ResetOneSchema` and `sqlite3ResetAllSchemasOfConnection` (forgetting a schema moves its generation on; the schema objects come with Phase 6).  The compiler is reached through a `Preparer` hook on the connection until Phase 6 installs it. |
 | `vdbesort.c` | `vdbe/sort.rs` | ✅ | The single-threaded external merge sort: records kept in memory up to C's threshold (the main database's cache size, at least `szPma` pages, with C's per-record accounting), sorted with C's bottom-up merge sort and spilled to a temporary file as PMAs; at rewind an in-memory sort or a merge through a tree of merge engines of at most 16 inputs, built as `vdbeSorterMergeTreeBuild` builds it; `sqlite3VdbeSorterCompare`. |
-| `vdbeblob.c` | | ⬜ | Step 4b. |
+| `vdbeblob.c` | `vdbe/blob.rs` | ✅ | Step 4b: `Blob` (`sqlite3_blob`): `open` builds and runs C's six-instruction program (transaction, table lock, cursor, seek, a read of one column past the end to parse the header, result row) and borrows its cursor; `read`, `write` (through `sqlite3BtreePayloadChecked` and `sqlite3BtreePutData`), `reopen` (backing the program up to its seek), `bytes`, `close`; the schema-change retry; invalidation by changes to the row (`SQLITE_ABORT`).  Finding the table and column by name and refusing views, virtual tables, tables without rowid or with generated columns and unwritable columns need the schema: until Phase 6 the caller passes what that finds (`BlobTable`). |
 | `vdbetrace.c`, `vdbevtab.c` | | ⬜ | With the trace hooks (Phase 7) and virtual tables (Phase 8). |
 
 Checks for step 1:
@@ -454,6 +459,32 @@ Checks for step 3b:
   opening the files cold: C's connection reads each schema when a database
   is attached, which leaves the b-tree's page count known, and
   `BTS_INITIALLY_EMPTY` depends on it.  The test now does the same read.
+
+Checks for step 4b:
+
+* `golden_vdbe_blob` (`tools/golden/vdbe_blob_golden.c`, 32,600 lines):
+  six scenarios (the three encodings, with and without extended result
+  codes and foreign keys) with a main database of 1024-byte pages (so
+  larger values overflow) and an attached one of 512-byte pages.  Each
+  makes 500 random calls on four blob handles: open (rowid tables,
+  attached and missing tables, views, a table without rowid and one with
+  generated columns, missing columns, missing rows, values that are NULL,
+  integers or reals; read-only and read-write, indexed, expression-indexed
+  and foreign-key columns), read and write at random offsets and lengths
+  including past the end and negative ones, reopen and close, mixed with
+  SQL that rewrites, deletes or replaces the rows under open handles,
+  holds a transaction open, or tries to commit while handles are open.
+  The result of every call, every byte read (or its hash) and the
+  connection's error state are compared, and at the end the tables'
+  contents.  Everything matches.
+* Planted bugs: 14 of 20 caught.  The 6 survivors cannot change a result
+  here: the schema-change retry (the schema does not change under an
+  opening handle in this harness), the extra column of the cursor and
+  which column the program reads (either parses the whole header), the
+  check that the header covers the column (only rows written before an
+  `ALTER TABLE ADD COLUMN` are shorter), clearing the program's result
+  before a reopen (the interpreter clears it too), and finishing the
+  program after a failed open (the seek has already finished it).
 
 Checks for step 4a:
 

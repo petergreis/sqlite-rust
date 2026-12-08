@@ -16,6 +16,8 @@
 #                                          (tools/golden/vdbe_exec_golden.c)
 #   crates/sqlite3/tests/data/vdbe_db.txt  (tools/golden/vdbe_db_golden.c)
 #   crates/sqlite3/tests/data/vdbe_api.txt (tools/golden/vdbe_api_golden.c)
+#   crates/sqlite3/tests/data/vdbe_blob.txt
+#                                          (tools/golden/vdbe_blob_golden.c)
 #
 # Each harness #includes the amalgamation (sqlite3.c), which makes the
 # internal functions (sqlite3PcacheFetch, sqlite3PagerWrite, ...) callable.
@@ -52,9 +54,11 @@ for h in pcache pager btree btree_write btree_check vdbe_mem vdbe_prog vdbe_exec
     echo "compiling ${h}_golden ..."
     $cc -O1 -w -I"$amal" "$here/${h}_golden.c" -o "$work/${h}_golden" -lm -lpthread
 done
-echo "compiling vdbe_api_golden ..."
-$cc -O1 -w -I"$amal" -DSQLITE_ENABLE_COLUMN_METADATA "$here/vdbe_api_golden.c" \
-    -o "$work/vdbe_api_golden" -lm -lpthread
+for h in vdbe_api vdbe_blob; do
+    echo "compiling ${h}_golden ..."
+    $cc -O1 -w -I"$amal" -DSQLITE_ENABLE_COLUMN_METADATA "$here/${h}_golden.c" \
+        -o "$work/${h}_golden" -lm -lpthread
+done
 
 echo "pcache.txt ..."
 "$work/pcache_golden" > "$data/pcache.txt"
@@ -88,7 +92,10 @@ mkdir "$work/scratch5"
 echo "vdbe_api.txt (6 scenarios) ..."
 mkdir "$work/scratch6"
 "$work/vdbe_api_golden" "$work/scratch6" > "$data/vdbe_api.txt"
+echo "vdbe_blob.txt (6 scenarios) ..."
+mkdir "$work/scratch7"
+"$work/vdbe_blob_golden" "$work/scratch7" > "$data/vdbe_blob.txt"
 wc -l "$data/pcache.txt" "$data/pager.txt" "$data/btree.txt" \
     "$data/btree_write.txt" "$data/btree_check.txt" "$data/vdbe_mem.txt" \
     "$data/vdbe_prog.txt" "$data/vdbe_exec.txt" "$data/vdbe_db.txt" \
-    "$data/vdbe_api.txt"
+    "$data/vdbe_api.txt" "$data/vdbe_blob.txt"

@@ -19,6 +19,11 @@ use sqlite3::vdbe::program::{FuncCtx, FuncDef, SchemaObject, SubProgram, SubRef,
 use sqlite3::vdbe::record::KeyInfo;
 use sqlite3::vdbe::{Op, ReadyParams, Vdbe, P4};
 use std::collections::HashMap;
+use std::collections::VecDeque;
+use std::sync::Mutex;
+
+use sqlite3::connection::{Connection, Preparer};
+use sqlite3::vdbe::opcodes::op;
 
 pub fn unhex(s: &str) -> Vec<u8> {
     if s == "-" || s == "N" {
@@ -395,5 +400,220 @@ fn ptrv(c: &mut FuncContext<'_>, a: &mut [Mem]) {
     {
         Some(v) => c.result_int(v),
         None => c.result_null(),
+    }
+}
+
+// ---- Statements as the C harnesses prepare them ----
+
+/// What C's compiler recorded on a statement besides its instructions.
+#[derive(Default)]
+pub struct Info {
+    explain: u8,
+    n_res_column: u16,
+    n_res_alloc: u16,
+    expmask: u32,
+    smimask: u32,
+    have_eqp: bool,
+    read_only: bool,
+    is_reader: bool,
+    names: Vec<(usize, Vec<u8>)>,
+    vars: Vec<(i32, Vec<u8>)>,
+}
+
+/// A program as C printed it.
+pub struct Prepared {
+    pub t: Template,
+    pub info: Info,
+}
+
+/// Read a program block (`sub`*, `info`, `name`*, `var`*, `ready`, `op`*)
+/// starting at `lines[*i]`, echoing it.
+pub fn read_program(lines: &[&str], i: &mut usize, enc: Encoding, out: &mut String) -> Prepared {
+    let mut subs: HashMap<i32, Arc<SubProgram>> = HashMap::new();
+    // The trigger programs: make them all first (they can call each other),
+    // then read each body.
+    let mut j = *i;
+    while lines[j].starts_with("sub ") {
+        let g: Vec<&str> = lines[j].split(' ').collect();
+        let (id, tok): (i32, usize) = (g[1].parse().unwrap(), g[4].parse().unwrap());
+        subs.insert(id, Arc::new(SubProgram::new(tok + 1)));
+        j += 1 + g[5].parse::<usize>().unwrap();
+    }
+    let mut info = Info::default();
+    loop {
+        let l = lines[*i];
+        *i += 1;
+        out.push_str(l);
+        out.push('\n');
+        let f: Vec<&str> = l.split(' ').collect();
+        let n = |k: usize| f[k].parse::<i64>().unwrap();
+        match f[0] {
+            "sub" => {
+                let mut ops = Vec::new();
+                for _ in 0..n(5) {
+                    let o: Vec<&str> = lines[*i].split(' ').collect();
+                    ops.push(parse_op(&o, enc, &subs));
+                    out.push_str(lines[*i]);
+                    out.push('\n');
+                    *i += 1;
+                }
+                subs[&(n(1) as i32)].set_body(ops, n(2) as i32, n(3) as i32);
+            }
+            "info" => {
+                info.explain = n(1) as u8;
+                info.n_res_column = n(2) as u16;
+                info.n_res_alloc = n(3) as u16;
+                info.expmask = n(4) as u32;
+                info.smimask = n(5) as u32;
+                info.have_eqp = n(6) != 0;
+                info.read_only = n(7) != 0;
+                info.is_reader = n(8) != 0;
+            }
+            "name" => info.names.push((n(1) as usize, unhex(f[2]))),
+            "var" => info.vars.push((n(1) as i32, unhex(f[2]))),
+            "ready" => {
+                let mut ops = Vec::new();
+                for _ in 0..n(4) {
+                    let o: Vec<&str> = lines[*i].split(' ').collect();
+                    ops.push(parse_op(&o, enc, &subs));
+                    out.push_str(lines[*i]);
+                    out.push('\n');
+                    *i += 1;
+                }
+                let params = ReadyParams {
+                    n_mem: n(1) as i32,
+                    n_tab: n(2) as i32,
+                    n_var: n(3) as i32,
+                    uses_stmt_journal: n(6) != 0,
+                    explain: info.explain,
+                    ..Default::default()
+                };
+                let t = Template {
+                    ops,
+                    programs: subs.into_values().collect(),
+                    params,
+                    change_cnt_on: n(5) != 0,
+                };
+                return Prepared { t, info };
+            }
+            x => panic!("program line {x}"),
+        }
+    }
+}
+
+/// The compiler stand-in: hands out the programs C printed, in order.
+#[derive(Default)]
+pub struct QueuePreparer {
+    pub q: Mutex<VecDeque<Prepared>>,
+}
+
+impl Preparer for QueuePreparer {
+    fn prepare(
+        &self,
+        db: &mut Connection,
+        sql: &[u8],
+        prep_flags: u8,
+        _old: Option<&Vdbe>,
+    ) -> Result<Vdbe, ErrorCode> {
+        // sqlite3RunParser: the interrupt flag is cleared when no statement
+        // runs, and stops the parse otherwise.
+        if db.n_vdbe_active == 0 {
+            db.interrupt.clear();
+        }
+        if db.interrupt.is_interrupted() {
+            db.error_with_msg(ErrorCode::INTERRUPT, "interrupted");
+            return Err(db.api_exit(ErrorCode::INTERRUPT));
+        }
+        let p = self
+            .q
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("C prepared a program");
+        let mut v = p.t.prepare();
+        v.comments = false; // C is built without SQLITE_ENABLE_EXPLAIN_COMMENTS
+        let i = &p.info;
+        assert_eq!(v.list_mode, i.explain);
+        v.n_res_alloc = i.n_res_alloc;
+        v.n_res_column = i.n_res_column;
+        v.col_names = vec![None; usize::from(i.n_res_alloc) * 5];
+        for (k, z) in &i.names {
+            v.col_names[*k] = Some(z.clone());
+        }
+        v.var_names = i.vars.clone();
+        v.set_sql(sql, prep_flags);
+        v.expmask = i.expmask;
+        v.smimask = i.smimask;
+        v.have_eqp_ops = i.have_eqp;
+        assert_eq!((v.read_only, v.is_reader), (i.read_only, i.is_reader));
+        // Loading the schema (sqlite3Init reads every database's): the
+        // program checks the cookie and generation the compiler saw.
+        for d in &mut db.dbs {
+            d.schema_loaded = true;
+        }
+        for o in &v.ops {
+            if o.opcode == op::TRANSACTION && o.p5 != 0 {
+                let d = &mut db.dbs[o.p1 as usize];
+                d.schema_cookie = o.p3;
+                if let P4::Int32(g) = o.p4 {
+                    d.generation = g;
+                }
+            }
+        }
+        db.error_clear();
+        Ok(v)
+    }
+}
+
+pub fn hexo(z: Option<&[u8]>) -> String {
+    match z {
+        None => "N".into(),
+        Some(z) => hex(z),
+    }
+}
+
+pub fn err(db: &Connection, out: &mut String) {
+    writeln!(
+        out,
+        "> err {} {} {} {}",
+        db.errcode().0,
+        db.extended_errcode().0,
+        db.error_offset(),
+        hex(&db.errmsg())
+    )
+    .unwrap();
+}
+
+/// Programs that a call is about to prepare again (printed after the
+/// call's line): queue them.
+pub fn queue_reprepared(
+    lines: &[&str],
+    i: &mut usize,
+    enc: Encoding,
+    out: &mut String,
+    pre: &QueuePreparer,
+) {
+    while *i < lines.len() && lines[*i].starts_with("reprepared ") {
+        out.push_str(lines[*i]);
+        out.push('\n');
+        *i += 1;
+        let p = read_program(lines, i, enc, out);
+        pre.q.lock().unwrap().push_back(p);
+    }
+}
+
+/// Panic at the first line where `out` differs from C's.
+pub fn first_diff(out: &str, lines: &[&str]) {
+    for (k, (a, b)) in out.lines().zip(lines.iter()).enumerate() {
+        if a != *b {
+            let from = k.saturating_sub(15);
+            panic!(
+                "line {}: got\n  {}\nexpected\n  {}\ncontext:\n{}",
+                k + 1,
+                a,
+                b,
+                lines[from..k].join("\n")
+            );
+        }
     }
 }

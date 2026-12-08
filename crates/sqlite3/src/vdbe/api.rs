@@ -223,6 +223,11 @@ impl Statement {
         &mut self.v
     }
 
+    /// The program, giving up the statement.
+    pub fn into_vdbe(self) -> Vdbe {
+        self.v
+    }
+
     /// `sqlite3_finalize`: finish and free the statement.  Returns the
     /// result of its last run.
     pub fn finalize(mut self, db: &mut Connection) -> ErrorCode {
