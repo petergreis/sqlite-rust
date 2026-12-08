@@ -28,6 +28,8 @@
 #   crates/sqlite3/tests/data/schema.txt   (tools/golden/schema_golden.c,
 #                                          from the remaining test scripts
 #                                          and schema_extra.sql; same needs)
+#   crates/sqlite3/tests/data/schema_files/*.db, schema_file.txt
+#                                          (tools/golden/schema_file_golden.c)
 #   crates/sqlite3/src/sql/builtins.rs     (tools/codegen/mkbuiltins.c)
 #
 # Each harness #includes the amalgamation (sqlite3.c), which makes the
@@ -134,6 +136,14 @@ if [ -n "${src:-}" ] || [ -n "${SQLITE_TESTS:-}" ]; then
 else
     echo "parser.txt, tree.txt, schema.txt: skipped (need the source tree's test scripts)"
 fi
+echo "schema_files/*.db and schema_file.txt ..."
+mkdir -p "$work/tree" "$work/schema" "$work/scratch11" "$data/schema_files"
+[ -f "$work/tree/sqlite3.c" ] || python3 "$here/tree_patch.py" "$amal/sqlite3.c" "$work/tree/sqlite3.c"
+[ -f "$work/schema/sqlite3.c" ] || python3 "$here/schema_patch.py" "$work/tree/sqlite3.c" "$work/schema/sqlite3.c"
+cp "$amal/sqlite3.h" "$work/schema/"
+$cc -O1 -w -I"$work/schema" -DSQLITE_DEBUG -DSQLITE_ENABLE_TREETRACE \
+    "$here/schema_file_golden.c" -o "$work/schema_file_golden" -lm -lpthread
+"$work/schema_file_golden" "$data/schema_files" "$work/scratch11" > "$data/schema_file.txt"
 echo "src/sql/builtins.rs ..."
 $cc -O1 -w -I"$amal" "$root/tools/codegen/mkbuiltins.c" -o "$work/mkbuiltins" -lm -lpthread
 "$work/mkbuiltins" > "$root/crates/sqlite3/src/sql/builtins.rs"

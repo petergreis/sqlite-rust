@@ -7,7 +7,11 @@
 //! fill indexes; authorization) comes with the code generator; those
 //! branches are marked.
 
-use crate::connection::{flags, limit, Connection, DBFLAG_SCHEMA_CHANGE, DBFLAG_VACUUM};
+use crate::connection::{
+    flags, limit, Connection, DBFLAG_SCHEMA_CHANGE, DBFLAG_SCHEMA_KNOWN_OK, DBFLAG_VACUUM,
+};
+use crate::error::ErrorCode;
+use crate::util::bstr::bstr;
 use crate::util::ctype::is_space;
 use crate::util::logest::log_est;
 use crate::util::strings::{dequote, dequote_token, str_icmp, strnicmp};
@@ -161,7 +165,7 @@ pub fn two_part_name(p: &mut Parse, n1: &Token, n2: &Token) -> Option<(usize, To
         match find_db_name(p.db, &name) {
             Some(i) => Some((i, *n2)),
             None => {
-                let t = String::from_utf8_lossy(p.text(n1)).into_owned();
+                let t = bstr(p.text(n1));
                 p.error_msg(format!("unknown database {t}"));
                 None
             }
@@ -193,7 +197,7 @@ pub fn check_object_name(p: &mut Parse, name: &[u8], z_type: &[u8], tbl: &[u8]) 
     } else if p.nested == 0 && is_sqlite_name(name) {
         p.error_msg(format!(
             "object name reserved for internal use: {}",
-            String::from_utf8_lossy(name)
+            bstr(name)
         ));
         return true;
     }
@@ -254,7 +258,7 @@ pub fn start_table(
     if let Some(t) = find_table(p.db, &name, Some(&z_db)) {
         if !no_err {
             let what = if t.is_view() { "view" } else { "table" };
-            let n = String::from_utf8_lossy(p.text(&name_tok)).into_owned();
+            let n = bstr(p.text(&name_tok));
             p.error_msg(format!("{what} {n} already exists"));
         }
         // (With IF NOT EXISTS, C codes a schema check here.)
@@ -262,10 +266,7 @@ pub fn start_table(
         return;
     }
     if find_index(p.db, &name, Some(&z_db)).is_some() {
-        p.error_msg(format!(
-            "there is already an index named {}",
-            String::from_utf8_lossy(&name)
-        ));
+        p.error_msg(format!("there is already an index named {}", bstr(&name)));
         p.check_schema = true;
         return;
     }
@@ -296,7 +297,7 @@ pub fn add_column(p: &mut Parse, name: Token, ty: Token) {
         return;
     };
     if t.n_col() as i64 + 1 > i64::from(p.limit(limit::COLUMN)) {
-        let n = String::from_utf8_lossy(&t.name).into_owned();
+        let n = bstr(&t.name);
         p.error_msg(format!("too many columns on {n}"));
         return;
     }
@@ -345,10 +346,7 @@ pub fn add_column(p: &mut Parse, name: Token, ty: Token) {
     let z = dequote(s_name).unwrap_or_else(|| s_name.to_vec());
     let t = p.new_table.as_deref().expect("the new table");
     if t.n_col() > 0 && t.column_index(&z).is_some() {
-        p.error_msg(format!(
-            "duplicate column name: {}",
-            String::from_utf8_lossy(&z)
-        ));
+        p.error_msg(format!("duplicate column name: {}", bstr(&z)));
         return;
     }
     let t = p.new_table.as_deref_mut().expect("the new table");
@@ -428,7 +426,7 @@ pub fn add_default_value(p: &mut Parse, e: PExpr, start: usize, end: usize) {
     let i = t.n_col() - 1;
     let Some(mut e) = e else { return };
     if !is_constant_or_function(&mut e, is_init) {
-        let n = String::from_utf8_lossy(&t.cols[i].name).into_owned();
+        let n = bstr(&t.cols[i].name);
         p.error_msg(format!("default value of column [{n}] is not constant"));
     } else if t.cols[i].col_flags & colflag::GENERATED != 0 {
         p.error_msg("cannot use DEFAULT on a generated column");
@@ -510,7 +508,7 @@ pub fn add_primary_key(
         return;
     };
     if t.tab_flags & tf::HAS_PRIMARY_KEY != 0 {
-        let n = String::from_utf8_lossy(&t.name).into_owned();
+        let n = bstr(&t.name);
         p.error_msg(format!("table \"{n}\" has more than one primary key"));
         return;
     }
@@ -610,10 +608,7 @@ pub fn locate_coll_seq(p: &mut Parse, name: &[u8]) -> bool {
     {
         return true;
     }
-    p.error_msg(format!(
-        "no such collation sequence: {}",
-        String::from_utf8_lossy(name)
-    ));
+    p.error_msg(format!("no such collation sequence: {}", bstr(name)));
     false
 }
 
@@ -658,7 +653,7 @@ pub fn add_generated(p: &mut Parse, e: PExpr, ty: Option<&Token>) {
         }
     }
     if error {
-        let n = String::from_utf8_lossy(&t.cols[i].name).into_owned();
+        let n = bstr(&t.cols[i].name);
         p.error_msg(format!("error in generated column \"{n}\""));
         return;
     }
@@ -700,8 +695,8 @@ pub fn create_foreign_key(
         None => {
             if let Some(tc) = &to_cols {
                 if tc.a.len() != 1 {
-                    let c = String::from_utf8_lossy(&t.cols[t.n_col() - 1].name).into_owned();
-                    let tn = String::from_utf8_lossy(p.text(to)).into_owned();
+                    let c = bstr(&t.cols[t.n_col() - 1].name);
+                    let tn = bstr(p.text(to));
                     p.error_msg(format!(
                         "foreign key on {c} should reference only one column of table {tn}"
                     ));
@@ -734,7 +729,7 @@ pub fn create_foreign_key(
                     None => {
                         p.error_msg(format!(
                             "unknown column \"{}\" in foreign key definition",
-                            String::from_utf8_lossy(name)
+                            bstr(name)
                         ));
                         return;
                     }
@@ -957,14 +952,11 @@ pub fn end_table(
         for ii in 0..t.cols.len() {
             let c = &t.cols[ii];
             if c.e_ctype == coltype::CUSTOM {
-                let (tn, cn) = (
-                    String::from_utf8_lossy(&t.name),
-                    String::from_utf8_lossy(&c.name),
-                );
+                let (tn, cn) = (bstr(&t.name), bstr(&c.name));
                 let msg = if c.col_flags & colflag::HASTYPE != 0 {
                     format!(
                         "unknown datatype for {tn}.{cn}: \"{}\"",
-                        String::from_utf8_lossy(column_type(c, b""))
+                        bstr(column_type(c, b""))
                     )
                 } else {
                     format!("missing datatype for {tn}.{cn}")
@@ -992,7 +984,7 @@ pub fn end_table(
             return;
         }
         if t.tab_flags & tf::HAS_PRIMARY_KEY == 0 {
-            let n = String::from_utf8_lossy(&t.name).into_owned();
+            let n = bstr(&t.name);
             p.error_msg(format!("PRIMARY KEY missing on table {n}"));
             p.new_table = Some(t);
             return;
@@ -1289,34 +1281,19 @@ fn create_index_inner(
             // (Finding a TEMP table for an unqualified name comes with the
             // code generator.)
         }
-        let raw = String::from_utf8_lossy(p.text(&t))
-            .into_owned()
-            .into_bytes();
+        let raw = p.text(&t).to_vec();
         let mut fix = DbFixer::new(p, d, "index", raw);
         fix.fix_src_list(Some(tn));
-        let item = &tn.a[0];
-        let z_db = match &item.u4 {
-            SrcU4::Schema(i) => Some(p.db.dbs[*i].name.clone().into_bytes()),
-            SrcU4::Database(z) => Some(z.clone()),
-            _ => None,
-        };
-        let tname = item.z_name.clone().unwrap_or_default();
-        let found = find_table_db(p.db, &tname, z_db.as_deref());
-        let Some((ti, t)) = found else {
-            let msg = match &z_db {
-                Some(zd) => format!(
-                    "no such table: {}.{}",
-                    String::from_utf8_lossy(zd),
-                    String::from_utf8_lossy(&tname)
-                ),
-                None => format!("no such table: {}", String::from_utf8_lossy(&tname)),
-            };
-            p.error_msg(msg);
-            p.check_schema = true;
+        let Some((ti, tname)) = locate_table_item(p, 0, &tn.a[0]) else {
             return;
         };
+        let t = p.db.dbs[ti]
+            .schema
+            .tbl_hash
+            .find(&tname)
+            .expect("the table");
         if d == 1 && ti != 1 {
-            let n = String::from_utf8_lossy(&t.name).into_owned();
+            let n = bstr(&t.name);
             p.error_msg(format!(
                 "cannot create a TEMP index on non-TEMP table \"{n}\""
             ));
@@ -1340,10 +1317,7 @@ fn create_index_inner(
         IdxTarget::Schema(a, b) => IdxTarget::Schema(*a, b.clone()),
     });
     if is_sqlite_name(&tab.name) && !p.init_busy() && tbl_name.is_some() {
-        p.error_msg(format!(
-            "table {} may not be indexed",
-            String::from_utf8_lossy(&tab.name)
-        ));
+        p.error_msg(format!("table {} may not be indexed", bstr(&tab.name)));
         return;
     }
     if tab.is_view() {
@@ -1364,18 +1338,12 @@ fn create_index_inner(
             return;
         }
         if !p.init_busy() && find_table(p.db, &n, Some(&z_db_name)).is_some() {
-            p.error_msg(format!(
-                "there is already a table named {}",
-                String::from_utf8_lossy(&n)
-            ));
+            p.error_msg(format!("there is already a table named {}", bstr(&n)));
             return;
         }
         if find_index(p.db, &n, Some(&z_db_name)).is_some() {
             if !if_not_exist {
-                p.error_msg(format!(
-                    "index {} already exists",
-                    String::from_utf8_lossy(&n)
-                ));
+                p.error_msg(format!("index {} already exists", bstr(&n)));
             } else if p.init_busy() {
                 p.error_msg("");
             }
@@ -1384,11 +1352,10 @@ fn create_index_inner(
         z_name = n;
     } else {
         let n = tab.indexes.len() + 1;
-        z_name = format!(
-            "sqlite_autoindex_{}_{n}",
-            String::from_utf8_lossy(&tab.name)
-        )
-        .into_bytes();
+        let mut z = b"sqlite_autoindex_".to_vec();
+        z.extend_from_slice(&tab.name);
+        z.extend_from_slice(format!("_{n}").as_bytes());
+        z_name = z;
     }
     // (Authorization comes with the authorizer.)
     let mut list = match list {
@@ -1643,31 +1610,58 @@ pub fn create_view(
     end_table(p, None, Some(s_end), 0, None);
 }
 
-/// `sqlite3SrcListLookup`/`sqlite3LocateTableItem` for a one-table list:
-/// the table it names (with an error when there is none).
-pub fn locate_table_item(p: &mut Parse, item: &SrcItem) -> Option<(usize, Vec<u8>)> {
+/// `LOCATE_VIEW`: say "no such view".
+pub const LOCATE_VIEW: u32 = 0x01;
+/// `LOCATE_NOERR`: no error when there is no such table.
+pub const LOCATE_NOERR: u32 = 0x02;
+
+/// `sqlite3LocateTable`: the table `name` of database `z_db` (any, when
+/// `None`), reading the schemas first if need be; with an error in `p`
+/// when there is none (unless `LOCATE_NOERR`).  Its database and name.
+pub fn locate_table(
+    p: &mut Parse,
+    flags_: u32,
+    name: &[u8],
+    z_db: Option<&[u8]>,
+) -> Option<(usize, Vec<u8>)> {
+    if p.db.m_db_flags & DBFLAG_SCHEMA_KNOWN_OK == 0
+        && super::prepare::read_schema(p) != ErrorCode::OK
+    {
+        return None;
+    }
+    if let Some((i, t)) = find_table_db(p.db, name, z_db) {
+        // (Virtual tables refused by SQLITE_PREPARE_NO_VTAB come with
+        // Phase 8.)
+        return Some((i, t.name.clone()));
+    }
+    // (Eponymous virtual tables -- pragma_*, json_each, ... -- come with
+    // Phase 8.)
+    if flags_ & LOCATE_NOERR != 0 {
+        return None;
+    }
+    p.check_schema = true;
+    let what = if flags_ & LOCATE_VIEW != 0 {
+        "no such view"
+    } else {
+        "no such table"
+    };
+    let msg = match z_db {
+        Some(d) => format!("{what}: {}.{}", bstr(d), bstr(name)),
+        None => format!("{what}: {}", bstr(name)),
+    };
+    p.error_msg(msg);
+    None
+}
+
+/// `sqlite3LocateTableItem`: the table a FROM-clause term names.
+pub fn locate_table_item(p: &mut Parse, flags_: u32, item: &SrcItem) -> Option<(usize, Vec<u8>)> {
     let z_db = match &item.u4 {
         SrcU4::Schema(i) => Some(p.db.dbs[*i].name.clone().into_bytes()),
-        SrcU4::Database(z) => Some(z.clone()),
+        SrcU4::Database(z) if !item.fg.fixed_schema => Some(z.clone()),
         _ => None,
     };
     let name = item.z_name.clone().unwrap_or_default();
-    match find_table_db(p.db, &name, z_db.as_deref()) {
-        Some((i, t)) => Some((i, t.name.clone())),
-        None => {
-            let msg = match &z_db {
-                Some(d) => format!(
-                    "no such table: {}.{}",
-                    String::from_utf8_lossy(d),
-                    String::from_utf8_lossy(&name)
-                ),
-                None => format!("no such table: {}", String::from_utf8_lossy(&name)),
-            };
-            p.error_msg(msg);
-            p.check_schema = true;
-            None
-        }
-    }
+    locate_table(p, flags_, &name, z_db.as_deref())
 }
 
 /// The database of a `VACUUM` in progress (`DBFLAG_Vacuum`).

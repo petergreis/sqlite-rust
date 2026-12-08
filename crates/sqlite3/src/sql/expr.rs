@@ -2,6 +2,7 @@
 //! helpers `parse.y` keeps for itself).
 
 use crate::connection::limit;
+use crate::util::bstr::bstr;
 use crate::util::ctype::{is_digit, is_quote, is_space, is_xdigit};
 use crate::util::num::get_int32;
 use crate::util::strings::{dequote, str_icmp};
@@ -183,10 +184,7 @@ pub fn expr_function(
     e.w = name.z.unwrap_or(0) as i32;
     if let Some(l) = &list {
         if l.a.len() as i32 > p.limit(limit::FUNCTION_ARG) && p.nested == 0 {
-            p.error_msg(format!(
-                "too many arguments on function {}",
-                String::from_utf8_lossy(text)
-            ));
+            p.error_msg(format!("too many arguments on function {}", bstr(text)));
         }
     }
     if let Some(l) = list {
@@ -202,7 +200,7 @@ pub fn expr_function(
 
 /// `sqlite3ExprOrderByAggregateError`
 pub fn order_by_aggregate_error(p: &mut Parse, e: &Expr) {
-    let name = String::from_utf8_lossy(e.token.as_deref().unwrap_or_default()).into_owned();
+    let name = bstr(e.token.as_deref().unwrap_or_default());
     p.error_msg(format!(
         "ORDER BY may not be used with non-aggregate {name}()"
     ));
@@ -684,7 +682,7 @@ pub fn dequote_number(p: &mut Parse, e: &mut Expr) {
             {
                 p.error_msg(format!(
                     "unrecognized token: \"{}\"",
-                    String::from_utf8_lossy(e.token.as_deref().unwrap_or_default())
+                    bstr(e.token.as_deref().unwrap_or_default())
                 ));
             }
         }

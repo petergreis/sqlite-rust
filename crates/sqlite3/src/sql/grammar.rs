@@ -18,6 +18,7 @@ use crate::connection::limit;
 use crate::error::ErrorCode;
 use crate::parse::lemon::{self, Actions, Driver, Entry, Parser};
 use crate::parse::{TokenizeError, TokenizeOptions};
+use crate::util::bstr::bstr;
 use crate::util::ctype::is_digit;
 use crate::util::num::get_int32;
 use crate::util::strings::str_icmp;
@@ -175,7 +176,7 @@ impl<'p, 'a> Grammar<'p, 'a> {
 
     /// `parserSyntaxError`
     fn syntax_error_at(&mut self, t: &Token) {
-        let text = String::from_utf8_lossy(self.p.text(t)).into_owned();
+        let text = bstr(self.p.text(t));
         self.p.error_msg(format!("near \"{text}\": syntax error"));
     }
 
@@ -1644,7 +1645,7 @@ fn append_vector(
 
 impl<'p, 'a> Grammar<'p, 'a> {
     fn unknown_table_option(&mut self, t: &Token) {
-        let z = String::from_utf8_lossy(self.p.text(t)).into_owned();
+        let z = bstr(self.p.text(t));
         self.p.error_msg(format!("unknown table option: {z}"));
     }
 
@@ -1814,7 +1815,10 @@ impl<'p, 'a> Driver for Grammar<'p, 'a> {
                 self.p.rc = ErrorCode::TOOBIG;
                 self.p.n_err += 1;
             }
-            e => self.p.error_msg(e.to_string()),
+            TokenizeError::Unrecognized { text, .. } => {
+                let msg = format!("unrecognized token: \"{}\"", bstr(&text));
+                self.p.error_msg(msg);
+            }
         }
     }
 }

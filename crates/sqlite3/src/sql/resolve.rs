@@ -4,6 +4,7 @@
 //! The rest of `resolve.c` (SELECTs, outer contexts, aliases, triggers,
 //! upserts, aggregates) comes with step 4.
 
+use crate::util::bstr::bstr;
 use crate::util::num::atof;
 use crate::util::strings::{str_icmp, strnicmp};
 use crate::vdbe::mem::aff;
@@ -250,15 +251,15 @@ impl SelfRefNc<'_, '_, '_> {
             } else {
                 "ambiguous column name"
             };
-            let col = String::from_utf8_lossy(z_col);
+            let col = bstr(z_col);
             let msg = if let Some(d) = &z_db {
                 format!(
                     "{z_err}: {}.{}.{col}",
-                    String::from_utf8_lossy(d),
-                    String::from_utf8_lossy(z_tab.as_deref().unwrap_or_default())
+                    bstr(d),
+                    bstr(z_tab.as_deref().unwrap_or_default())
                 )
             } else if let Some(t) = &z_tab {
-                format!("{z_err}: {}.{col}", String::from_utf8_lossy(t))
+                format!("{z_err}: {}.{col}", bstr(t))
             } else if cnt == 0 && right_dq {
                 format!("{z_err}: \"{col}\" - should this be a string literal in single-quotes?")
             } else {
@@ -299,7 +300,7 @@ impl SelfRefNc<'_, '_, '_> {
         let mut is_agg = false;
         let has_win =
             e.has(ep::WIN_FUNC) && matches!(&e.y, ExprY::Win(w) if w.e_frm_type != tk::FILTER);
-        let fname = || String::from_utf8_lossy(&name).into_owned();
+        let fname = || bstr(&name);
         let mut def = find_function(&name, n as i32, enc);
         match def {
             None => {

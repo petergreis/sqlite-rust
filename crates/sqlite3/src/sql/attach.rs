@@ -7,6 +7,7 @@ use super::parse::Parse;
 use super::schema::TriggerStep;
 use super::tk;
 use super::walker::{walk_expr, walk_expr_list, walk_select, Walker, Wrc};
+use crate::util::bstr::bstr;
 
 /// `DbFixer`
 #[derive(Debug)]
@@ -139,8 +140,8 @@ impl Walker for DbFixer<'_, '_> {
                             let msg = format!(
                                 "{} {} cannot reference objects in database {}",
                                 self.z_type,
-                                String::from_utf8_lossy(&self.name),
-                                String::from_utf8_lossy(d)
+                                bstr(&self.name),
+                                bstr(d)
                             );
                             self.p.error_msg(msg);
                             return Some(Wrc::Abort);

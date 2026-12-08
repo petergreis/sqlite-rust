@@ -21,7 +21,7 @@ mod vdbe_common;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use sqlite3::connection::{flags as dbflags, Connection, Db, Preparer, PreparerHook};
+use sqlite3::connection::{flags as dbflags, Connection, Preparer, PreparerHook};
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::api::prep;
 use sqlite3::vdbe::{Blob, BlobTable, Step};
@@ -66,10 +66,10 @@ fn blob_handles_match_c() {
                 let path = dir.join(format!("{}.db", f[1]));
                 std::fs::write(&path, unhex(f[2])).unwrap();
                 if f[1] == "main" {
-                    db.dbs.push(Db::new("main", Some(open(&path))));
-                    db.dbs.push(Db::new("temp", None));
+                    db.dbs.push(db_as_read("main", Some(open(&path))));
+                    db.dbs.push(db_as_read("temp", None));
                 } else {
-                    db.dbs.push(Db::new(f[1], Some(open(&path))));
+                    db.dbs.push(db_as_read(f[1], Some(open(&path))));
                 }
             }
             "extcodes" => db.extended_result_codes(true),

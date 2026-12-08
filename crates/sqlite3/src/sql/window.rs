@@ -1,6 +1,7 @@
 //! Building window trees: the constructors of `window.c` that the grammar
 //! actions call.
 
+use crate::util::bstr::bstr;
 use crate::util::strings::str_icmp;
 
 use super::ast::*;
@@ -88,7 +89,7 @@ fn window_find<'w>(p: &mut Parse, list: Option<&'w Window>, name: &[u8]) -> Opti
         }
         w = x.next_win.as_deref();
     }
-    p.error_msg(format!("no such window: {}", String::from_utf8_lossy(name)));
+    p.error_msg(format!("no such window: {}", bstr(name)));
     None
 }
 
@@ -111,10 +112,7 @@ pub fn window_chain(p: &mut Parse, win: &mut Window, list: Option<&Window>) {
         None
     };
     match err {
-        Some(e) => p.error_msg(format!(
-            "cannot override {e} of window: {}",
-            String::from_utf8_lossy(&base)
-        )),
+        Some(e) => p.error_msg(format!("cannot override {e} of window: {}", bstr(&base))),
         None => {
             win.partition = exist.partition.clone();
             if exist.order_by.is_some() {

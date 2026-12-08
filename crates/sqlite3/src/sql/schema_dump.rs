@@ -3,21 +3,23 @@
 //! structures; expressions and SELECTs are printed by the tree viewer).
 
 use crate::connection::Connection;
+use crate::util::bstr::{bstr, resolve};
 
 use super::schema::*;
 use super::treeview::TreeView;
 
+/// Names are printed byte for byte (a damaged schema can hold any bytes).
 fn s(z: &[u8]) -> String {
-    String::from_utf8_lossy(z).into_owned()
+    bstr(z)
 }
 
 fn opt(z: Option<&[u8]>) -> String {
     z.map_or_else(|| "-".to_string(), s)
 }
 
-/// Print `line` and a newline.
+/// Print `line` (with its names put back) and a newline.
 fn ln(tv: &mut TreeView, line: String) {
-    tv.raw(line.as_bytes());
+    tv.raw(&resolve(&line));
     tv.raw(b"\n");
 }
 
@@ -249,4 +251,29 @@ pub fn dump_schema(db: &Connection, i_db: usize) -> Vec<u8> {
     }
     ln(&mut tv, format!("q {}", opt(sch.seq_tab.as_deref())));
     tv.into_bytes()
+}
+
+/// What reading the schemas took from the database files: per database
+/// its schema cookie, file format, encoding, cache size and whether it is
+/// read, then the connection's encoding and legacy-format flag.
+pub fn dump_meta(db: &Connection) -> Vec<u8> {
+    let mut out = String::new();
+    for (i, d) in db.dbs.iter().enumerate() {
+        let cache = if d.cache_size_set { d.cache_size } else { 0 };
+        out.push_str(&format!(
+            "M {} cookie={} fmt={} enc={} cache={} loaded={}\n",
+            i,
+            d.schema_cookie,
+            d.file_format,
+            d.schema.enc,
+            cache,
+            u8::from(d.schema_loaded)
+        ));
+    }
+    out.push_str(&format!(
+        "E enc={} legacy={}\n",
+        db.enc as u8,
+        u8::from(db.flags & crate::connection::flags::LEGACY_FILE_FMT != 0)
+    ));
+    out.into_bytes()
 }

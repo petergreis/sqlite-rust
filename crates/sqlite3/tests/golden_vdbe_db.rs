@@ -27,7 +27,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sqlite3::connection::{Connection, Db};
+use sqlite3::connection::Connection;
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::mem::Mem;
 use sqlite3::vdbe::program::SubProgram;
@@ -233,9 +233,9 @@ fn vdbe_database_programs_match_c() {
                     // Both files are written: open them as C's connection has
                     // them (main, an unopened temp, aux).
                     db.dbs = vec![
-                        Db::new("main", Some(open(&files[0]))),
-                        Db::new("temp", None),
-                        Db::new("aux", Some(open(&files[2]))),
+                        db_as_read("main", Some(open(&files[0]))),
+                        db_as_read("temp", None),
+                        db_as_read("aux", Some(open(&files[2]))),
                     ];
                 }
             }

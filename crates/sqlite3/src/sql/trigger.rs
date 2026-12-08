@@ -4,6 +4,7 @@
 //! trigger's row and coding its program come with the code generator.
 
 use crate::connection::limit;
+use crate::util::bstr::bstr;
 use crate::util::ctype::is_space;
 
 use super::ast::*;
@@ -14,6 +15,18 @@ use super::parse::Parse;
 use super::schema::*;
 use super::select::{append_from_term, append_list, name_from_token, select_new};
 use super::tk;
+
+/// `%w`: double quotes doubled.
+fn escape_w(z: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(z.len());
+    for &c in z {
+        v.push(c);
+        if c == b'"' {
+            v.push(c);
+        }
+    }
+    v
+}
 
 /// `triggerSpanDup`: the text from `start` to `end`, white space made
 /// blanks.
@@ -60,7 +73,7 @@ pub fn begin_trigger(
             table.a[0].u4 = SrcU4::None;
         }
     }
-    let first = locate_table_item(p, &table.a[0]);
+    let first = locate_table_item(p, 0, &table.a[0]);
     table.a[0].fg.not_cte = true;
     if !p.init_busy() && n2.n == 0 && first.as_ref().is_some_and(|(d, _)| *d == 1) {
         i_db = 1;
@@ -75,7 +88,7 @@ pub fn begin_trigger(
             p.db.init.orphan_trigger = true;
         }
     };
-    let Some((i_tab_db, tab_name)) = locate_table_item(p, &table.a[0]) else {
+    let Some((i_tab_db, tab_name)) = locate_table_item(p, 0, &table.a[0]) else {
         orphan(p);
         return;
     };
@@ -99,7 +112,7 @@ pub fn begin_trigger(
     }
     if p.db.dbs[i_db].schema.trig_hash.find(&z_name).is_some() {
         if !no_err {
-            let n = String::from_utf8_lossy(p.text(&name_tok)).into_owned();
+            let n = bstr(p.text(&name_tok));
             p.error_msg(format!("trigger {n} already exists"));
         } else if p.init_busy() {
             p.error_msg("");
@@ -110,8 +123,7 @@ pub fn begin_trigger(
         p.error_msg("cannot create trigger on system table");
         return;
     }
-    let item_name =
-        String::from_utf8_lossy(table.a[0].z_name.as_deref().unwrap_or_default()).into_owned();
+    let item_name = bstr(table.a[0].z_name.as_deref().unwrap_or_default());
     if tab.is_view() && tr_tm != tk::INSTEAD {
         let w = if tr_tm == tk::BEFORE {
             "BEFORE"
@@ -167,7 +179,7 @@ pub fn finish_trigger(p: &mut Parse, steps: Vec<TriggerStep>) {
     if trig.steps.len() as i64 > i64::from(p.limit(limit::TRIGGER_STEPS)) {
         p.error_msg(format!(
             "trigger \"{}\" contains too many steps",
-            String::from_utf8_lossy(&trig.name).replace('"', "\"\"")
+            bstr(&escape_w(&trig.name))
         ));
         return;
     }

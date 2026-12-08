@@ -90,13 +90,17 @@ pub struct Db {
     pub schema_cookie: i32,
     /// `pSchema->iGeneration`
     pub generation: i32,
-    /// `pSchema->file_format`
+    /// `pSchema->file_format`: 0 until the schema is read.
     pub file_format: u8,
     /// `pSchema->cache_size`: pages, or KiB if negative (`PRAGMA
     /// cache_size`).  The sorter sizes its memory from the main database's.
     pub cache_size: i32,
     /// `DB_SchemaLoaded`: the schema has been read.
     pub schema_loaded: bool,
+    /// Whether `cache_size` has been set (C's `pSchema->cache_size` is 0
+    /// until the schema is first read or `PRAGMA cache_size` runs; the
+    /// port keeps the default in `cache_size` meanwhile, for the sorter).
+    pub cache_size_set: bool,
     /// `pSchema`: the schema's objects.
     pub schema: crate::sql::schema::Schema,
 }
@@ -110,10 +114,15 @@ impl Db {
             safety_level: 3,
             schema_cookie: 0,
             generation: 0,
-            file_format: 4,
+            file_format: 0,
             cache_size: DEFAULT_CACHE_SIZE,
             schema_loaded: false,
-            schema: Default::default(),
+            cache_size_set: false,
+            // (sqlite3SchemaGet: a new schema is UTF-8.)
+            schema: crate::sql::schema::Schema {
+                enc: 1,
+                ..Default::default()
+            },
         }
     }
 
@@ -353,7 +362,8 @@ impl Connection {
     /// `sqlite3RollbackAll`: roll back every database's transaction,
     /// tripping cursors with `trip`.
     pub fn rollback_all(&mut self, trip: crate::error::ErrorCode) {
-        let schema_change = self.m_db_flags & DBFLAG_SCHEMA_CHANGE != 0;
+        // (A schema being read is not a change to roll back.)
+        let schema_change = self.m_db_flags & DBFLAG_SCHEMA_CHANGE != 0 && self.init.busy == 0;
         for d in &mut self.dbs {
             if let Some(bt) = &mut d.bt {
                 let _ = bt.rollback(trip, !schema_change);
@@ -374,12 +384,13 @@ impl Connection {
         for d in &mut self.dbs {
             d.schema_clear();
         }
-        self.m_db_flags &= !DBFLAG_SCHEMA_CHANGE;
+        self.m_db_flags &= !(DBFLAG_SCHEMA_CHANGE | DBFLAG_SCHEMA_KNOWN_OK);
     }
 
     /// `sqlite3ResetOneSchema`: forget the schema of database `i_db` and
     /// of TEMP (whose triggers may refer to it).
     pub fn reset_one_schema(&mut self, i_db: usize) {
+        self.m_db_flags &= !DBFLAG_SCHEMA_KNOWN_OK;
         self.dbs[i_db].schema_clear();
         if i_db != 1 && self.dbs.len() > 1 {
             self.dbs[1].schema_clear();

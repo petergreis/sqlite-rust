@@ -658,9 +658,9 @@ statements see the tables earlier ones made), run in order.  The steps:
    reading `sqlite_schema` (`prepare.c`: `sqlite3Init`,
    `sqlite3InitCallback`); `CREATE` statements made into schema objects.
    3a ✅: the objects, and the DDL actions that build them while a schema
-   is read, from rows the caller gives (with `sqlite_stat1`).  3b: the
+   is read, from rows the caller gives (with `sqlite_stat1`).  3b ✅: the
    rows read from the database file, `sqlite3ReadSchema`, table lookup
-   for statements.
+   for statements, the schema-cookie check.
 4. Name resolution (`resolve.c`, `walker.c`) and function and collation
    lookup (`callback.c`).  Checked with the resolved trees.
 5. Code for expressions (`expr.c`) and simple queries (`select.c`).
@@ -687,7 +687,8 @@ statements see the tables earlier ones made), run in order.  The steps:
 | `attach.c` (`DbFixer`) | `sql/attach.rs` | 3a ✅ | `sqlite3FixInit`, `FixSrcList`, `FixSelect`, `FixExpr`, `FixTriggerStep`; ATTACH and DETACH themselves come with step 8. |
 | `resolve.c` (`sqlite3ResolveSelfReference`), `walker.c` | `sql/resolve.rs`, `sql/walker.rs` | 3a ✅ | Name resolution against one table, as CHECK constraints, generated columns, index expressions and partial-index WHERE clauses need it (with C's messages for what each forbids: subqueries, parameters, non-deterministic functions, ...).  The walker is C's, with `Wrc` for `WRC_Continue`/`Prune`/`Abort`.  The rest of `resolve.c` is step 4. |
 | `analyze.c` (`sqlite3AnalysisLoad`) | `sql/analyze.rs` | 3a ✅ | `analysisLoader` and `decodeIntArray` (with `unordered`, `sz=` and `noskipscan`), the PRIMARY KEY of a WITHOUT ROWID table named like the table, defaults for indexes without statistics.  ANALYZE itself is step 8. |
-| `prepare.c` (`sqlite3InitCallback`, `sqlite3InitOne`, `sqlite3Init`), `build.c` (`sqlite3ResetOneSchema`) | `sql/prepare.rs` | 3a ✅ | The schema table's own row, then each row of `sqlite_schema`: the root-page checks, CREATE statements parsed with `db->init` set, the root page of automatic indexes, `corruptSchema`'s messages (the first one is kept), `too many schema objects`, and the TEMP schema forgotten with the failing one.  The rows come from the caller (`SchemaRows`) until step 3b reads them from the file. |
+| `prepare.c` (`sqlite3InitCallback`, `sqlite3InitOne`, `sqlite3Init`, `sqlite3ReadSchema`, `schemaIsValid`) | `sql/prepare.rs` | 3b ✅ | The schema table's own row, then each row of `sqlite_schema`: the root-page checks, CREATE statements parsed with `db->init` set, the root page of automatic indexes, `corruptSchema`'s messages (the first one is kept), `too many schema objects`, and the TEMP schema forgotten with the failing one.  From the file: the read transaction, the header fields (schema cookie, text encoding with "attached databases must use the same text encoding", default cache size, file format with "unsupported file format", `SQLITE_ResetDatabase`), then the rows of `sqlite_schema` and `sqlite_stat1` read by the programs C compiles for its `SELECT`s, hand-built here and run by the VDBE (so damaged records fail as C's do).  A WITHOUT ROWID `sqlite_stat1`, or one whose `tbl`, `idx` or `stat` is a virtual column, is not read until the code generator can compile the scan.  `sqlite3ReadSchema` and `schemaIsValid` (the cookie check after a failed compile) are ready for the compiler.  Rows can also come from the caller (`SchemaRows`, for the 3a test). |
+| `build.c` (`sqlite3LocateTable`, `sqlite3LocateTableItem`) | `sql/build.rs` | 3b ✅ | Reads the schemas first unless they are known to be valid; `no such table` / `no such view`, `LOCATE_NOERR`.  Eponymous virtual tables come with Phase 8. |
 | (none: a picture of the schema for the tests) | `sql/schema_dump.rs` | 3a ✅ | Printed the same way by `tools/golden/schema_golden.c` from C's structures. |
 | `treeview.c` | `sql/treeview.rs` | ✅ | `TreeView` with C's push/pop state (including the 100-level cap and the 999-byte line buffer), and the views of `Expr`, `ExprList`, `IdList`, `SrcList` (with `%!S`), `Select`, `With`, `Window`, `Upsert`, and the INSERT, UPDATE and DELETE summaries.  Pointers print as 0, as C's do with `sqlite3TreeTrace` bit `0x100000`.  The views of objects not ported yet (window functions after resolution, triggers, column lists) come with them. |
 
@@ -777,6 +778,43 @@ Checks for step 3a:
   cannot be made any more (`PRAGMA legacy_file_format` is gone); and the
   "main" alias of `sqlite3FindDbName` is not reached while a schema is
   read.
+
+Checks for step 3b:
+
+* `golden_schema_file` (`tools/golden/schema_file_golden.c`, 505 schema
+  reads): C builds databases (`tests/data/schema_files/`, page size 512:
+  schemas of many shapes with statistics, UTF-16LE and UTF-16BE, a schema
+  table 40 tables deep with overflow pages, an empty file, a
+  `sqlite_stat1` with its columns reordered and one missing a column, an
+  attached database) and reads their schemas as built and with bytes
+  changed: the header string, the page count, the file format, the text
+  encoding, the schema cookie, the default cache size, random damage to
+  the first 16 pages, and two scenarios with a low `SQLITE_LIMIT_SCHEMA`.
+  An attached database is changed under the open connection (the change
+  counter moved on so the pager drops its cache) and read again, as the
+  port does too.  The result, the message and a picture (the 3a picture
+  plus what the headers gave each database and the connection) must
+  match; 218 of the reads fail (malformed schemas, damaged b-trees, "file
+  is not a database", "unsupported file format", the encoding check, "too
+  many schema objects").  Everything matches.
+* `locate_reads_and_cookie_checks`: `sqlite3LocateTable` reads the schema
+  on first use, finds the schema table by its aliases, gives C's messages;
+  `schemaIsValid` notices a schema cookie changed in the file and forgets
+  the schema, which the next lookup reads again.
+* It found two bugs in the port: `sqlite3RollbackAll` reset every schema
+  when a statement failed while a schema was being read (C does not:
+  `db->init.busy`), so a damaged attached database also lost main's
+  schema; and messages and names were made with `from_utf8_lossy`, which
+  changed bytes that are not UTF-8 (a damaged schema has them).  Messages
+  now carry the bytes (`util/bstr.rs`).
+* `Db::new` now starts at file format 0 and UTF-8, as C's new `Schema`
+  does; the Phase 5 tests, whose C connections had read their schemas,
+  set format 4 (`db_as_read`).
+* Planted bugs: 15 of 19 caught.  The 4 survivors are not reachable yet:
+  three are about when the encoding is fixed and an attached database
+  that differs from main, which only `ATTACH` (step 8) can bring about in
+  a fresh connection; one is the callback's abort in the caller-rows
+  path, which only the 3a test uses.
 
 ### Phase 7: SQL functions and public API
 

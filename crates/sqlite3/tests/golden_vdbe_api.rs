@@ -18,7 +18,7 @@ mod vdbe_common;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use sqlite3::connection::{flags as dbflags, limit, Connection, Db, Preparer, PreparerHook};
+use sqlite3::connection::{flags as dbflags, limit, Connection, Preparer, PreparerHook};
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::api::{prep, Statement};
 use sqlite3::vdbe::mem::Mem;
@@ -138,7 +138,10 @@ fn statement_api_matches_c() {
             }
             "file" => {
                 std::fs::write(&path, unhex(f[1])).unwrap();
-                db.dbs = vec![Db::new("main", Some(open(&path))), Db::new("temp", None)];
+                db.dbs = vec![
+                    db_as_read("main", Some(open(&path))),
+                    db_as_read("temp", None),
+                ];
             }
             "limit" => db.limits[limit::LENGTH] = n(1) as i32,
             "extcodes" => db.extended_result_codes(n(1) != 0),

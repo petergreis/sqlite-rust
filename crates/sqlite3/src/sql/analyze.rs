@@ -124,8 +124,13 @@ fn load_row(db: &mut Connection, z_db: &[u8], row: &[Option<Vec<u8>>; 3]) {
 
 /// `sqlite3AnalysisLoad`: the estimates of database `i_db`'s tables and
 /// indexes from `stat1` (the rows of its `sqlite_stat1`, if it has one),
-/// defaults where there are none.
-pub fn analysis_load(db: &mut Connection, i_db: usize, stat1: &[[Option<Vec<u8>>; 3]]) {
+/// defaults where there are none.  `stat1` reads the rows when there
+/// is such a table.
+pub fn analysis_load(
+    db: &mut Connection,
+    i_db: usize,
+    stat1: impl FnOnce(&mut Connection, usize) -> Vec<[Option<Vec<u8>>; 3]>,
+) {
     let sch = &mut db.dbs[i_db].schema;
     let names: Vec<Vec<u8>> = sch.tbl_hash.keys().map(<[u8]>::to_vec).collect();
     for n in &names {
@@ -139,7 +144,7 @@ pub fn analysis_load(db: &mut Connection, i_db: usize, stat1: &[[Option<Vec<u8>>
     let has_stat1 =
         super::build::find_table(db, b"sqlite_stat1", Some(&z_db)).is_some_and(Table::is_ordinary);
     if has_stat1 {
-        for row in stat1 {
+        for row in &stat1(db, i_db) {
             load_row(db, &z_db, row);
         }
     }

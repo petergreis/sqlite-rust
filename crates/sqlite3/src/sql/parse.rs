@@ -130,9 +130,18 @@ impl<'a> Parse<'a> {
 
     /// `sqlite3ErrorMsg`: record an error (the first nErr is kept counting;
     /// the message is the last one).
-    pub fn error_msg(&mut self, msg: impl Into<Vec<u8>>) {
+    pub fn error_msg(&mut self, msg: impl AsRef<str>) {
         self.n_err += 1;
-        self.z_err_msg = Some(msg.into());
+        // (Names and SQL text in the message go in byte for byte.)
+        self.z_err_msg = Some(crate::util::bstr::resolve(msg.as_ref()));
+        self.rc = ErrorCode::ERROR;
+        self.with.clear();
+    }
+
+    /// [`Parse::error_msg`] with a message already in bytes.
+    pub fn error_msg_bytes(&mut self, msg: Vec<u8>) {
+        self.n_err += 1;
+        self.z_err_msg = Some(msg);
         self.rc = ErrorCode::ERROR;
         self.with.clear();
     }

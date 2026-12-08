@@ -3,6 +3,7 @@
 //! actions call, and the helpers `parse.y` keeps for itself.
 
 use crate::connection::limit;
+use crate::util::bstr::bstr;
 use crate::util::strings::{dequote, eq_ignore_case, str_icmp};
 
 use super::ast::*;
@@ -292,7 +293,7 @@ pub fn join_type(p: &mut Parse, a: &Token, b: Option<&Token>, c: Option<&Token>)
             msg.push(b' ');
         }
         msg.extend_from_slice(c.map_or(&[][..], |t| p.text(t)));
-        p.error_msg(msg);
+        p.error_msg_bytes(msg);
         jointype = jt::INNER;
     }
     jointype
@@ -321,10 +322,7 @@ pub fn with_add(p: &mut Parse, with: Option<Box<With>>, cte: Cte) -> Box<With> {
     if let Some(w) = &with {
         for c in &w.a {
             if str_icmp(&cte.z_name, &c.z_name) == 0 {
-                p.error_msg(format!(
-                    "duplicate WITH table name: {}",
-                    String::from_utf8_lossy(&cte.z_name)
-                ));
+                p.error_msg(format!("duplicate WITH table name: {}", bstr(&cte.z_name)));
             }
         }
     }
@@ -431,7 +429,7 @@ pub fn add_expr_id_list_term(
 ) -> Box<ExprList> {
     let mut l = list_append(prior, None);
     if (has_collate || sort_order != so::UNDEFINED) && !p.init_busy() {
-        let name = String::from_utf8_lossy(p.text(id)).into_owned();
+        let name = bstr(p.text(id));
         p.error_msg(format!("syntax error after column name \"{name}\""));
     }
     set_name(p, Some(&mut l), id, true);

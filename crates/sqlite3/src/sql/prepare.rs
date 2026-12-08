@@ -1,12 +1,18 @@
 //! Reading a database's schema (`prepare.c`): each row of `sqlite_schema`
 //! is parsed again, its CREATE statement made into schema objects.
 //!
-//! The rows come from the caller for now ([`SchemaRows`]); reading them
-//! from the database file comes next.
+//! The rows come from the database file, read with the program C compiles
+//! for `SELECT*FROM sqlite_schema ORDER BY rowid`, or from the caller
+//! ([`SchemaRows`], for tests).
 
-use crate::connection::{flags, limit, Connection, DBFLAG_SCHEMA_KNOWN_OK};
+use crate::connection::{
+    flags, limit, Connection, DBFLAG_ENCODING_FIXED, DBFLAG_SCHEMA_CHANGE, DBFLAG_SCHEMA_KNOWN_OK,
+};
 use crate::error::ErrorCode;
+use crate::utf::Encoding;
 use crate::util::num::get_uint32;
+use crate::vdbe::opcodes::op;
+use crate::vdbe::{ReadyParams, Statement, Step, Vdbe};
 
 use super::analyze::analysis_load;
 use super::build::{find_index, fkey_unlink, schema_table};
@@ -91,6 +97,7 @@ fn prepare_schema_sql(db: &mut Connection, sql: &[u8]) -> (ErrorCode, Vec<u8>, u
 /// `sqlite3InitCallback`: one row.  False to stop (C's non-zero return).
 fn init_callback(db: &mut Connection, d: &mut InitData, argv: &SchemaRow) -> bool {
     let i_db = d.i_db;
+    db.m_db_flags |= DBFLAG_ENCODING_FIXED;
     let a: [Option<&[u8]>; 5] = std::array::from_fn(|i| cstr(&argv[i]));
     let is_create = a[4].is_some_and(|s| s.len() >= 2 && s[..2].eq_ignore_ascii_case(b"cr"));
     if a[3].is_none() {
@@ -170,23 +177,129 @@ fn tnum_bad(tnum: u32, mx_page: u32) -> bool {
     tnum < 2 || tnum > mx_page
 }
 
-/// `sqlite3ResetOneSchema`: forget database `i_db`'s schema, and TEMP's.
-pub fn reset_one_schema(db: &mut Connection, i_db: usize) {
-    db.m_db_flags &= !DBFLAG_SCHEMA_KNOWN_OK;
-    db.dbs[i_db].schema_clear();
-    if db.dbs.len() > 1 {
-        db.dbs[1].schema_clear();
+/// Where [`init_one`] takes a database's schema from.
+#[derive(Debug, Clone, Copy)]
+pub enum RowSource<'a> {
+    /// The database file (`db.dbs[i].bt`), as C reads it.
+    File,
+    /// Rows the caller read (`None`: the database has no file yet).
+    Rows(Option<&'a SchemaRows>),
+}
+
+/// The text of each column of the current row, as `sqlite3_exec` hands
+/// it to its callback.
+fn row_text(st: &mut Statement, db: &mut Connection, n: usize) -> Vec<Option<Vec<u8>>> {
+    (0..n).map(|i| st.column_text(db, i as i32)).collect()
+}
+
+/// `sqlite3_exec` of the program C compiles for `SELECT ... FROM` a table
+/// of database `i_db` rooted at `root`, reading the columns `cols` (record
+/// fields) of each row in rowid order: `cb` gets each row and returns false
+/// to stop (then the result is `SQLITE_ABORT`).
+fn exec_table_scan(
+    db: &mut Connection,
+    i_db: usize,
+    root: u32,
+    cols: &[i32],
+    n_field: i32,
+    mut cb: impl FnMut(&mut Connection, Vec<Option<Vec<u8>>>) -> bool,
+) -> ErrorCode {
+    let n = cols.len() as i32;
+    // (A new program starts with its OP_Init.)
+    let mut v = Vdbe::new();
+    // Init / OpenRead / Rewind / Column... / ResultRow / Next / Halt /
+    // Transaction / Goto, as C codes the SELECT (while a schema is read,
+    // OP_Transaction does not check the schema cookie: P5 is 0).
+    let end = 3 + n + 3;
+    v.ops[0].p2 = end;
+    v.add_op4_int(op::OPEN_READ, 0, root as i32, i_db as i32, n_field);
+    v.add_op2(op::REWIND, 0, end - 1);
+    for (k, &c) in cols.iter().enumerate() {
+        v.add_op3(op::COLUMN, 0, c, k as i32 + 1);
+    }
+    v.add_op2(op::RESULT_ROW, 1, n);
+    v.add_op2(op::NEXT, 0, 3);
+    v.change_p5(1);
+    v.add_op0(op::HALT);
+    let d = &db.dbs[i_db];
+    v.add_op4_int(
+        op::TRANSACTION,
+        i_db as i32,
+        0,
+        d.schema_cookie,
+        d.generation,
+    );
+    v.add_op2(op::GOTO, 0, 1);
+    v.uses_btree(i_db);
+    v.make_ready(ReadyParams {
+        n_mem: n,
+        n_tab: 1,
+        ..Default::default()
+    });
+    v.set_num_cols(n as u16);
+    let mut st = Statement::new(v, db);
+    loop {
+        match st.step(db) {
+            Ok(Step::Row) => {
+                let row = row_text(&mut st, db, cols.len());
+                if !cb(db, row) {
+                    let _ = st.finalize(db);
+                    db.error(ErrorCode::ABORT);
+                    return ErrorCode::ABORT;
+                }
+            }
+            _ => return st.finalize(db),
+        }
     }
 }
 
-/// `sqlite3InitOne`: read database `i_db`'s schema from `src` (`None`:
-/// the database has no file yet).  On error the result code and the
-/// message, if there is one.
-pub fn init_one_from_rows(
+/// The rows of `sqlite_stat1` in database `i_db`, as `SELECT tbl,idx,stat
+/// FROM sqlite_stat1` gives them (none if that cannot be compiled).
+fn read_stat1(db: &mut Connection, i_db: usize) -> Vec<[Option<Vec<u8>>; 3]> {
+    let z_db = db.dbs[i_db].name.clone().into_bytes();
+    let Some(t) = super::build::find_table(db, b"sqlite_stat1", Some(&z_db)) else {
+        return Vec::new();
+    };
+    if !t.has_rowid() {
+        // (C reads a WITHOUT ROWID sqlite_stat1 through its PRIMARY KEY
+        // index; nothing makes one but SQL written for the purpose.  The
+        // index scan comes with the code generator.)
+        return Vec::new();
+    }
+    let mut cols = [0i32; 3];
+    for (k, name) in [&b"tbl"[..], b"idx", b"stat"].iter().enumerate() {
+        match t.column_index(name) {
+            Some(j) if t.cols[j].col_flags & super::schema::colflag::VIRTUAL == 0 => {
+                cols[k] = i32::from(t.column_to_storage(j as i16));
+            }
+            // "no such column", or a virtual column computed by the
+            // program (with the code generator).
+            _ => return Vec::new(),
+        }
+    }
+    let n_field = cols.iter().max().copied().unwrap_or(0) + 1;
+    let root = t.tnum;
+    let mut out = Vec::new();
+    exec_table_scan(db, i_db, root, &cols, n_field, |_, r| {
+        let mut it = r.into_iter();
+        out.push([
+            it.next().flatten(),
+            it.next().flatten(),
+            it.next().flatten(),
+        ]);
+        true
+    });
+    out
+}
+
+/// `sqlite3InitOne`: read database `i_db`'s schema.  On error the result
+/// code and the message, if there is one.
+pub fn init_one(
     db: &mut Connection,
     i_db: usize,
-    src: Option<&SchemaRows>,
+    src: RowSource,
 ) -> Result<(), (ErrorCode, Option<Vec<u8>>)> {
+    let fixed = db.m_db_flags & DBFLAG_ENCODING_FIXED;
     db.init.busy = 1;
     let mut d = InitData {
         i_db,
@@ -203,13 +316,22 @@ pub fn init_one_from_rows(
         Some(b"CREATE TABLE x(type text,name text,tbl_name text,rootpage int,sql text)".to_vec()),
     ];
     init_callback(db, &mut d, &first);
+    // (The schema table's own row does not fix the encoding.)
+    db.m_db_flags = (db.m_db_flags & !DBFLAG_ENCODING_FIXED) | fixed;
     let mut rc = d.rc;
     if rc == ErrorCode::OK {
-        match src {
-            None => db.dbs[i_db].schema_loaded = true,
-            Some(src) => {
+        rc = match src {
+            RowSource::Rows(None) => {
+                db.dbs[i_db].schema_loaded = true;
+                ErrorCode::OK
+            }
+            RowSource::File if db.dbs[i_db].bt.is_none() => {
+                db.dbs[i_db].schema_loaded = true;
+                ErrorCode::OK
+            }
+            RowSource::Rows(Some(src)) => {
                 d.mx_page = src.mx_page;
-                rc = ErrorCode::OK;
+                let mut rc = ErrorCode::OK;
                 for row in &src.rows {
                     if !init_callback(db, &mut d, row) {
                         // sqlite3_exec stops: the callback asked it to.
@@ -217,31 +339,207 @@ pub fn init_one_from_rows(
                         break;
                     }
                 }
-                if rc == ErrorCode::OK {
-                    rc = d.rc;
-                }
-                if rc == ErrorCode::OK {
-                    analysis_load(db, i_db, &src.stat1);
-                }
-                if rc == ErrorCode::OK
-                    || (db.flags & flags::NO_SCHEMA_ERROR != 0 && rc != ErrorCode::NOMEM)
-                {
-                    db.dbs[i_db].schema_loaded = true;
-                    rc = ErrorCode::OK;
-                }
+                finish_init(db, &mut d, rc, |_, _| src.stat1.clone())
             }
-        }
+            RowSource::File => read_from_file(db, &mut d),
+        };
     }
     db.init.busy = 0;
     if rc != ErrorCode::OK {
-        reset_one_schema(db, i_db);
+        db.reset_one_schema(i_db);
         return Err((rc, d.err));
     }
     Ok(())
 }
 
+/// The end of `sqlite3InitOne` once the rows are read: the statistics, and
+/// the schema marked as read.
+fn finish_init(
+    db: &mut Connection,
+    d: &mut InitData,
+    mut rc: ErrorCode,
+    stat1: impl FnOnce(&mut Connection, usize) -> Vec<[Option<Vec<u8>>; 3]>,
+) -> ErrorCode {
+    let i_db = d.i_db;
+    if rc == ErrorCode::OK {
+        rc = d.rc;
+    }
+    if rc == ErrorCode::OK {
+        analysis_load(db, i_db, stat1);
+    }
+    if rc == ErrorCode::OK || (db.flags & flags::NO_SCHEMA_ERROR != 0 && rc != ErrorCode::NOMEM) {
+        db.dbs[i_db].schema_loaded = true;
+        rc = ErrorCode::OK;
+    }
+    rc
+}
+
+/// `sqlite3InitOne`'s reading of the database file: its header, then the
+/// rows of `sqlite_schema` and `sqlite_stat1`.
+fn read_from_file(db: &mut Connection, d: &mut InitData) -> ErrorCode {
+    let i_db = d.i_db;
+    let mut opened = false;
+    let bt = db.dbs[i_db].bt.as_mut().expect("a b-tree");
+    if bt.txn_state() == crate::btree::trans::NONE {
+        if let Err(rc) = bt.begin_trans(0) {
+            d.err = Some(rc.errstr().as_bytes().to_vec());
+            return rc;
+        }
+        opened = true;
+    }
+    let rc = read_opened(db, d);
+    if opened {
+        let _ = db.dbs[i_db].bt.as_mut().expect("a b-tree").commit();
+    }
+    rc
+}
+
+fn read_opened(db: &mut Connection, d: &mut InitData) -> ErrorCode {
+    let i_db = d.i_db;
+    let bt = db.dbs[i_db].bt.as_ref().expect("a b-tree");
+    let mut meta = [0u32; 5];
+    for (i, m) in meta.iter_mut().enumerate() {
+        *m = bt.get_meta(i + 1);
+    }
+    if db.flags & flags::RESET_DATABASE != 0 {
+        meta = [0; 5];
+    }
+    db.dbs[i_db].schema_cookie = meta[0] as i32;
+    let enc_meta = meta[4];
+    if enc_meta != 0 {
+        if i_db == 0 && db.m_db_flags & DBFLAG_ENCODING_FIXED == 0 {
+            db.enc = match enc_meta & 3 {
+                2 => Encoding::Utf16le,
+                3 => Encoding::Utf16be,
+                _ => Encoding::Utf8,
+            };
+        } else if enc_meta & 3 != db.enc as u32 {
+            d.err = Some(
+                b"attached databases must use the same text encoding as main database".to_vec(),
+            );
+            return ErrorCode::ERROR;
+        }
+    }
+    db.dbs[i_db].schema.enc = db.enc as u8;
+    if !db.dbs[i_db].cache_size_set {
+        let mut size = (meta[2] as i32).unsigned_abs() as i32;
+        if size == 0 {
+            size = crate::connection::DEFAULT_CACHE_SIZE;
+        }
+        let dbi = &mut db.dbs[i_db];
+        dbi.cache_size = size;
+        dbi.cache_size_set = true;
+        dbi.bt.as_mut().expect("a b-tree").set_cache_size(size);
+    }
+    let mut fmt = meta[1] as u8;
+    if fmt == 0 {
+        fmt = 1;
+    }
+    db.dbs[i_db].file_format = fmt;
+    if fmt > MAX_FILE_FORMAT {
+        d.err = Some(b"unsupported file format".to_vec());
+        return ErrorCode::ERROR;
+    }
+    if i_db == 0 && meta[1] >= 4 {
+        db.flags &= !flags::LEGACY_FILE_FMT;
+    }
+    d.mx_page = db.dbs[i_db].bt.as_ref().expect("a b-tree").last_page();
+    // SELECT*FROM"db".sqlite_master ORDER BY rowid
+    let rc = exec_table_scan(db, i_db, 1, &[0, 1, 2, 3, 4], 5, |db, r| {
+        let mut it = r.into_iter();
+        let row: SchemaRow = std::array::from_fn(|_| it.next().flatten());
+        init_callback(db, d, &row)
+    });
+    finish_init(db, d, rc, read_stat1)
+}
+
+/// `SQLITE_MAX_FILE_FORMAT`
+pub const MAX_FILE_FORMAT: u8 = 4;
+
+/// `sqlite3InitOne` from the caller's rows (see [`init_one`]).
+pub fn init_one_from_rows(
+    db: &mut Connection,
+    i_db: usize,
+    src: Option<&SchemaRows>,
+) -> Result<(), (ErrorCode, Option<Vec<u8>>)> {
+    init_one(db, i_db, RowSource::Rows(src))
+}
+
 /// `sqlite3Init`: read every database's schema not read yet, main first
-/// and TEMP last.  `srcs[i]` is database `i`'s.
+/// and TEMP last, from the database files.
+pub fn init(db: &mut Connection) -> Result<(), (ErrorCode, Option<Vec<u8>>)> {
+    let commit_internal = db.m_db_flags & DBFLAG_SCHEMA_CHANGE == 0;
+    if !db.dbs[0].schema_loaded {
+        init_one(db, 0, RowSource::File)?;
+    }
+    for i in (1..db.dbs.len()).rev() {
+        if !db.dbs[i].schema_loaded {
+            init_one(db, i, RowSource::File)?;
+        }
+    }
+    if commit_internal {
+        // sqlite3CommitInternalChanges
+        db.m_db_flags &= !DBFLAG_SCHEMA_CHANGE;
+    }
+    Ok(())
+}
+
+/// `sqlite3ReadSchema`: read the schemas, unless one is being read.  An
+/// error is left in `p`.
+pub fn read_schema(p: &mut Parse) -> ErrorCode {
+    if p.db.init.busy != 0 {
+        return ErrorCode::OK;
+    }
+    match init(p.db) {
+        Ok(()) => {
+            // (No shared cache: the schema stays valid until it changes.)
+            p.db.m_db_flags |= DBFLAG_SCHEMA_KNOWN_OK;
+            ErrorCode::OK
+        }
+        Err((rc, msg)) => {
+            p.z_err_msg = msg;
+            p.rc = rc;
+            p.n_err += 1;
+            rc
+        }
+    }
+}
+
+/// `schemaIsValid`: after a compile that failed in a way an out-of-date
+/// schema could explain (`Parse::check_schema`), compare each database's
+/// schema cookie with the file's; forget a schema that is out of date
+/// (and say `SQLITE_SCHEMA` if it had been read).
+pub fn schema_is_valid(p: &mut Parse) {
+    for i in 0..p.db.dbs.len() {
+        let Some(bt) = p.db.dbs[i].bt.as_mut() else {
+            continue;
+        };
+        let mut opened = false;
+        if bt.txn_state() == crate::btree::trans::NONE {
+            match bt.begin_trans(0) {
+                Ok(_) => opened = true,
+                Err(rc) => {
+                    if rc == ErrorCode::NOMEM || rc == ErrorCode::IOERR_NOMEM {
+                        p.rc = ErrorCode::NOMEM;
+                    }
+                    return;
+                }
+            }
+        }
+        let cookie = bt.get_meta(crate::btree::meta::SCHEMA_VERSION) as i32;
+        if opened {
+            let _ = bt.commit();
+        }
+        if cookie != p.db.dbs[i].schema_cookie {
+            if p.db.dbs[i].schema_loaded {
+                p.rc = ErrorCode::SCHEMA;
+            }
+            p.db.reset_one_schema(i);
+        }
+    }
+}
+
+/// `sqlite3Init` from the caller's rows: `srcs[i]` is database `i`'s.
 pub fn init_from_rows(
     db: &mut Connection,
     srcs: &[Option<SchemaRows>],

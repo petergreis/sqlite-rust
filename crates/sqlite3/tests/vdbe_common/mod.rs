@@ -617,3 +617,12 @@ pub fn first_diff(out: &str, lines: &[&str]) {
         }
     }
 }
+
+/// A database entry as C's connection has it once the schema is read: the
+/// harnesses' databases are file format 4 (the port's `Db::new`, like C's
+/// fresh schema, says 0 until the schema is read).
+pub fn db_as_read(name: &str, bt: Option<Btree>) -> sqlite3::connection::Db {
+    let mut d = sqlite3::connection::Db::new(name, bt);
+    d.file_format = 4;
+    d
+}

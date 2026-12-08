@@ -1,6 +1,7 @@
 //! Low-level utilities shared by every layer: ports of `util.c` and the
 //! character tables in `global.c`.
 
+pub mod bstr;
 pub mod ctype;
 pub mod logest;
 pub mod num;
