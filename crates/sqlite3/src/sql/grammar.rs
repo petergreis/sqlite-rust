@@ -23,11 +23,14 @@ use crate::util::num::get_int32;
 use crate::util::strings::str_icmp;
 
 use super::ast::*;
+use super::build;
 use super::expr::*;
 use super::parse::Parse;
+use super::schema::{idxtype, TriggerStep};
 use super::select::*;
 use super::tk;
 use super::treeview::TreeView;
+use super::trigger;
 use super::window::*;
 
 /// `TF_WithoutRowid`
@@ -75,6 +78,11 @@ pub enum Minor {
     RefArg(i32, i32),
     /// `yy509`: a frame bound and its offset.
     Frame(i32, PExpr),
+    /// `yy427`: a trigger's program (`None` steps were not made: there
+    /// was an error, or the schema is not being read).
+    Steps(Vec<TriggerStep>),
+    /// A trigger step, if one was made.
+    Step(Option<TriggerStep>),
 }
 
 macro_rules! taker {
@@ -102,6 +110,8 @@ impl Minor {
     taker!(win, Win, Option<Box<Window>>);
     taker!(on_using, OnUsing, OnOrUsing);
     taker!(upsert, Upsert, Option<Box<Upsert>>);
+    taker!(steps, Steps, Vec<TriggerStep>);
+    taker!(step, Step, Option<TriggerStep>);
 
     fn tok(&self) -> Token {
         match self {
@@ -250,36 +260,111 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             5 | 6 | 7 /* transtype ::= DEFERRED|IMMEDIATE|EXCLUSIVE */
             | 328 /* range_or_rows ::= RANGE|ROWS|GROUPS */ => Minor::Int(i32::from(major(&r[0]))),
             3 | 8 | 9 | 10 | 11 | 12 /* BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE */
-            | 13 /* create_table ::= createkw temp TABLE ifnotexists nm dbnm */
-            | 19 /* create_table_args ::= LP columnlist conslist_opt RP table_option_set */
-            | 25 /* columnname ::= nm typetoken */
-            | 32 | 67 /* ccons/tcons ::= CONSTRAINT nm */
-            | 38 | 39 | 40 /* NOT NULL, PRIMARY KEY, UNIQUE */
-            | 43 | 44 /* ccons ::= defer_subclause, COLLATE ID|STRING */
-            | 66 /* tconscomma ::= COMMA */
             | 253..=257 /* PRAGMA */
-            | 260 /* cmd ::= createkw trigger_decl BEGIN trigger_cmd_list END */
-            | 270 | 271 /* trigger_cmd_list */
             | 288..=291 /* REINDEX, ANALYZE */
             | 293 /* cmd ::= alter_add carglist */
             | 295..=299 /* ALTER TABLE DROP/RENAME/ALTER COLUMN, DROP CONSTRAINT */
             | 302..=308 /* CREATE VIRTUAL TABLE */ => {
                 // Code generation and the schema: not ported yet.
-                if rule == 260 {
-                    self.p.new_trigger = false;
+                Minor::None
+            }
+            13 /* create_table ::= createkw temp TABLE ifnotexists nm dbnm */ => {
+                if self.p.init_busy() {
+                    let (t, e) = (r[1].minor.int() != 0, r[3].minor.int() != 0);
+                    build::start_table(self.p, &r[4].minor.tok(), &r[5].minor.tok(), t, false, false, e);
                 }
                 Minor::None
             }
             14 /* createkw ::= CREATE */ => {
                 self.disable_lookaside();
+                Minor::Tok(r[0].minor.tok())
+            }
+            19 /* create_table_args ::= LP columnlist conslist_opt RP table_option_set */ => {
+                if self.p.init_busy() {
+                    let (x, e, f) = (r[2].minor.tok(), r[3].minor.tok(), r[4].minor.int());
+                    build::end_table(self.p, Some(x), Some(e), f as u32, None);
+                }
                 Minor::None
+            }
+            25 /* columnname ::= nm typetoken */ => {
+                let a = r[0].minor.tok();
+                if self.p.init_busy() {
+                    build::add_column(self.p, a, r[1].minor.tok());
+                }
+                Minor::Tok(a)
+            }
+            32 | 67 /* ccons/tcons ::= CONSTRAINT nm */ => {
+                if self.p.init_busy() {
+                    self.p.constraint_name = r[1].minor.tok();
+                }
+                Minor::None
+            }
+            38 /* ccons ::= NOT NULL onconf */ => {
+                if self.p.init_busy() {
+                    build::add_not_null(self.p, r[2].minor.int() as u8);
+                }
+                Minor::None
+            }
+            39 /* ccons ::= PRIMARY KEY sortorder onconf autoinc */ => {
+                if self.p.init_busy() {
+                    let (z, rr, i) = (r[2].minor.int(), r[3].minor.int(), r[4].minor.int());
+                    build::add_primary_key(self.p, None, rr as u8, i != 0, z);
+                }
+                Minor::None
+            }
+            40 /* ccons ::= UNIQUE onconf */ => {
+                if self.p.init_busy() {
+                    let rr = r[1].minor.int() as u8;
+                    build::create_index(
+                        self.p, None, None, None, None, rr, None, None, 0, false, idxtype::UNIQUE,
+                    );
+                }
+                Minor::None
+            }
+            43 /* ccons ::= defer_subclause */ => {
+                if self.p.init_busy() {
+                    build::defer_foreign_key(self.p, r[0].minor.int());
+                }
+                Minor::None
+            }
+            44 /* ccons ::= COLLATE ID|STRING */ => {
+                if self.p.init_busy() {
+                    build::add_collate_type(self.p, &r[1].minor.tok());
+                }
+                Minor::None
+            }
+            66 /* tconscomma ::= COMMA */ => {
+                if self.p.init_busy() {
+                    self.p.constraint_name.n = 0;
+                }
+                Minor::None
+            }
+            260 /* cmd ::= createkw trigger_decl BEGIN trigger_cmd_list END */ => {
+                let steps = r[3].minor.steps();
+                if self.p.init_busy() {
+                    trigger::finish_trigger(self.p, steps);
+                } else {
+                    self.p.new_trigger = None;
+                }
+                Minor::None
+            }
+            270 /* trigger_cmd_list ::= trigger_cmd_list trigger_cmd SEMI */ => {
+                let mut l = r[0].minor.steps();
+                l.extend(r[1].minor.step());
+                Minor::Steps(l)
+            }
+            271 /* trigger_cmd_list ::= trigger_cmd SEMI */ => {
+                Minor::Steps(r[0].minor.step().into_iter().collect())
             }
             15 | 18 | 47 | 62 | 72 | 81 | 100 | 246 /* empty flags */ => Minor::Int(0),
             16 /* ifnotexists ::= IF NOT EXISTS */ => Minor::Int(1),
-            17 /* temp ::= TEMP */ => Minor::Int(i32::from(!self.p.init_busy)),
+            17 /* temp ::= TEMP */ => Minor::Int(i32::from(!self.p.init_busy())),
             20 /* create_table_args ::= AS select */ => {
                 let s = r[1].minor.select();
                 self.dump(rule, |_, tv| tv.select(s.as_deref(), false));
+                if self.p.init_busy() {
+                    build::end_table(self.p, None, None, 0, s.as_deref());
+                }
                 Minor::None
             }
             21 /* table_option_set ::= */ => Minor::Int(0),
@@ -319,39 +404,77 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             33 /* ccons ::= DEFAULT scantok term */ => {
                 let e = r[2].minor.expr();
                 self.dump(rule, |_, tv| th_expr(tv, e.as_deref()));
+                if self.p.init_busy() {
+                    let a = r[1].minor.tok();
+                    let z = a.z.unwrap_or(0);
+                    build::add_default_value(self.p, e, z, z + a.n);
+                }
                 Minor::None
             }
-            34 /* ccons ::= DEFAULT LP expr RP */ | 41 /* ccons ::= CHECK LP expr RP */
-            | 70 /* tcons ::= CHECK LP expr RP onconf */ => {
+            34 /* ccons ::= DEFAULT LP expr RP */ => {
                 let e = r[2].minor.expr();
                 self.dump(rule, |_, tv| th_expr(tv, e.as_deref()));
+                if self.p.init_busy() {
+                    let (a, z) = (r[1].minor.tok(), r[3].minor.tok());
+                    build::add_default_value(self.p, e, a.z.unwrap_or(0) + 1, z.z.unwrap_or(0));
+                }
+                Minor::None
+            }
+            41 /* ccons ::= CHECK LP expr RP */ | 70 /* tcons ::= CHECK LP expr RP onconf */ => {
+                let e = r[2].minor.expr();
+                self.dump(rule, |_, tv| th_expr(tv, e.as_deref()));
+                if self.p.init_busy() {
+                    let (a, b) = (r[1].minor.tok(), r[3].minor.tok());
+                    build::add_check_constraint(self.p, e, a.z.unwrap_or(0), b.z.unwrap_or(0));
+                }
                 Minor::None
             }
             35 /* ccons ::= DEFAULT PLUS scantok term */ => {
                 let e = r[3].minor.expr();
                 self.dump(rule, |_, tv| th_expr(tv, e.as_deref()));
+                if self.p.init_busy() {
+                    let (a, z) = (r[1].minor.tok(), r[2].minor.tok());
+                    build::add_default_value(self.p, e, a.z.unwrap_or(0), z.z.unwrap_or(0) + z.n);
+                }
                 Minor::None
             }
             36 /* ccons ::= DEFAULT MINUS scantok term */ => {
                 let e = r[3].minor.expr();
                 let e = p_expr(self.p, tk::UMINUS, e, None);
                 self.dump(rule, |_, tv| th_expr(tv, Some(&e)));
+                if self.p.init_busy() {
+                    let (a, z) = (r[1].minor.tok(), r[2].minor.tok());
+                    build::add_default_value(self.p, Some(e), a.z.unwrap_or(0), z.z.unwrap_or(0) + z.n);
+                }
                 Minor::None
             }
             37 /* ccons ::= DEFAULT scantok ID|INDEXED */ => {
-                let mut e = token_expr(self.p, tk::STRING, &r[2].minor.tok());
+                let x = r[2].minor.tok();
+                let mut e = token_expr(self.p, tk::STRING, &x);
                 id_to_true_false(&mut e);
                 self.dump(rule, |_, tv| th_expr(tv, Some(&e)));
+                if self.p.init_busy() {
+                    let z = x.z.unwrap_or(0);
+                    build::add_default_value(self.p, Some(e), z, z + x.n);
+                }
                 Minor::None
             }
             42 /* ccons ::= REFERENCES nm eidlist_opt refargs */ => {
                 let l = r[2].minor.list();
                 self.dump(rule, |_, tv| th_list(tv, l.as_deref()));
+                if self.p.init_busy() {
+                    let (t, a) = (r[1].minor.tok(), r[3].minor.int());
+                    build::create_foreign_key(self.p, None, &t, l, a);
+                }
                 Minor::None
             }
             45 /* generated ::= LP expr RP */ | 46 /* generated ::= LP expr RP ID */ => {
                 let e = r[1].minor.expr();
                 self.dump(rule, |_, tv| th_expr(tv, e.as_deref()));
+                if self.p.init_busy() {
+                    let ty = (rule == 46).then(|| r[3].minor.tok());
+                    build::add_generated(self.p, e, ty.as_ref());
+                }
                 Minor::None
             }
             48 /* autoinc ::= AUTOINCR */ => Minor::Int(1),
@@ -386,11 +509,21 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             68 /* tcons ::= PRIMARY KEY LP sortlist autoinc RP onconf */ => {
                 let l = r[3].minor.list();
                 self.dump(rule, |_, tv| th_list(tv, l.as_deref()));
+                if self.p.init_busy() {
+                    let (i, rr) = (r[4].minor.int(), r[6].minor.int());
+                    build::add_primary_key(self.p, l, rr as u8, i != 0, 0);
+                }
                 Minor::None
             }
             69 /* tcons ::= UNIQUE LP sortlist RP onconf */ => {
                 let l = r[2].minor.list();
                 self.dump(rule, |_, tv| th_list(tv, l.as_deref()));
+                if self.p.init_busy() {
+                    let rr = r[4].minor.int() as u8;
+                    build::create_index(
+                        self.p, None, None, None, l, rr, None, None, 0, false, idxtype::UNIQUE,
+                    );
+                }
                 Minor::None
             }
             71 /* tcons ::= FOREIGN KEY LP eidlist RP REFERENCES nm eidlist_opt refargs
@@ -400,6 +533,11 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_list(tv, a.as_deref());
                     th_list(tv, b.as_deref());
                 });
+                if self.p.init_busy() {
+                    let (t, f, d) = (r[6].minor.tok(), r[8].minor.int(), r[9].minor.int());
+                    build::create_foreign_key(self.p, a, &t, b, f);
+                    build::defer_foreign_key(self.p, d);
+                }
                 Minor::None
             }
             73 | 75 /* onconf ::=, orconf ::= */ => Minor::Int(i32::from(oe::DEFAULT)),
@@ -422,6 +560,11 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_list(tv, l.as_deref());
                     tv.select(s.as_deref(), false);
                 });
+                if self.p.init_busy() {
+                    let (x, y, z) = (r[0].minor.tok(), r[4].minor.tok(), r[5].minor.tok());
+                    let (t, e) = (r[1].minor.int() != 0, r[3].minor.int() != 0);
+                    build::create_view(self.p, &x, &y, &z, l, s, t, e);
+                }
                 Minor::None
             }
             84 /* cmd ::= select */ => {
@@ -1114,6 +1257,14 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_list(tv, l.as_deref());
                     th_expr(tv, w.as_deref());
                 });
+                if self.p.init_busy() {
+                    let (s, x, d, y) = (r[0].minor.tok(), r[4].minor.tok(), r[5].minor.tok(), r[7].minor.tok());
+                    let (u, ne) = (r[1].minor.int() as u8, r[3].minor.int() != 0);
+                    let src = src_list_append(self.p, None, Some(&y), None);
+                    build::create_index(
+                        self.p, Some(&x), Some(&d), src, l, u, Some(&s), w, so::ASC, ne, idxtype::APPDEF,
+                    );
+                }
                 Minor::None
             }
             240 /* uniqueflag ::= UNIQUE */ | 281 /* raisetype ::= ABORT */ => {
@@ -1142,8 +1293,8 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             261 /* trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time
                    trigger_event ON fullname foreach_clause when_clause */ => {
                 let (nm, db) = (r[3].minor.tok(), r[4].minor.tok());
-                let ev = match std::mem::take(&mut r[6].minor) {
-                    Minor::TrigEvent(_, b) => b,
+                let (op, ev) = match std::mem::take(&mut r[6].minor) {
+                    Minor::TrigEvent(a, b) => (a, b),
                     other => panic!("grammar: not a trigger event: {other:?}"),
                 };
                 let (s, w) = (r[8].minor.src(), r[10].minor.expr());
@@ -1152,8 +1303,13 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_src(tv, s.as_deref());
                     th_expr(tv, w.as_deref());
                 });
-                // sqlite3BeginTrigger (not ported yet).
-                self.p.new_trigger = true;
+                if self.p.init_busy() {
+                    let (t, ne, c) = (r[0].minor.int() != 0, r[2].minor.int() != 0, r[5].minor.int());
+                    trigger::begin_trigger(self.p, &nm, &db, c as u8, op as u8, ev, s, w, t, ne);
+                } else {
+                    // (Outside a schema read the CREATE is only parsed.)
+                    self.p.new_trigger = Some(Box::default());
+                }
                 self.p.is_create = false;
                 Minor::Tok(if db.n == 0 { nm } else { db })
             }
@@ -1194,12 +1350,17 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_src(tv, f.as_deref());
                     th_expr(tv, w.as_deref());
                 });
-                // sqlite3TriggerUpdateStep (not ported yet) makes the FROM
-                // clause a subquery, which takes a SELECT number.
+                if self.p.init_busy() {
+                    let (b, rr, e) = (r[0].minor.tok(), r[1].minor.int() as u8, r[8].minor.ptr());
+                    let st = trigger::update_step(self.p, s, f, l, w, rr, b.z.unwrap_or(0), e);
+                    return Minor::Step(st);
+                }
+                // sqlite3TriggerUpdateStep makes the FROM clause a subquery,
+                // which takes a SELECT number.
                 if self.p.n_err == 0 && f.is_some() {
                     self.p.n_select += 1;
                 }
-                Minor::None
+                Minor::Step(None)
             }
             275 /* trigger_cmd ::= scanpt insert_cmd INTO xfullname idlist_opt select upsert
                    scanpt */ => {
@@ -1211,7 +1372,11 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     tv.select(sel.as_deref(), false);
                     th_upsert(tv, up.as_deref());
                 });
-                Minor::None
+                if self.p.init_busy() {
+                    let (b, rr, z) = (r[0].minor.ptr(), r[1].minor.int() as u8, r[7].minor.ptr());
+                    return Minor::Step(trigger::insert_step(self.p, s, ids, sel, rr, up, b, z));
+                }
+                Minor::Step(None)
             }
             276 /* trigger_cmd ::= DELETE FROM xfullname tridxby where_opt scanpt */ => {
                 let (s, w) = (r[2].minor.src(), r[4].minor.expr());
@@ -1219,12 +1384,20 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_src(tv, s.as_deref());
                     th_expr(tv, w.as_deref());
                 });
-                Minor::None
+                if self.p.init_busy() {
+                    let (b, e) = (r[0].minor.tok(), r[5].minor.ptr());
+                    return Minor::Step(trigger::delete_step(self.p, s, w, b.z.unwrap_or(0), e));
+                }
+                Minor::Step(None)
             }
             277 /* trigger_cmd ::= scanpt select scanpt */ => {
                 let s = r[1].minor.select();
                 self.dump(rule, |_, tv| tv.select(s.as_deref(), false));
-                Minor::None
+                if self.p.init_busy() {
+                    let (b, e) = (r[0].minor.ptr(), r[2].minor.ptr());
+                    return Minor::Step(Some(trigger::select_step(self.p, s, b, e)));
+                }
+                Minor::Step(None)
             }
             278 /* expr ::= RAISE LP IGNORE RP */ => {
                 let mut e = p_expr(self.p, tk::RAISE, None, None);
@@ -1627,6 +1800,7 @@ impl<'p, 'a> Grammar<'p, 'a> {
 impl<'p, 'a> Driver for Grammar<'p, 'a> {
     fn token(&mut self, text: &[u8], offset: usize) -> Minor {
         self.p.last_token = Some(offset);
+        self.p.s_last_token = Token::new(offset, text.len());
         Minor::Tok(Token::new(offset, text.len()))
     }
 

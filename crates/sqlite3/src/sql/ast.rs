@@ -215,6 +215,11 @@ pub enum ExprY {
     },
     /// `y.nReg`
     NReg(i32),
+    /// `y.pTab` (`TK_COLUMN`): set by name resolution.  So far only for
+    /// columns of the table that holds the expression (CHECK constraints,
+    /// generated columns, index expressions), which code finds through
+    /// that table.
+    Tab,
 }
 
 /// An expression node (`Expr`).
@@ -339,6 +344,17 @@ pub struct ExprListItem {
     pub i_alias: u16,
     /// `u.iConstExprReg`
     pub i_const_expr_reg: i32,
+}
+
+impl ExprListItem {
+    /// A copy of everything but the expression.
+    pub fn clone_without_expr(&self) -> ExprListItem {
+        ExprListItem {
+            expr: None,
+            z_ename: self.z_ename.clone(),
+            ..*self
+        }
+    }
 }
 
 /// A list of expressions (`ExprList`).

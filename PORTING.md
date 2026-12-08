@@ -657,6 +657,10 @@ statements see the tables earlier ones made), run in order.  The steps:
 3. The schema: `Table`, `Column`, `Index`, `FKey`, `Trigger`, `Schema`;
    reading `sqlite_schema` (`prepare.c`: `sqlite3Init`,
    `sqlite3InitCallback`); `CREATE` statements made into schema objects.
+   3a ✅: the objects, and the DDL actions that build them while a schema
+   is read, from rows the caller gives (with `sqlite_stat1`).  3b: the
+   rows read from the database file, `sqlite3ReadSchema`, table lookup
+   for statements.
 4. Name resolution (`resolve.c`, `walker.c`) and function and collation
    lookup (`callback.c`).  Checked with the resolved trees.
 5. Code for expressions (`expr.c`) and simple queries (`select.c`).
@@ -673,11 +677,18 @@ statements see the tables earlier ones made), run in order.  The steps:
 | `parse.c` tables (Lemon's output for `parse.y`) | `parse/tables.rs` | ✅ | Generated (`tools/codegen/mkparser.py`): the action, lookahead, offset and default tables, the fallback table, rule sizes and left-hand sides, and the token and rule names for the trace, copied from the `parse.c` that Lemon makes, so the port parses with C's own tables. |
 | `tool/lempar.c` (the driver), `tokenize.c` (`sqlite3RunParser`) | `parse/lemon.rs` | ✅ | `Parser` with shift, reduce, fallback, the wildcard, syntax errors without recovery (as SQLite builds it), the growable stack (50 entries, then twice plus 100, up to `SQLITE_LIMIT_PARSER_DEPTH`), the overflow handler, and the trace.  The grammar's actions are an `Actions` implementation (step 2 on); `run_parser` is the token loop, on the existing `ParserTokens`. |
 | `sqliteInt.h` (the tree types and their flags), `parse.y` (the parse context's part, `%syntax_error`, `%stack_overflow`) | `sql/ast.rs`, `sql/parse.rs` | ✅ | The trees own their children (`Box`).  C's back links are left out until code that walks them arrives: `Select.pNext`, `Window.pOwner`/`ppThis`, `With.pOuter` (the parse context keeps the WITH clauses in scope as a stack).  Unions are enums (`Expr.x`, `Expr.y`, `SrcItem.u1`/`u3`/`u4`).  `Parse` has what the grammar uses so far. |
-| `parse.y` (the rule actions and helpers), `tokenize.c` (`sqlite3RunParser`'s ending) | `sql/grammar.rs`, `sql/tk.rs` | ✅ | The 348 actions, matched by rule number, with C's value semantics (a rule without an action passes on the value of its first symbol).  The actions that would hand a tree to code not yet ported (`sqlite3Select`, `sqlite3Insert`/`Update`/`DeleteFrom`, the DDL of `build.c`, `alter.c`, `attach.c`, `vacuum.c`, `pragma.c`, `trigger.c`, transactions, virtual tables) print it to `Parse::tree_trace` when that is set, and drop it.  Two things they do are kept: `sqlite3BeginTrigger` marks a trigger as open (RETURNING is refused inside one), and `sqlite3TriggerUpdateStep` takes a SELECT number for an UPDATE step's FROM clause. |
+| `parse.y` (the rule actions and helpers), `tokenize.c` (`sqlite3RunParser`'s ending) | `sql/grammar.rs`, `sql/tk.rs` | ✅ | The 348 actions, matched by rule number, with C's value semantics (a rule without an action passes on the value of its first symbol).  The actions that would hand a tree to code not yet ported (`sqlite3Select`, `sqlite3Insert`/`Update`/`DeleteFrom`, the DDL of `build.c`, `alter.c`, `attach.c`, `vacuum.c`, `pragma.c`, `trigger.c`, transactions, virtual tables) print it to `Parse::tree_trace` when that is set, and drop it.  Two things they do are kept: `sqlite3BeginTrigger` marks a trigger as open (RETURNING is refused inside one), and `sqlite3TriggerUpdateStep` takes a SELECT number for an UPDATE step's FROM clause.  While a schema is read, the CREATE TABLE, INDEX, VIEW and TRIGGER actions call `build.rs` and `trigger.rs` (step 3a). |
 | `expr.c` (the constructors), `walker.c` (for `sqlite3ExprIsConstant`) | `sql/expr.rs` | ✅ | `sqlite3Expr`, `ExprAlloc`, `PExpr`, `ExprAnd`, `ExprFunction`, `ExprAddFunctionOrderBy`, the list builders (`ExprListAppend`, `AppendVector`, `SetSortOrder`, `SetName`, `SetSpan`, `CheckLength`), `ExprAddCollateToken`, `ExprIdToTrueFalse`, heights and flags, `ExprAssignVarNumber`, `DequoteNumber`, `ExprDup`/`ExprListDup` (`Clone`, with C's flag clean-up), `ExprIsConstant` (on its own walker).  A vector assigned from a subquery (`(a, b) = (SELECT ...)`) gives each field a copy of the subquery; the first field owns it, as in C. |
 | `select.c`, `build.c`, `upsert.c`, `insert.c`, `trigger.c` (the tree builders) | `sql/select.rs` | ✅ | `sqlite3SelectNew`, `SelectOpName`, `JoinType`, the `SrcList` builders (`Append`, `Enlarge`, `AppendFromTerm`, `IndexedBy`, `FuncArgs`, `ShiftJoinType`, `AppendList`, `SrcItemAttachSubquery`), `IdListAppend`, `NameFromToken`, `CteNew`, `WithAdd`, `WithPush`, `UpsertNew`, `AddReturning`, `ExprListToValues`, `MultiValues`, and `parse.y`'s `parserDoubleLinkSelect`, `attachWithToSelect`, `parserAddExprIdListTerm`.  A multi-row VALUES is always built as a compound SELECT of one-row VALUES: C builds a constant one as a co-routine, coding its rows as they are parsed, which waits for the code generator (step 5). |
 | `window.c` (the tree builders) | `sql/window.rs` | ✅ | `sqlite3WindowAlloc`, `WindowAssemble`, `WindowChain`, `WindowAttach`, `windowFind`, `WindowOffsetExpr`. |
 | `callback.c` (`sqlite3FindFunction`, without creating) | `sql/expr.rs`, `sql/builtins.rs` | (stand-in) | `sqlite3ExprIsConstant` asks whether a function is a deterministic scalar.  Until the function registry is ported (step 4 and Phase 7), a table of C's built-in functions (generated by `tools/codegen/mkbuiltins.c`: name, argument count, encoding, constant or not) and C's `matchQuality` answer it. |
+| `build.c` (CREATE TABLE, INDEX and VIEW; name lookups) | `sql/build.rs` | 3a ✅ | `sqlite3StartTable`, `AddColumn`, `AddNotNull`, `AddDefaultValue`, `AddPrimaryKey`, `AddCheckConstraint`, `AddCollateType`, `AddGenerated`, `ColumnSetExpr`, `CreateForeignKey`, `DeferForeignKey`, `EndTable` (STRICT, WITHOUT ROWID with `convertToWithoutRowidTable`, CHECK and generated-column resolution, `markExprListImmutable`, the width estimates), `CreateIndex` (automatic names, the key suffix, merging a repeated constraint, `invalid rootpage`, REPLACE indexes last), `CreateView`, `DefaultRowEst`, `FindTable` (with the schema-table aliases), `FindIndex`, `FindDbName`, `TwoPartName`, `CheckObjectName`, `LocateTableItem`, and `sqlite3FkDelete`'s unlinking of a table never added.  They run while a schema is read (`db->init.busy`); otherwise the CREATE is only parsed, until the code generator writes the row and the b-trees (step 8).  Collations are not looked up while a schema is read (C accepts any name then); otherwise BINARY, NOCASE and RTRIM until `callback.c` (step 4).  `__hidden__` columns are not hidden: that needs `SQLITE_ENABLE_HIDDEN_COLUMNS`, which the default build does not set. |
+| `trigger.c` (CREATE TRIGGER) | `sql/trigger.rs` | 3a ✅ | `sqlite3BeginTrigger` (orphan triggers in TEMP, the INSTEAD OF and view checks), `FinishTrigger` (the step limit, the fixer, linking to the table), the step builders (`triggerStepAllocate`, `TriggerSelectStep`, `InsertStep`, `UpdateStep` with its FROM clause made a subquery, `DeleteStep`) and `triggerSpanDup`. |
+| `attach.c` (`DbFixer`) | `sql/attach.rs` | 3a ✅ | `sqlite3FixInit`, `FixSrcList`, `FixSelect`, `FixExpr`, `FixTriggerStep`; ATTACH and DETACH themselves come with step 8. |
+| `resolve.c` (`sqlite3ResolveSelfReference`), `walker.c` | `sql/resolve.rs`, `sql/walker.rs` | 3a ✅ | Name resolution against one table, as CHECK constraints, generated columns, index expressions and partial-index WHERE clauses need it (with C's messages for what each forbids: subqueries, parameters, non-deterministic functions, ...).  The walker is C's, with `Wrc` for `WRC_Continue`/`Prune`/`Abort`.  The rest of `resolve.c` is step 4. |
+| `analyze.c` (`sqlite3AnalysisLoad`) | `sql/analyze.rs` | 3a ✅ | `analysisLoader` and `decodeIntArray` (with `unordered`, `sz=` and `noskipscan`), the PRIMARY KEY of a WITHOUT ROWID table named like the table, defaults for indexes without statistics.  ANALYZE itself is step 8. |
+| `prepare.c` (`sqlite3InitCallback`, `sqlite3InitOne`, `sqlite3Init`), `build.c` (`sqlite3ResetOneSchema`) | `sql/prepare.rs` | 3a ✅ | The schema table's own row, then each row of `sqlite_schema`: the root-page checks, CREATE statements parsed with `db->init` set, the root page of automatic indexes, `corruptSchema`'s messages (the first one is kept), `too many schema objects`, and the TEMP schema forgotten with the failing one.  The rows come from the caller (`SchemaRows`) until step 3b reads them from the file. |
+| (none: a picture of the schema for the tests) | `sql/schema_dump.rs` | 3a ✅ | Printed the same way by `tools/golden/schema_golden.c` from C's structures. |
 | `treeview.c` | `sql/treeview.rs` | ✅ | `TreeView` with C's push/pop state (including the 100-level cap and the 999-byte line buffer), and the views of `Expr`, `ExprList`, `IdList`, `SrcList` (with `%!S`), `Select`, `With`, `Window`, `Upsert`, and the INSERT, UPDATE and DELETE summaries.  Pointers print as 0, as C's do with `sqlite3TreeTrace` bit `0x100000`.  The views of objects not ported yet (window functions after resolution, triggers, column lists) come with them. |
 
 Checks for step 1:
@@ -735,6 +746,37 @@ Checks for step 2:
   printed on its own); and NOT INDEXED moved into a parenthesized term
   is not shown by `treeview.c` (it is checked with the programs in step
   5).
+
+Checks for step 3a:
+
+* `golden_schema` (`tools/golden/schema_golden.c`, 3,908 schema reads):
+  the remaining third of the test scripts (every third, from the third)
+  plus `tools/golden/schema_extra.sql` (schemas of every shape, and
+  `sqlite_schema` and `sqlite_stat1` rows damaged with `writable_schema`:
+  bad and duplicate root pages, orphan indexes, rows whose type or name
+  does not match their SQL, trailing text, qualified names, every error a
+  CREATE statement can raise while a schema is read).  After each
+  statement that changes what a schema is read from, C forgets every
+  schema and reads them again, and records the rows read, the result and
+  a hash of a picture of what it built (every field of every table,
+  column, index, foreign key and trigger, the four hash tables in their
+  iteration order, and every expression and SELECT through `treeview.c`).
+  The port reads the same rows and must give the same result, message and
+  picture.  173 of the reads fail (malformed schemas); 5 are skipped
+  (virtual tables, Phase 8).  Everything matches.  The harness builds the
+  amalgamation patched by `tree_patch.py` and `schema_patch.py` (see
+  Upstream bugs found).
+* It found a bug in the port's step 2 code: `sqlite3ResolveExprNames`
+  treated the depth check's "fine" as an error (no name was resolved).
+* Planted bugs: 46 of 52 caught.  Of the 6 survivors, 3 are equivalent (a
+  `Vec` capacity; the trimming of a CHECK constraint's text when it would
+  be empty, which the grammar never allows; TEMP's schema forgotten when
+  a later database fails, though TEMP is always read last); `EP_Skip` on
+  a DEFAULT's SPAN is not shown by `treeview.c` (it is checked with the
+  programs in step 5); file formats below 4 (no ASC/DESC in indexes)
+  cannot be made any more (`PRAGMA legacy_file_format` is gone); and the
+  "main" alias of `sqlite3FindDbName` is not reached while a schema is
+  read.
 
 ### Phase 7: SQL functions and public API
 
@@ -968,6 +1010,16 @@ if a fix no longer applies, which flags when upstream has changed the code.
    was (`vdbe_api.rs`, `failed_explain_keeps_the_statement_as_it_was`).
    The C harness avoids the call while interrupted; the report for
    upstream is still to be written.
+
+3. **`treeview.c`: reads past the end of a reduced expression.**  The
+   tree viewer (debug builds only) tests `pExpr->pAggInfo` on every
+   expression, but the copies that `sqlite3ExprDup` makes with
+   `EXPRDUP_REDUCE` (DEFAULT clauses, views, triggers) are allocated
+   without that field, so it reads past the allocation and prints
+   `agg-column[...]` at random.  Found when the schema harness's output
+   changed from run to run.  **Status:** the port's viewer has no such
+   read; `tools/golden/schema_patch.py` makes C's look only at
+   expressions that have the field.  Debug-only, so a minor report.
 
 ## Open decisions
 

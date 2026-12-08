@@ -5,10 +5,8 @@
 ** The parser folds "x IN (f(1))" into "x = +f(1)" only when f is constant
 ** (sqlite3ExprIsConstant asks sqlite3FindFunction).  Until the port has its
 ** own function registry (func.c and friends), this table stands in for the
-** built-in part of it: every built-in function, its argument count and
-** preferred encoding, whether it is a scalar function with
-** SQLITE_FUNC_CONSTANT or SQLITE_FUNC_SLOCHNG, and whether it has an xSFunc
-** (sqlite3FindFunction returns only those).
+** built-in part of it: every built-in function, its argument count, its
+** flags (funcFlags), and which of xSFunc, xFinalize and xValue it has.
 **
 ** Build against the amalgamation of the same version and default options:
 **   gcc -I$AMAL mkbuiltins.c -o mkbuiltins -lm -lpthread
@@ -17,13 +15,13 @@
 #include "sqlite3.c"
 #include <stdio.h>
 
-typedef struct Row { const char *z; int nArg; int enc; int bConst; int bFunc; } Row;
+typedef struct Row { const char *z; int nArg; unsigned flags; int bFunc; int bFinal; int bValue; } Row;
 static int cmp(const void *a, const void *b){
   const Row *x = a, *y = b;
   int c = strcmp(x->z, y->z);
   if( c ) return c;
   if( x->nArg!=y->nArg ) return x->nArg - y->nArg;
-  return x->enc - y->enc;
+  return (int)(x->flags & 3) - (int)(y->flags & 3);
 }
 
 int main(void){
@@ -36,10 +34,10 @@ int main(void){
       for(q=p; q; q=q->pNext){
         a[n].z = q->zName;
         a[n].nArg = q->nArg;
-        a[n].enc = q->funcFlags & SQLITE_FUNC_ENCMASK;
-        a[n].bConst = q->xFinalize==0
-            && (q->funcFlags & (SQLITE_FUNC_CONSTANT|SQLITE_FUNC_SLOCHNG))!=0;
+        a[n].flags = q->funcFlags;
         a[n].bFunc = q->xSFunc!=0;
+        a[n].bFinal = q->xFinalize!=0;
+        a[n].bValue = q->xValue!=0;
         n++;
       }
     }
@@ -57,28 +55,32 @@ int main(void){
          "    pub name: &'static str,\n"
          "    /// `nArg`: -1 for any number; below -2, at least `-2 - n_arg`.\n"
          "    pub n_arg: i16,\n"
-         "    /// `funcFlags & SQLITE_FUNC_ENCMASK`\n"
-         "    pub enc: u8,\n"
-         "    /// A scalar with `SQLITE_FUNC_CONSTANT` or `SQLITE_FUNC_SLOCHNG`.\n"
-         "    pub constant: bool,\n"
+         "    /// `funcFlags` (`SQLITE_FUNC_*`; the low two bits are the encoding)\n"
+         "    pub flags: u32,\n"
          "    /// Has an `xSFunc` (a step or scalar function).\n"
          "    pub has_func: bool,\n"
+         "    /// Has an `xFinalize`: an aggregate.\n"
+         "    pub is_agg: bool,\n"
+         "    /// Has an `xValue`: usable as a window function.\n"
+         "    pub has_value: bool,\n"
          "}\n\n");
-  printf("const fn b(name: &'static str, n_arg: i16, enc: u8, constant: bool, has_func: bool) -> Builtin {\n"
+  printf("const fn b(name: &'static str, n_arg: i16, flags: u32, x: u8) -> Builtin {\n"
          "    Builtin {\n"
          "        name,\n"
          "        n_arg,\n"
-         "        enc,\n"
-         "        constant,\n"
-         "        has_func,\n"
+         "        flags,\n"
+         "        has_func: x & 1 != 0,\n"
+         "        is_agg: x & 2 != 0,\n"
+         "        has_value: x & 4 != 0,\n"
          "    }\n"
          "}\n\n");
-  printf("/// Every built-in function, sorted by name.\n"
+  printf("/// Every built-in function, sorted by name (the last argument of `b`: 1\n"
+         "/// for `xSFunc`, 2 for `xFinalize`, 4 for `xValue`).\n"
          "pub const BUILTINS: &[Builtin] = &[\n");
   for(i=0; i<n; i++){
-    printf("    b(\"%s\", %d, %d, %s, %s),\n",
-           a[i].z, a[i].nArg, a[i].enc, a[i].bConst ? "true" : "false",
-           a[i].bFunc ? "true" : "false");
+    printf("    b(\"%s\", %d, 0x%x, %d),\n",
+           a[i].z, a[i].nArg, a[i].flags,
+           (a[i].bFunc ? 1 : 0) | (a[i].bFinal ? 2 : 0) | (a[i].bValue ? 4 : 0));
   }
   printf("];\n");
   return 0;

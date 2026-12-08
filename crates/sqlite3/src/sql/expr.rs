@@ -9,6 +9,7 @@ use crate::util::strings::{dequote, str_icmp};
 use super::ast::*;
 use super::parse::Parse;
 use super::tk;
+use super::walker::{walk_expr_list, walk_expr_nn, Walker, Wrc};
 
 /// A boxed expression, as the builders pass them around (`Expr*`).
 pub type PExpr = Option<Box<Expr>>;
@@ -255,41 +256,215 @@ pub fn vector_size(e: &Expr) -> usize {
 /// `sqlite3ExprDup` with no flags: a deep copy, with the copies marked as
 /// full-size, non-static nodes and their debug flags cleared.
 pub fn expr_dup(e: &Expr) -> Box<Expr> {
-    let mut n = Box::new(e.clone());
-    fix_dup(&mut n);
+    Box::new(dup_node(e, false, false))
+}
+
+/// `sqlite3ExprDup`: a deep copy; with `reduce` (`EXPRDUP_REDUCE`), the
+/// copies are made as small as C makes them: a node without children
+/// keeps only its token (`EP_TokenOnly`), others lose the fields from
+/// `iTable` on (`EP_Reduced`), unless `EP_FullSize`; the nodes below the
+/// top one share its allocation (`EP_Static`); every copy is marked
+/// immutable.
+pub fn expr_dup_flags(e: Option<&Expr>, reduce: bool) -> PExpr {
+    e.map(|e| Box::new(dup_node(e, reduce, false)))
+}
+
+/// `exprDup`
+fn dup_node(p: &Expr, reduce: bool, in_buf: bool) -> Expr {
+    let size = if !reduce || p.has(ep::FULL_SIZE) {
+        0
+    } else if p.left.is_some() || !matches!(p.x, ExprX::None) {
+        ep::REDUCED
+    } else {
+        ep::TOKEN_ONLY
+    };
+    let mut n = Expr {
+        left: None,
+        right: None,
+        x: ExprX::None,
+        y: ExprY::None,
+        ..Expr::new(p.op)
+    };
+    n.aff_expr = p.aff_expr;
+    n.op2 = p.op2;
+    n.flags = p.flags;
+    n.token = p.token.clone();
+    n.i_value = p.i_value;
+    if size != ep::TOKEN_ONLY {
+        n.n_height = p.n_height;
+    } else {
+        n.n_height = 0;
+    }
+    if size == 0 {
+        n.i_table = p.i_table;
+        n.i_column = p.i_column;
+        n.i_agg = p.i_agg;
+        n.w = p.w;
+        n.y = p.y.clone();
+    } else {
+        // (Not in the reduced node at all.)
+        n.i_agg = 0;
+    }
+    n.flags &= !(ep::REDUCED | ep::TOKEN_ONLY | ep::STATIC);
+    n.flags |= size;
+    if in_buf {
+        n.flags |= ep::STATIC;
+    }
+    n.vva_flags = if reduce { ep::VVA_IMMUTABLE } else { 0 };
+    if (p.flags | n.flags) & (ep::TOKEN_ONLY | ep::LEAF) == 0 {
+        n.x = match &p.x {
+            ExprX::Select(s) => ExprX::Select(select_dup(s, reduce)),
+            ExprX::List(l) => ExprX::List(list_dup_flags(l, reduce && p.op != tk::ORDER)),
+            ExprX::None => ExprX::None,
+        };
+        if p.has(ep::WIN_FUNC) {
+            if let ExprY::Win(w) = &p.y {
+                n.y = ExprY::Win(window_dup(w));
+            }
+        }
+        n.left = if p.op == tk::SELECT_COLUMN {
+            p.left.clone()
+        } else {
+            p.left
+                .as_deref()
+                .map(|l| Box::new(dup_node(l, reduce, reduce)))
+        };
+        n.right = p
+            .right
+            .as_deref()
+            .map(|r| Box::new(dup_node(r, reduce, reduce)));
+    }
     n
 }
 
-fn fix_dup(e: &mut Expr) {
-    e.flags &= !(ep::REDUCED | ep::TOKEN_ONLY | ep::STATIC);
-    e.vva_flags = 0;
-    if e.flags & (ep::TOKEN_ONLY | ep::LEAF) != 0 {
-        return;
-    }
-    if let Some(l) = &mut e.left {
-        if e.op != tk::SELECT_COLUMN {
-            fix_dup(l);
-        }
-    }
-    if let Some(r) = &mut e.right {
-        fix_dup(r);
-    }
-    if let ExprX::List(l) = &mut e.x {
-        for it in &mut l.a {
-            if let Some(x) = &mut it.expr {
-                fix_dup(x);
+/// `sqlite3ExprListDup` with no flags.
+pub fn list_dup(l: &ExprList) -> Box<ExprList> {
+    list_dup_flags(l, false)
+}
+
+/// `sqlite3ExprListDup`.  The fields of a vector assigned from a subquery
+/// take their subquery from the copy of the first field, as in C.
+pub fn list_dup_flags(l: &ExprList, reduce: bool) -> Box<ExprList> {
+    let mut n = Box::new(ExprList {
+        a: Vec::with_capacity(l.a.len()),
+    });
+    let mut prior_new: Option<Box<Expr>> = None;
+    for it in &l.a {
+        let mut e = expr_dup_flags(it.expr.as_deref(), reduce);
+        if let Some(ne) = e.as_mut().filter(|x| x.op == tk::SELECT_COLUMN) {
+            if ne.right.is_some() {
+                prior_new = ne.right.clone();
+                ne.left = ne.right.clone();
+            } else {
+                if prior_new.is_none() {
+                    prior_new = it
+                        .expr
+                        .as_ref()
+                        .and_then(|o| o.left.as_deref())
+                        .map(|x| Box::new(dup_node(x, reduce, false)));
+                    ne.right = prior_new.clone();
+                }
+                ne.left = prior_new.clone();
             }
         }
+        n.a.push(ExprListItem {
+            expr: e,
+            ..it.clone_without_expr()
+        });
     }
-    if let ExprY::Win(w) = &mut e.y {
-        for x in [&mut w.filter, &mut w.start, &mut w.end]
-            .into_iter()
-            .flatten()
-        {
-            fix_dup(x);
+    n
+}
+
+/// `sqlite3WindowDup`
+pub fn window_dup(w: &Window) -> Box<Window> {
+    Box::new(Window {
+        z_name: w.z_name.clone(),
+        z_base: w.z_base.clone(),
+        filter: expr_dup_flags(w.filter.as_deref(), false),
+        partition: w.partition.as_deref().map(list_dup),
+        order_by: w.order_by.as_deref().map(list_dup),
+        e_frm_type: w.e_frm_type,
+        e_end: w.e_end,
+        e_start: w.e_start,
+        e_exclude: w.e_exclude,
+        b_expr_args: w.b_expr_args,
+        start: expr_dup_flags(w.start.as_deref(), false),
+        end: expr_dup_flags(w.end.as_deref(), false),
+        b_implicit_frame: w.b_implicit_frame,
+        ..Default::default()
+    })
+}
+
+/// `sqlite3WindowListDup`
+pub fn window_list_dup(w: Option<&Window>) -> Option<Box<Window>> {
+    let w = w?;
+    let mut n = window_dup(w);
+    n.next_win = window_list_dup(w.next_win.as_deref());
+    Some(n)
+}
+
+/// `sqlite3SrcListDup`
+pub fn src_list_dup(s: &SrcList, reduce: bool) -> Box<SrcList> {
+    let mut n = Box::new(SrcList {
+        a: Vec::with_capacity(s.a.len()),
+        n_alloc: s.a.len() as u32,
+    });
+    for it in &s.a {
+        let mut ni = it.clone();
+        if let SrcU4::Subq(sq) = &it.u4 {
+            let mut q = sq.clone();
+            q.select = select_dup(&sq.select, reduce);
+            ni.u4 = SrcU4::Subq(q);
         }
-        w.next_win = None;
+        if let SrcU1::FuncArg(Some(a)) = &it.u1 {
+            ni.u1 = SrcU1::FuncArg(Some(list_dup_flags(a, reduce)));
+        }
+        if let OnOrUsing::On(e) = &it.u3 {
+            ni.u3 = OnOrUsing::On(Box::new(dup_node(e, reduce, false)));
+        }
+        n.a.push(ni);
     }
+    n
+}
+
+/// `sqlite3WithDup`
+pub fn with_dup(w: &With) -> Box<With> {
+    Box::new(With {
+        a: w.a
+            .iter()
+            .map(|c| Cte {
+                z_name: c.z_name.clone(),
+                cols: c.cols.as_deref().map(list_dup),
+                select: c.select.as_deref().map(|s| select_dup(s, false)),
+                z_cte_err: None,
+                e_m10d: c.e_m10d,
+            })
+            .collect(),
+        b_view: false,
+    })
+}
+
+/// `sqlite3SelectDup`
+pub fn select_dup(s: &Select, reduce: bool) -> Box<Select> {
+    Box::new(Select {
+        op: s.op,
+        n_select_row: s.n_select_row,
+        sel_flags: s.sel_flags,
+        i_limit: 0,
+        i_offset: 0,
+        sel_id: s.sel_id,
+        e_list: s.e_list.as_deref().map(|l| list_dup_flags(l, reduce)),
+        src: s.src.as_deref().map(|x| src_list_dup(x, reduce)),
+        where_: expr_dup_flags(s.where_.as_deref(), reduce),
+        group_by: s.group_by.as_deref().map(|l| list_dup_flags(l, reduce)),
+        having: expr_dup_flags(s.having.as_deref(), reduce),
+        order_by: s.order_by.as_deref().map(|l| list_dup_flags(l, reduce)),
+        prior: s.prior.as_deref().map(|p| select_dup(p, reduce)),
+        limit: expr_dup_flags(s.limit.as_deref(), reduce),
+        with: s.with.as_deref().map(with_dup),
+        win: None,
+        win_defn: window_list_dup(s.win_defn.as_deref()),
+    })
 }
 
 /// `sqlite3ExprForVectorField`: field `i_field` of the `n_field`-column
@@ -628,23 +803,123 @@ pub fn p_expr_is(p: &mut Parse, op: u8, left: Box<Expr>, right: Box<Expr>) -> Bo
     p_expr(p, op, Some(left), Some(right))
 }
 
-/// `sqlite3ExprListDup` with no flags.
-pub fn list_dup(l: &ExprList) -> Box<ExprList> {
-    let mut n = Box::new(l.clone());
-    for it in &mut n.a {
-        if let Some(e) = &mut it.expr {
-            fix_dup(e);
-        }
-    }
-    n
+/// `SQLITE_FUNC_*` flags of [`super::builtins::Builtin::flags`].
+pub mod func {
+    #![allow(missing_docs)]
+    pub const ENCMASK: u32 = 0x0003;
+    pub const UNLIKELY: u32 = 0x0400;
+    pub const CONSTANT: u32 = 0x0800;
+    pub const MINMAX: u32 = 0x1000;
+    pub const SLOCHNG: u32 = 0x2000;
+    pub const WINDOW: u32 = 0x0001_0000;
+    pub const INTERNAL: u32 = 0x0004_0000;
+    pub const DIRECT: u32 = 0x0008_0000;
+    /// `SQLITE_SUBTYPE`
+    pub const SUBTYPE: u32 = 0x0010_0000;
+    pub const UNSAFE: u32 = 0x0020_0000;
+    pub const INLINE: u32 = 0x0040_0000;
+    pub const BUILTIN: u32 = 0x0080_0000;
+    pub const ANYORDER: u32 = 0x0800_0000;
 }
 
-/// What the constant-expression walker does next (`WRC_*`).
-#[derive(PartialEq, Eq)]
-enum Wrc {
-    Continue,
-    Prune,
-    Abort,
+/// `exprIsConst`: the constant-expression walker, with C's `eCode`.
+struct ConstWalker<'p, 'a> {
+    p: Option<&'p Parse<'a>>,
+    code: i32,
+}
+
+impl Walker for ConstWalker<'_, '_> {
+    /// `exprNodeIsConstant`
+    fn expr(&mut self, e: &mut Expr) -> Wrc {
+        if self.code == 2 && e.has(ep::OUTER_ON) {
+            self.code = 0;
+            return Wrc::Abort;
+        }
+        let abort = |w: &mut Self| {
+            w.code = 0;
+            Wrc::Abort
+        };
+        match e.op {
+            tk::FUNCTION => {
+                if e.has(ep::WIN_FUNC) {
+                    abort(self)
+                } else if self.code == 4 || self.code == 5 {
+                    // Functions in a CREATE statement are constant (they
+                    // run when the row is written).
+                    if self.code == 5 {
+                        e.flags |= ep::FROM_DDL;
+                    }
+                    Wrc::Continue
+                } else if e.has(ep::CONST_FUNC) {
+                    Wrc::Continue
+                } else if let Some(p) = self.p {
+                    self.constant_function(p, e)
+                } else {
+                    abort(self)
+                }
+            }
+            tk::ID | tk::COLUMN | tk::AGG_FUNCTION | tk::AGG_COLUMN => {
+                if e.op == tk::ID && id_to_true_false(e) {
+                    return Wrc::Prune;
+                }
+                if e.has(ep::FIXED_COL) && self.code != 2 {
+                    return Wrc::Continue;
+                }
+                abort(self)
+            }
+            tk::IF_NULL_ROW | tk::REGISTER | tk::DOT | tk::RAISE => abort(self),
+            tk::IS | tk::ISNOT if self.code == 6 => abort(self),
+            tk::VARIABLE => {
+                if self.code == 5 {
+                    // A parameter in a CREATE statement from an old schema
+                    // is NULL.
+                    e.op = tk::NULL;
+                    Wrc::Continue
+                } else if self.code == 4 {
+                    abort(self)
+                } else {
+                    Wrc::Continue
+                }
+            }
+            _ => Wrc::Continue,
+        }
+    }
+
+    /// `sqlite3SelectWalkFail`: a subquery is never constant.
+    fn select(&mut self, _s: &mut Select) -> Option<Wrc> {
+        self.code = 0;
+        Some(Wrc::Abort)
+    }
+}
+
+impl ConstWalker<'_, '_> {
+    /// `exprNodeIsConstantFunction`: a function is constant if its
+    /// arguments are and it is a deterministic (or slowly changing) scalar.
+    fn constant_function(&mut self, p: &Parse, e: &mut Expr) -> Wrc {
+        let mut n = 0;
+        if let ExprX::List(l) = &mut e.x {
+            n = l.a.len();
+            walk_expr_list(self, Some(l));
+            if self.code == 0 {
+                return Wrc::Abort;
+            }
+        }
+        let name = e.token.as_deref().unwrap_or_default();
+        match find_function(name, n as i32, p.db.enc as u8) {
+            Some(f) if !f.is_agg && f.flags & (func::CONSTANT | func::SLOCHNG) != 0 => Wrc::Prune,
+            _ => {
+                self.code = 0;
+                Wrc::Abort
+            }
+        }
+    }
+}
+
+/// `exprIsConst`
+fn expr_is_const(p: Option<&Parse>, e: &mut Expr, code: i32) -> bool {
+    let mut w = ConstWalker { p, code };
+    walk_expr_nn(&mut w, e);
+    w.code != 0
 }
 
 /// `sqlite3ExprIsConstant`: whether `e` is constant (no columns,
@@ -652,121 +927,26 @@ enum Wrc {
 /// parse context, every function counts as non-constant.  As in C, an
 /// identifier TRUE or FALSE becomes the boolean on the way.
 pub fn is_constant(p: Option<&Parse>, e: &mut Expr) -> bool {
-    walk_const(p, e) != Wrc::Abort
+    expr_is_const(p, e, 1)
 }
 
-/// `sqlite3WalkExpr` with `exprNodeIsConstant` (`eCode` 1).
-fn walk_const(p: Option<&Parse>, mut e: &mut Expr) -> Wrc {
-    loop {
-        match node_is_constant(p, e) {
-            Wrc::Abort => return Wrc::Abort,
-            Wrc::Prune => return Wrc::Continue,
-            Wrc::Continue => {}
-        }
-        if e.has(ep::TOKEN_ONLY | ep::LEAF) {
-            return Wrc::Continue;
-        }
-        if let Some(l) = &mut e.left {
-            if walk_const(p, l) == Wrc::Abort {
-                return Wrc::Abort;
-            }
-        }
-        if e.right.is_some() {
-            e = e.right.as_deref_mut().expect("a right operand");
-            continue;
-        }
-        match &mut e.x {
-            // sqlite3SelectWalkFail: a subquery is never constant.
-            ExprX::Select(_) => return Wrc::Abort,
-            ExprX::List(l) => {
-                if walk_const_list(p, l) == Wrc::Abort {
-                    return Wrc::Abort;
-                }
-            }
-            ExprX::None => {}
-        }
-        if e.has(ep::WIN_FUNC) {
-            if let ExprY::Win(w) = &mut e.y {
-                for l in [&mut w.order_by, &mut w.partition].into_iter().flatten() {
-                    if walk_const_list(p, l) == Wrc::Abort {
-                        return Wrc::Abort;
-                    }
-                }
-                for x in [&mut w.filter, &mut w.start, &mut w.end]
-                    .into_iter()
-                    .flatten()
-                {
-                    if walk_const(p, x) == Wrc::Abort {
-                        return Wrc::Abort;
-                    }
-                }
-            }
-        }
-        return Wrc::Continue;
-    }
-}
-
-fn walk_const_list(p: Option<&Parse>, l: &mut ExprList) -> Wrc {
-    for it in &mut l.a {
-        if let Some(x) = &mut it.expr {
-            if walk_const(p, x) == Wrc::Abort {
-                return Wrc::Abort;
-            }
-        }
-    }
-    Wrc::Continue
-}
-
-/// `exprNodeIsConstant` (`eCode` 1).
-fn node_is_constant(p: Option<&Parse>, e: &mut Expr) -> Wrc {
-    if e.op == tk::ID && id_to_true_false(e) {
-        return Wrc::Prune;
-    }
-    match e.op {
-        tk::FUNCTION => {
-            if e.has(ep::WIN_FUNC) {
-                Wrc::Abort
-            } else if e.has(ep::CONST_FUNC) {
-                Wrc::Continue
-            } else if let Some(p) = p {
-                node_is_constant_function(p, e)
-            } else {
-                Wrc::Abort
-            }
-        }
-        tk::ID | tk::COLUMN | tk::AGG_FUNCTION | tk::AGG_COLUMN => {
-            if e.has(ep::FIXED_COL) {
-                Wrc::Continue
-            } else {
-                Wrc::Abort
-            }
-        }
-        tk::IF_NULL_ROW | tk::REGISTER | tk::DOT | tk::RAISE => Wrc::Abort,
-        _ => Wrc::Continue,
-    }
-}
-
-/// `exprNodeIsConstantFunction`: a function is constant if its arguments
-/// are and it is a deterministic (or slowly changing) scalar.
-fn node_is_constant_function(p: &Parse, e: &mut Expr) -> Wrc {
-    let mut n = 0;
-    if let ExprX::List(l) = &mut e.x {
-        n = l.a.len();
-        if walk_const_list(Some(p), l) == Wrc::Abort {
-            return Wrc::Abort;
-        }
-    }
-    let name = e.token.as_deref().unwrap_or_default();
-    match find_builtin(name, n as i32, p.db.enc as u8) {
-        Some(f) if f.has_func && f.constant => Wrc::Prune,
-        _ => Wrc::Abort,
-    }
+/// `sqlite3ExprIsConstantOrFunction`: like [`is_constant`], but any
+/// function counts as constant (a column DEFAULT).  With `is_init` (the
+/// schema of a database other than TEMP is being read), a parameter
+/// becomes NULL and functions are marked `EP_FromDDL`; otherwise a
+/// parameter is not constant.
+pub fn is_constant_or_function(e: &mut Expr, is_init: bool) -> bool {
+    expr_is_const(None, e, 4 + i32::from(is_init))
 }
 
 /// `sqlite3FindFunction` (without creating), over the built-in functions
-/// only: the best match for `name` with `n_arg` arguments, if it has an
-/// `xSFunc`.
-pub fn find_builtin(name: &[u8], n_arg: i32, enc: u8) -> Option<&'static super::builtins::Builtin> {
+/// only: the best match for `name` with `n_arg` arguments (-2: any number,
+/// preferring one that is not an aggregate), if it has an `xSFunc`.
+pub fn find_function(
+    name: &[u8],
+    n_arg: i32,
+    enc: u8,
+) -> Option<&'static super::builtins::Builtin> {
     let mut best = None;
     let mut best_score = 0;
     for f in super::builtins::BUILTINS {
@@ -785,6 +965,7 @@ pub fn find_builtin(name: &[u8], n_arg: i32, enc: u8) -> Option<&'static super::
 /// `matchQuality`
 fn match_quality(f: &super::builtins::Builtin, n_arg: i32, enc: u8) -> i32 {
     let fa = i32::from(f.n_arg);
+    let fenc = (f.flags & func::ENCMASK) as u8;
     if fa != n_arg {
         if n_arg == -2 {
             return if f.has_func { 6 } else { 0 };
@@ -797,9 +978,9 @@ fn match_quality(f: &super::builtins::Builtin, n_arg: i32, enc: u8) -> i32 {
         }
     }
     let mut m = if fa == n_arg { 4 } else { 1 };
-    if enc == f.enc {
+    if enc == fenc {
         m += 2;
-    } else if enc & f.enc & 2 != 0 {
+    } else if enc & fenc & 2 != 0 {
         m += 1;
     }
     m

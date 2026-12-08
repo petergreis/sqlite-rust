@@ -7,14 +7,23 @@
 //! functions of `build.c`, ...) receive the trees through
 //! [`parse::Parse::tree_trace`] and drop them.
 
+pub mod analyze;
 pub mod ast;
+pub mod attach;
+pub mod build;
 pub mod builtins;
 pub mod expr;
 pub mod grammar;
 pub mod parse;
+pub mod prepare;
+pub mod resolve;
+pub mod schema;
+pub mod schema_dump;
 pub mod select;
 pub mod tk;
 pub mod treeview;
+pub mod trigger;
+pub mod walker;
 pub mod window;
 
 pub use grammar::run_parser;

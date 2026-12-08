@@ -364,7 +364,7 @@ pub fn upsert_new(
 
 /// `sqlite3AddReturning`: the RETURNING clause.
 pub fn add_returning(p: &mut Parse, list: Option<Box<ExprList>>) {
-    if p.new_trigger {
+    if p.new_trigger.is_some() {
         p.error_msg("cannot use RETURNING in a trigger");
     }
     p.b_returning = true;
@@ -430,7 +430,7 @@ pub fn add_expr_id_list_term(
     sort_order: i32,
 ) -> Box<ExprList> {
     let mut l = list_append(prior, None);
-    if (has_collate || sort_order != so::UNDEFINED) && !p.init_busy {
+    if (has_collate || sort_order != so::UNDEFINED) && !p.init_busy() {
         let name = String::from_utf8_lossy(p.text(id)).into_owned();
         p.error_msg(format!("syntax error after column name \"{name}\""));
     }

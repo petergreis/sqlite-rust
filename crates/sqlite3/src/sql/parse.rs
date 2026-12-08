@@ -6,6 +6,7 @@ use crate::error::ErrorCode;
 use crate::util::vlist::VList;
 
 use super::ast::{ExprList, Token, With};
+use super::schema::{Table, Trigger};
 
 /// `SQLITE_VNBMC`: how many 64-bit words cache which variable numbers
 /// have names.
@@ -54,10 +55,20 @@ pub struct Parse<'a> {
     pub has_compound: bool,
     /// `bHasWith`: there is a WITH clause.
     pub b_has_with: bool,
-    /// `pNewTrigger != 0`: a CREATE TRIGGER is being parsed.
-    pub new_trigger: bool,
-    /// `db->init.busy`: the schema is being read.
-    pub init_busy: bool,
+    /// `pNewTrigger`: the trigger a CREATE TRIGGER is building.
+    pub new_trigger: Option<Box<Trigger>>,
+    /// `pNewTable`: the table a CREATE TABLE or VIEW is building.
+    pub new_table: Option<Box<Table>>,
+    /// `u1.cr.constraintName`
+    pub constraint_name: Token,
+    /// `sNameToken`: the name of the object a CREATE makes.
+    pub s_name_token: Token,
+    /// `iPkSortOrder`: ASC or DESC of an INTEGER PRIMARY KEY.
+    pub i_pk_sort_order: u8,
+    /// `nHeight`: the depth of the expressions being resolved.
+    pub n_height: i32,
+    /// `checkSchema`: an error may come from an out-of-date schema.
+    pub check_schema: bool,
     /// `isCreate` (C's debug builds): a CREATE statement's `createkw`.
     pub is_create: bool,
     /// The trees the grammar actions hand on, printed as C's tree viewer
@@ -91,8 +102,13 @@ impl<'a> Parse<'a> {
             b_returning: false,
             has_compound: false,
             b_has_with: false,
-            new_trigger: false,
-            init_busy: false,
+            new_trigger: None,
+            new_table: None,
+            constraint_name: Token::default(),
+            s_name_token: Token::default(),
+            i_pk_sort_order: 0,
+            n_height: 0,
+            check_schema: false,
             is_create: false,
             tree_trace: None,
             last_token: None,
@@ -119,6 +135,11 @@ impl<'a> Parse<'a> {
         self.z_err_msg = Some(msg.into());
         self.rc = ErrorCode::ERROR;
         self.with.clear();
+    }
+
+    /// `db->init.busy`: whether a schema is being read.
+    pub fn init_busy(&self) -> bool {
+        self.db.init.busy != 0
     }
 
     /// `db->aLimit[i]`

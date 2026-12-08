@@ -97,6 +97,8 @@ pub struct Db {
     pub cache_size: i32,
     /// `DB_SchemaLoaded`: the schema has been read.
     pub schema_loaded: bool,
+    /// `pSchema`: the schema's objects.
+    pub schema: crate::sql::schema::Schema,
 }
 
 impl Db {
@@ -111,12 +113,14 @@ impl Db {
             file_format: 4,
             cache_size: DEFAULT_CACHE_SIZE,
             schema_loaded: false,
+            schema: Default::default(),
         }
     }
 
-    /// `sqlite3SchemaClear`: forget the schema (the schema objects come
-    /// with Phase 6); programs made for it no longer match its generation.
+    /// `sqlite3SchemaClear`: forget the schema; programs made for it no
+    /// longer match its generation.
     pub fn schema_clear(&mut self) {
+        self.schema.clear();
         if self.schema_loaded {
             self.generation = self.generation.wrapping_add(1);
         }
@@ -137,6 +141,31 @@ pub struct Savepoint {
 
 /// `DBFLAG_SchemaChange`: the schema changed in this transaction.
 pub const DBFLAG_SCHEMA_CHANGE: u32 = 0x0001;
+/// `DBFLAG_Vacuum`: a VACUUM is running.
+pub const DBFLAG_VACUUM: u32 = 0x0004;
+/// `DBFLAG_SchemaKnownOk`: the schema is known to be valid.
+pub const DBFLAG_SCHEMA_KNOWN_OK: u32 = 0x0010;
+/// `DBFLAG_InternalFunc`: internal functions may be called.
+pub const DBFLAG_INTERNAL_FUNC: u32 = 0x0020;
+/// `DBFLAG_EncodingFixed`: the text encoding can no longer change.
+pub const DBFLAG_ENCODING_FIXED: u32 = 0x0040;
+
+/// `db->init`: the state of reading a schema (`sqlite3InitOne`).
+#[derive(Debug, Clone, Default)]
+pub struct InitState {
+    /// `busy`: 0, or 1 while a schema is read (2 for ALTER TABLE ADD).
+    pub busy: u8,
+    /// `iDb`: the database whose schema is read.
+    pub i_db: usize,
+    /// `newTnum`: the root page of the object being read.
+    pub new_tnum: u32,
+    /// `orphanTrigger`: the trigger read has no table.
+    pub orphan_trigger: bool,
+    /// `imposterTable`: 1 or 2 when building an imposter table.
+    pub imposter_table: u8,
+    /// `azInit[0..3]`: the type, name and table name of the row read.
+    pub az_init: [Option<Vec<u8>>; 3],
+}
 
 /// `SQLITE_*` connection flags the VDBE reads.
 pub mod flags {
@@ -148,6 +177,12 @@ pub mod flags {
     pub const CORRUPT_RD_ONLY: u64 = 0x0002 << 32;
     pub const TRIGGER_EQP: u64 = 0x0100_0000;
     pub const FOREIGN_KEYS: u64 = 0x0000_4000;
+    pub const WRITE_SCHEMA: u64 = 0x0000_0001;
+    pub const LEGACY_FILE_FMT: u64 = 0x0000_0002;
+    pub const TRUSTED_SCHEMA: u64 = 0x0000_0080;
+    pub const RESET_DATABASE: u64 = 0x0200_0000;
+    pub const NO_SCHEMA_ERROR: u64 = 0x0800_0000;
+    pub const DEFENSIVE: u64 = 0x1000_0000;
 }
 
 /// A database connection (the part of C's `sqlite3` ported so far).
@@ -180,6 +215,8 @@ pub struct Connection {
     pub n_vdbe_read: i32,
     /// `nVdbeWrite`: running statements that write.
     pub n_vdbe_write: i32,
+    /// `init`
+    pub init: InitState,
     /// `nVDestroy`: running `OP_VDestroy`s.
     pub n_v_destroy: i32,
     /// `ENC(db)`: the text encoding of the main database.
@@ -283,9 +320,11 @@ impl Connection {
             n_vdbe_read: 0,
             n_vdbe_write: 0,
             n_v_destroy: 0,
+            init: InitState::default(),
             enc,
             limits: DEFAULT_LIMITS,
-            flags: 0,
+            // (main.c's default: SQLITE_TRUSTED_SCHEMA is 1.)
+            flags: flags::TRUSTED_SCHEMA,
             interrupt: InterruptHandle::default(),
             n_change: 0,
             n_total_change: 0,
