@@ -699,7 +699,9 @@ statements see the tables earlier ones made), run in order.  The steps:
    generated columns of SELECTs (`sqlite3ExprCodeGeneratedColumn`; their
    code for INSERT and UPDATE is step 7, and so is `OP_TypeCheck` for
    STRICT tables).
-   Still to come: RIGHT JOIN.
+   6g ✅: RIGHT and FULL JOIN (the match table and its Bloom filter, the
+   interior of the loop as a subroutine, `sqlite3WhereRightJoinLoop`).
+   Step 6 is done; window functions are step 8.
 7. `INSERT`, `UPDATE`, `DELETE`, `UPSERT`, `RETURNING`; triggers and
    foreign keys.
 8. DDL and the rest: `build.c`, `alter.c`, `attach.c`, `analyze.c`,
@@ -822,13 +824,15 @@ Checks for step 3a:
 
 Checks for step 6:
 
-* `golden_code` (as for step 5): 9,044 SELECT statements compared (7,832
-  programs, 1,212 errors), all matching.  Skipped (739): window functions
-  (361, step 8), RIGHT JOIN (285), and the step-4 skips.  When a program
+* `golden_code` (as for step 5): 9,346 SELECT statements compared (8,133
+  programs, 1,213 errors), all matching.  Skipped (454): window functions
+  (361, step 8) and the step-4 skips.  `tests/data/code.txt` is the
+  output for this corpus.  When a program
   differs, the harness now shows C's program for the same occurrence of
   the statement's text (it showed the last one).  (Most of the RIGHT JOINs were hidden
   behind subqueries in FROM before 6d.)  `code_extra.sql` gained the
-  6d statements.  Regenerate `code.txt` with an empty work folder: the
+  statements of 6d to 6g, and the ones the planted bugs below asked
+  for.  Regenerate `code.txt` with an empty work folder: the
   corpus attaches files there, and files left from a run change the
   next.  The harness now records the planner's
   connection flags (automatic indexes, `reverse_unordered_selects`), the
@@ -836,6 +840,15 @@ Checks for step 6:
   `OP_TableLock`), and the schema cookie and generation each program
   saw; the port's schema comes from rows, not files, so its
   `OP_Transaction` cookies are set to C's.
+* Planted bugs: 13 of 14 caught (in the OR-of-indexes loop, the RIGHT
+  JOIN pass, the flattener and the push-down, the recursive CTE queue,
+  aggregates with GROUP BY, automatic indexes, indexed expressions and
+  the IN operator's choice of index).  Four survived at first and asked
+  for new statements in `code_extra.sql`: WHERE terms of a RIGHT JOIN
+  that use a later table, a LIMIT subquery joined to another table, a
+  partial index on the right of IN, and an automatic index on a table
+  of 70 columns.  The survivor is equivalent: `isOrdered()` is never
+  more than the number of GROUP BY terms.
 
 Checks for step 5:
 

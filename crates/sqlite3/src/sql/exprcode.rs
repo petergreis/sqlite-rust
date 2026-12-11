@@ -824,12 +824,10 @@ pub fn expr_code_target(p: &mut Parse, e: &mut Expr, target: i32) -> i32 {
                 let within = p.within_rj_subrtn;
                 let left = e.left.as_deref_mut().expect("a subquery");
                 let id = left.select().map_or(0, |s| s.sel_id);
-                if left.i_table == 0 {
-                    if let Some(&(_, r, o2)) = p.subq_columns.iter().find(|x| x.0 == id) {
-                        if within <= o2 {
-                            left.i_table = r;
-                            left.op2 = o2;
-                        }
+                if let Some(&(_, r, o2)) = p.subq_columns.iter().find(|x| x.0 == id) {
+                    if within <= o2 && (left.i_table == 0 || left.op2 < o2) {
+                        left.i_table = r;
+                        left.op2 = o2;
                     }
                 }
                 if left.i_table == 0 || within > left.op2 {
@@ -1668,7 +1666,39 @@ pub fn code_subselect(p: &mut Parse, e: &mut Expr) -> i32 {
     }
     p.vdbe().add_op3(op::RETURN, reg_return, i_addr, 1);
     p.clear_temp_reg_cache();
+    p.subq_subrtns.push((sel_id, i_addr, reg_return, r_reg));
     r_reg
+}
+
+/// Marks the scalar subqueries in `e` (a copy of an expression whose
+/// fields were coded through their own copies) as already coded, as the
+/// copy C makes of the coded expression is.
+pub fn mark_coded_subqueries(p: &Parse, e: &mut Expr) {
+    struct W<'a> {
+        done: &'a [(u32, i32, i32, i32)],
+    }
+    impl super::walker::Walker for W<'_> {
+        fn expr(&mut self, e: &mut Expr) -> super::walker::Wrc {
+            if e.op == tk::SELECT && !e.has(ep::SUBRTN) {
+                let id = e.select().map_or(0, |s| s.sel_id);
+                if let Some(&(_, a, r, t)) = self.done.iter().rev().find(|x| x.0 == id) {
+                    e.flags |= ep::SUBRTN;
+                    e.y = ExprY::Sub {
+                        i_addr: a,
+                        reg_return: r,
+                    };
+                    e.i_table = t;
+                }
+            }
+            super::walker::Wrc::Continue
+        }
+    }
+    super::walker::walk_expr(
+        &mut W {
+            done: &p.subq_subrtns,
+        },
+        Some(e),
+    );
 }
 
 /// `exprINAffinity`

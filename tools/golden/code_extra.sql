@@ -290,3 +290,28 @@ SELECT * FROM gc1;
 SELECT d FROM gc1 WHERE b=4;
 SELECT b, c FROM gc1 WHERE a>3 ORDER BY d;
 SELECT * FROM gc1 AS x LEFT JOIN gc1 AS y ON x.a=y.b;
+-- Step 6g: RIGHT and FULL JOIN.
+CREATE TABLE rj1(a INTEGER PRIMARY KEY, b, c);
+CREATE TABLE rj2(x PRIMARY KEY, y, z) WITHOUT ROWID;
+CREATE INDEX rj1b ON rj1(b);
+SELECT * FROM rj1 RIGHT JOIN rj2 ON rj1.b=rj2.y;
+SELECT * FROM rj2 RIGHT JOIN rj1 ON rj1.b=rj2.y WHERE rj1.c>5;
+SELECT * FROM rj1 FULL JOIN rj2 ON a=x ORDER BY 1;
+SELECT count(*) FROM rj1 FULL JOIN rj2 ON a=x;
+SELECT * FROM rj1 AS p JOIN rj1 AS q ON p.a=q.b RIGHT JOIN rj2 ON q.c=rj2.z;
+SELECT * FROM rj1 LEFT JOIN rj2 ON a=x RIGHT JOIN rj1 AS r ON r.b=rj2.y;
+SELECT * FROM (SELECT a, b FROM rj1 LIMIT 5) AS s RIGHT JOIN rj2 ON s.a=rj2.x;
+SELECT DISTINCT y FROM rj1 RIGHT JOIN rj2 ON b=y WHERE z IS NOT NULL;
+-- Step 6 checks found by planted bugs.
+SELECT * FROM rj1 RIGHT JOIN rj2 ON rj1.b=rj2.y JOIN sq1 ON sq1.a=rj2.z WHERE sq1.c=rj2.y;
+SELECT * FROM rj1 RIGHT JOIN rj2 ON rj1.b=rj2.y, sq2 WHERE sq2.x=rj2.z AND sq2.y>rj1.c;
+SELECT * FROM sq2, (SELECT a FROM sq1 LIMIT 3);
+CREATE TABLE pi1(a, b);
+CREATE INDEX pi1b ON pi1(b) WHERE b>10;
+SELECT * FROM sq1 WHERE a IN (SELECT b FROM pi1);
+CREATE TABLE wide(c0, c1, c2, c3, c4, c5, c6, c7, c8, c9, c10, c11, c12, c13, c14, c15, c16, c17, c18, c19, c20, c21, c22, c23, c24, c25, c26, c27, c28, c29, c30, c31, c32, c33, c34, c35, c36, c37, c38, c39, c40, c41, c42, c43, c44, c45, c46, c47, c48, c49, c50, c51, c52, c53, c54, c55, c56, c57, c58, c59, c60, c61, c62, c63, c64, c65, c66, c67, c68, c69);
+SELECT w.c0, w.c3, w.c6, w.c9, w.c12, w.c15, w.c18, w.c21, w.c24, w.c27, w.c30, w.c33, w.c36, w.c39, w.c42, w.c45, w.c48, w.c51, w.c54, w.c57, w.c60, w.c63, w.c66, w.c69, sq1.b FROM sq1, wide AS w WHERE w.c1=sq1.b AND w.c65=sq1.c;
+SELECT w.c64, w.c1 FROM sq1 LEFT JOIN wide AS w ON w.c2=sq1.b;
+SELECT * FROM pi1 AS x WHERE x.a IN (SELECT b FROM pi1);
+SELECT w.c62, w.c61, w.c1 FROM sq1, wide AS w WHERE w.c1=sq1.b;
+SELECT w.c62, w.c61, w.c1 FROM pi1 CROSS JOIN wide AS w WHERE w.c1=pi1.a;

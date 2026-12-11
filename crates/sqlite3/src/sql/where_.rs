@@ -3557,7 +3557,42 @@ pub fn where_begin(
             p.code_verify_schema(i_db);
         }
         if jointype & jt::RIGHT != 0 {
-            p.not_yet("a RIGHT JOIN");
+            let i_match = p.n_tab;
+            p.n_tab += 1;
+            p.n_mem += 1;
+            let reg_return = p.n_mem;
+            p.vdbe().add_op2(op::NULL, 0, reg_return);
+            let bloomable = if tab.has_rowid() {
+                p.vdbe().add_op2(op::OPEN_EPHEMERAL, i_match, 1);
+                let k = super::codegen::key_info_alloc(p, 1, 0);
+                p.vdbe().change_p4(-1, P4::KeyInfo(std::sync::Arc::new(k)));
+                true
+            } else {
+                let pk = tab.indexes[tab.primary_key_index().expect("a primary key")].clone();
+                p.vdbe()
+                    .add_op2(op::OPEN_EPHEMERAL, i_match, i32::from(pk.n_key_col));
+                p.set_p4_key_info(&pk);
+                index_bloomable(&tab, &pk, usize::from(pk.n_key_col))
+            };
+            let reg_bloom = if bloomable {
+                p.n_mem += 1;
+                let rb = p.n_mem;
+                p.vdbe().add_op2(op::BLOB, 65536, rb);
+                rb
+            } else {
+                0
+            };
+            wi.levels[ii].rj = Some(WhereRightJoin {
+                i_match,
+                reg_bloom,
+                reg_return,
+                addr_subrtn: 0,
+                end_subrtn: 0,
+            });
+            let lp = &wi.levels[ii].wloop;
+            lp.set_flags(lp.flags() & !ws::IDX_ONLY);
+            wi.n_ob_sat = 0;
+            wi.e_distinct = distinct::UNORDERED;
         }
     }
     wi.i_top = p.current_addr();
@@ -3638,9 +3673,20 @@ pub fn translate_column_to_copy(
 pub fn where_end(p: &mut Parse, mut wi: Box<WhereInfo>) -> SrcList {
     let i_end = p.current_addr();
     let mut addr_seek = 0;
+    let mut n_rj = 0;
     for i in (0..wi.levels.len()).rev() {
         if wi.levels[i].rj.is_some() {
-            p.not_yet("a RIGHT JOIN");
+            // The end of the subroutine that is the interior of the loop
+            // of the right table of a RIGHT JOIN.
+            let ac = wi.levels[i].addr_cont;
+            p.resolve_label(ac);
+            wi.levels[i].addr_cont = p.make_label();
+            let end = p.current_addr();
+            let rj = wi.levels[i].rj.as_mut().expect("a RIGHT JOIN");
+            rj.end_subrtn = end;
+            let (ret, sub) = (rj.reg_return, rj.addr_subrtn);
+            p.vdbe().add_op3(op::RETURN, ret, sub, 1);
+            n_rj += 1;
         }
         let lv = wi.levels[i].clone();
         let lp = &lv.wloop;
@@ -3726,6 +3772,9 @@ pub fn where_end(p: &mut Parse, mut wi: Box<WhereInfo>) -> SrcList {
             }
         }
         p.resolve_label(lv.addr_brk);
+        if let Some(rj) = &lv.rj {
+            p.vdbe().add_op3(op::RETURN, rj.reg_return, 0, 1);
+        }
         if lv.addr_skip != 0 {
             p.vdbe().goto(lv.addr_skip);
             let name = wi
@@ -3791,10 +3840,11 @@ pub fn where_end(p: &mut Parse, mut wi: Box<WhereInfo>) -> SrcList {
     }
     for i in 0..wi.levels.len() {
         let lv = wi.levels[i].clone();
-        let it = &wi.ctx.src.a[lv.i_from];
         if lv.rj.is_some() {
+            super::wherecode::right_join_loop(p, &mut wi, i);
             continue;
         }
+        let it = &wi.ctx.src.a[lv.i_from];
         if it.fg.via_coroutine {
             let reg = match &it.u4 {
                 super::ast::SrcU4::Subq(q) => q.reg_result,
@@ -3872,6 +3922,7 @@ pub fn where_end(p: &mut Parse, mut wi: Box<WhereInfo>) -> SrcList {
         }
     }
     p.resolve_label(wi.i_break);
+    p.within_rj_subrtn -= n_rj;
     p.n_query_loop = wi.saved_n_query_loop;
     std::mem::take(&mut wi.ctx.src)
 }

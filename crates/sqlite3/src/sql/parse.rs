@@ -144,6 +144,10 @@ pub struct Parse<'a> {
     /// The subqueries a `TK_SELECT_COLUMN` coded (C shares the node): its
     /// SELECT number, result register and `op2`.
     pub subq_columns: Vec<(u32, i32, u8)>,
+    /// The scalar subqueries coded as subroutines: SELECT id, the
+    /// subroutine's address and return register, and the result register
+    /// (C's copies of a coded subquery carry these).
+    pub subq_subrtns: Vec<(u32, i32, i32, i32)>,
     /// Set when the code generator meets something it cannot code yet (a
     /// FROM clause: the query planner is step 6): what it was.
     pub unsupported: Option<&'static str>,
@@ -209,6 +213,7 @@ impl<'a> Parse<'a> {
             code_select: false,
             explain_always: false,
             subq_columns: Vec::new(),
+            subq_subrtns: Vec::new(),
             unsupported: None,
         }
     }

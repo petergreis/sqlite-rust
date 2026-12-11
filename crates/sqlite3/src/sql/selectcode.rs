@@ -155,9 +155,6 @@ pub fn needs_planner(s: &Select) -> Option<&'static str> {
                 if it.fg.is_tab_func {
                     return Some("a table-valued function");
                 }
-                if it.fg.jointype & super::ast::jt::RIGHT != 0 {
-                    return Some("a RIGHT JOIN");
-                }
             }
         }
         if x.win_defn.is_some() || !x.win.is_empty() {
@@ -277,7 +274,7 @@ fn expr_nn_coll_opt(p: &mut Parse, e: &Expr) -> Option<Arc<crate::vdbe::mem::Col
 }
 
 /// `OPFLAG_USESEEKRESULT`
-const OPFLAG_USESEEKRESULT: u16 = 0x10;
+pub(super) const OPFLAG_USESEEKRESULT: u16 = 0x10;
 /// `OPFLAG_APPEND`
 const OPFLAG_APPEND: u16 = 0x08;
 /// `BTREE_UNORDERED`

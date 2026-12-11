@@ -1218,12 +1218,65 @@ pub fn code_one_loop_start(
         if_false(p, &mut e_alt, addr_cont, JUMPIFNULL);
         wi.ctx.wc.a[at].set_flags(term::CODED);
     }
+    // RIGHT JOIN: remember that this row of the right table matched.
+    if let Some(rj) = wi.levels[i_level].rj {
+        let tab = wi.ctx.tabs[wi.levels[i_level].i_from].clone();
+        let i_tab_cur = wi.levels[i_level].i_tab_cur;
+        let (r, n_pk) = if tab.has_rowid() {
+            let r = p.get_temp_range(2);
+            super::exprcode::code_get_column_of_table(p, &tab, i_tab_cur, -1, r + 1);
+            (r, 1)
+        } else {
+            let pk = tab.indexes[tab.primary_key_index().expect("a primary key")].clone();
+            let n_pk = i32::from(pk.n_key_col);
+            let r = p.get_temp_range(n_pk + 1);
+            for i_pk in 0..n_pk as usize {
+                let c = i32::from(pk.ai_column[i_pk]);
+                super::exprcode::code_get_column_of_table(p, &tab, i_cur, c, r + 1 + i_pk as i32);
+            }
+            (r, n_pk)
+        };
+        let jmp1 = p.vdbe().add_op4_int(op::FOUND, rj.i_match, 0, r + 1, n_pk);
+        let mut c = b"match against ".to_vec();
+        c.extend_from_slice(&tab.name);
+        p.vdbe().comment(c);
+        p.vdbe().add_op3(op::MAKE_RECORD, r + 1, n_pk, r);
+        p.vdbe()
+            .add_op4_int(op::IDX_INSERT, rj.i_match, r, r + 1, n_pk);
+        if rj.reg_bloom != 0 {
+            p.vdbe()
+                .add_op4_int(op::FILTER_ADD, rj.reg_bloom, 0, r + 1, n_pk);
+            p.vdbe().change_p5(super::selectcode::OPFLAG_USESEEKRESULT);
+        }
+        p.vdbe().jump_here(jmp1);
+        p.release_temp_range(r, n_pk + 1);
+    }
+    let has_rj = wi.levels[i_level].rj.is_some();
     if wi.levels[i_level].i_left_join != 0 {
         let a = p.current_addr();
         wi.levels[i_level].addr_first = a;
         let r = wi.levels[i_level].i_left_join;
         p.vdbe().add_op2(op::INTEGER, 1, r);
         p.vdbe().comment("record LEFT JOIN hit");
+    }
+    if has_rj {
+        // The interior loops and the code of the rows become a
+        // subroutine, which the RIGHT JOIN pass calls too.
+        let reg_return = wi.levels[i_level]
+            .rj
+            .as_ref()
+            .expect("a RIGHT JOIN")
+            .reg_return;
+        p.vdbe().add_op2(op::BEGIN_SUBRTN, 0, reg_return);
+        let a = p.current_addr();
+        wi.levels[i_level]
+            .rj
+            .as_mut()
+            .expect("a RIGHT JOIN")
+            .addr_subrtn = a;
+        p.within_rj_subrtn += 1;
+    }
+    if wi.levels[i_level].i_left_join != 0 || has_rj {
         // code_outer_join_constraints
         for ti in 0..wi.ctx.wc.n_base {
             let t = &wi.ctx.wc.a[ti];
@@ -1909,4 +1962,119 @@ pub fn construct_bloom_filter(
     p.vdbe().jump_here(addr_once);
     p.idx_epr = saved_epr;
     p.idx_part_expr = saved_part;
+}
+
+/// `sqlite3WhereRightJoinLoop`: the rows of the right table of a RIGHT
+/// JOIN that matched nothing, with NULL for the tables on the left.
+pub fn right_join_loop(p: &mut Parse, wi: &mut WhereInfo, i_level: usize) {
+    let i_from = wi.levels[i_level].i_from;
+    let tab = wi.ctx.tabs[i_from].clone();
+    let rj = wi.levels[i_level].rj.expect("a RIGHT JOIN");
+    let mut c = b"RIGHT-JOIN ".to_vec();
+    c.extend_from_slice(&tab.name);
+    p.explain_qp(true, crate::util::bstr::bstr(&c).to_string());
+    let mut m_all: Bitmask = 0;
+    for k in 0..i_level {
+        let lv = &wi.levels[k];
+        m_all |= lv.wloop.mask_self;
+        let right = &wi.ctx.src.a[lv.i_from];
+        if right.fg.via_coroutine {
+            if let super::ast::SrcU4::Subq(q) = &right.u4 {
+                let n = q.select.e_list.as_ref().map_or(0, |l| l.a.len()) as i32;
+                let rr = q.reg_result;
+                p.vdbe().add_op3(op::NULL, 0, rr, rr + n - 1);
+            }
+        }
+        let (tc, ic) = (lv.i_tab_cur, lv.i_idx_cur);
+        p.vdbe().add_op1(op::NULL_ROW, tc);
+        if ic != 0 {
+            p.vdbe().add_op1(op::NULL_ROW, ic);
+        }
+    }
+    let mut sub_where: Option<Box<Expr>> = None;
+    if wi.ctx.src.a[i_from].fg.jointype & jt::LTORJ == 0 {
+        m_all |= wi.levels[i_level].wloop.mask_self;
+        for k in 0..wi.ctx.wc.a.len() {
+            let t = &wi.ctx.wc.a[k];
+            if t.flags() & (term::VIRTUAL | term::SLICE) != 0 && t.e_operator != wo::ROWVAL {
+                break;
+            }
+            if t.prereq_all & !m_all != 0 {
+                continue;
+            }
+            if t.expr.has(ep::OUTER_ON | ep::INNER_ON) {
+                continue;
+            }
+            let mut e = super::expr::expr_dup(&wi.ctx.wc.a[k].expr);
+            // C's term shares its subqueries with the vector fields that
+            // were coded; here the fields had copies.
+            super::exprcode::mark_coded_subqueries(p, &mut e);
+            sub_where = super::expr::expr_and(p, sub_where, Some(e));
+        }
+    }
+    let ic = wi.levels[i_level].i_idx_cur;
+    if ic != 0 {
+        p.vdbe().add_op1(op::NULL_ROW, ic);
+    }
+    let mut from = super::ast::SrcList::default();
+    let mut it = wi.ctx.src.a[i_from].clone();
+    it.fg.jointype = 0;
+    from.a.push(it);
+    from.n_alloc = 1;
+    if p.within_rj_subrtn >= 100 {
+        p.error_msg("too many RIGHT JOINs");
+        return;
+    }
+    p.within_rj_subrtn += 1;
+    let r = super::where_::where_begin(
+        p,
+        from,
+        sub_where.as_deref(),
+        None,
+        None,
+        None,
+        None,
+        wf2::RIGHT_JOIN,
+        0,
+    );
+    if let Ok(sub) = r {
+        let i_cur = wi.levels[i_level].i_tab_cur;
+        p.n_mem += 1;
+        let r = p.n_mem;
+        let addr_cont = sub.i_continue;
+        let n_pk = if tab.has_rowid() {
+            super::exprcode::code_get_column_of_table(p, &tab, i_cur, -1, r);
+            1
+        } else {
+            let pk = tab.indexes[tab.primary_key_index().expect("a primary key")].clone();
+            let n_pk = i32::from(pk.n_key_col);
+            p.n_mem += n_pk - 1;
+            for i_pk in 0..n_pk as usize {
+                let c = i32::from(pk.ai_column[i_pk]);
+                super::exprcode::code_get_column_of_table(p, &tab, i_cur, c, r + i_pk as i32);
+            }
+            n_pk
+        };
+        if rj.reg_bloom != 0 {
+            let a = p.current_addr();
+            p.vdbe()
+                .add_op4_int(op::FILTER, rj.reg_bloom, a + 2, r, n_pk);
+        }
+        p.vdbe()
+            .add_op4_int(op::FOUND, rj.i_match, addr_cont, r, n_pk);
+        let r2 = p.get_temp_reg();
+        p.vdbe().add_op3(op::MAKE_RECORD, r, n_pk, r2);
+        p.vdbe()
+            .add_op4_int(op::IDX_INSERT, rj.i_match, r2, r, n_pk);
+        p.release_temp_reg(r2);
+        if rj.reg_bloom != 0 {
+            p.vdbe()
+                .add_op4_int(op::FILTER_ADD, rj.reg_bloom, 0, r, n_pk);
+            p.vdbe().change_p5(super::selectcode::OPFLAG_USESEEKRESULT);
+        }
+        p.vdbe().add_op2(op::GOSUB, rj.reg_return, rj.addr_subrtn);
+        super::where_::where_end(p, sub);
+    }
+    p.explain_pop();
+    p.within_rj_subrtn -= 1;
 }
