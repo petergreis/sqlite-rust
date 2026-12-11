@@ -584,6 +584,8 @@ pub struct ConstraintChecks<'x> {
     pub ignore_dest: i32,
     /// `aiChng`: for an UPDATE, which columns change.
     pub ai_chng: Option<&'x [i32]>,
+    /// `pUpsert`: the ON CONFLICT clauses.
+    pub upsert: Option<&'x super::upsert::UpsertCtx>,
 }
 
 /// `sqlite3GenerateConstraintChecks` (no UPSERT, no replace triggers
@@ -593,7 +595,7 @@ pub fn generate_constraint_checks(p: &mut Parse, tab: &Table, c: &ConstraintChec
     let is_update = c.reg_old_data != 0;
     let reg_new_data = c.reg_new_data;
     let reg_old_data = c.reg_old_data;
-    let override_error = c.override_error;
+    let mut override_error = c.override_error;
     let n_col = tab.cols.len();
     let (pk, n_pk_field): (Option<&Index>, i32) = if tab.has_rowid() {
         (None, 1)
@@ -735,6 +737,44 @@ pub fn generate_constraint_checks(p: &mut Parse, tab: &Table, c: &ConstraintChec
         }
     }
 
+    // The order of the unique indexes: those an ON CONFLICT clause names
+    // first, in the clauses' order.
+    let mut upsert = c.upsert;
+    let mut order: Vec<usize> = (0..tab.indexes.len()).collect();
+    if let Some(u) = upsert {
+        if u.clauses[0].target.is_none() {
+            if !u.clauses[0].is_do_update {
+                override_error = oe::IGNORE;
+                upsert = None;
+            } else {
+                override_error = oe::UPDATE;
+            }
+        } else if !tab.indexes.is_empty() {
+            let n_idx = tab.indexes.len();
+            let mut used = vec![false; n_idx];
+            order.clear();
+            for (i, cl) in u.clauses.iter().enumerate() {
+                if cl.target.is_none() {
+                    break;
+                }
+                let Some(jj) = u.idx[i] else { continue };
+                if used[jj] {
+                    continue;
+                }
+                used[jj] = true;
+                order.push(jj);
+            }
+            for (jj, &b) in used.iter().enumerate() {
+                if !b {
+                    order.push(jj);
+                }
+            }
+        }
+    }
+    let mut upsert_clause: Option<usize> = None;
+    let mut upsert_ipk_delay = 0;
+    let mut upsert_ipk_return = 0;
+
     // Can a REPLACE fire DELETE triggers or foreign key actions?
     let mut del_trig: Vec<super::schema::Trigger> = Vec::new();
     let mut reg_trig_cnt = 0;
@@ -779,8 +819,26 @@ pub fn generate_constraint_checks(p: &mut Parse, tab: &Table, c: &ConstraintChec
         } else if on_error == oe::DEFAULT {
             on_error = oe::ABORT;
         }
+        if let Some(u) = upsert {
+            upsert_clause = u.of_index(0, None);
+            if let Some(k) = upsert_clause {
+                on_error = if u.clauses[k].is_do_update {
+                    oe::UPDATE
+                } else {
+                    oe::IGNORE
+                };
+            }
+            if upsert_clause != Some(0) {
+                upsert_ipk_delay = p.vdbe().add_op0(op::GOTO);
+            }
+        }
         if on_error == oe::REPLACE && on_error != override_error && !tab.indexes.is_empty() {
-            ipk_top = p.vdbe().add_op0(op::GOTO) + 1;
+            if upsert_ipk_delay != 0 {
+                ipk_top = upsert_ipk_delay + 1;
+                upsert_ipk_delay = 0;
+            } else {
+                ipk_top = p.vdbe().add_op0(op::GOTO) + 1;
+            }
             p.comment("defer IPK REPLACE until last");
         }
         if is_update {
@@ -818,6 +876,10 @@ pub fn generate_constraint_checks(p: &mut Parse, tab: &Table, c: &ConstraintChec
                 }
                 seen_replace = true;
             }
+            oe::UPDATE => {
+                super::upsert::do_update(p, upsert.expect("an UPSERT"), tab, None, c.i_data_cur);
+                p.vdbe().goto(c.ignore_dest);
+            }
             oe::IGNORE => {
                 p.vdbe().goto(c.ignore_dest);
             }
@@ -828,17 +890,23 @@ pub fn generate_constraint_checks(p: &mut Parse, tab: &Table, c: &ConstraintChec
         if ipk_top != 0 {
             ipk_bottom = p.vdbe().add_op0(op::GOTO);
             p.vdbe().jump_here(ipk_top - 1);
+        } else if upsert.is_some() && upsert_clause != Some(0) {
+            upsert_ipk_return = p.vdbe().add_op0(op::GOTO);
         }
     }
 
     // UNIQUE and PRIMARY KEY constraints.
-    let mut ix = 0usize;
-    while ix < tab.indexes.len() {
+    for &ix in &order {
         let idx = &tab.indexes[ix];
         let reg = c.reg_idx[ix];
         if reg == 0 {
-            ix += 1;
             continue;
+        }
+        if let Some(u) = upsert {
+            upsert_clause = u.of_index(0, Some(ix));
+            if upsert_ipk_delay != 0 && upsert_clause == Some(0) {
+                p.vdbe().jump_here(upsert_ipk_delay);
+            }
         }
         let addr_unique_ok = p.make_label();
         if !b_affinity_done {
@@ -890,19 +958,24 @@ pub fn generate_constraint_checks(p: &mut Parse, tab: &Table, c: &ConstraintChec
         let is_pk = pk.is_some_and(|k| std::ptr::eq(k, idx));
         if is_update && is_pk && !c.pk_chng {
             p.resolve_label(addr_unique_ok);
-            ix += 1;
             continue;
         }
         let mut on_error = idx.on_error;
         if on_error == oe::NONE {
             p.resolve_label(addr_unique_ok);
-            ix += 1;
             continue;
         }
         if override_error != oe::DEFAULT {
             on_error = override_error;
         } else if on_error == oe::DEFAULT {
             on_error = oe::ABORT;
+        }
+        if let (Some(k), Some(u)) = (upsert_clause, upsert) {
+            on_error = if u.clauses[k].is_do_update {
+                oe::UPDATE
+            } else {
+                oe::IGNORE
+            };
         }
         // Collision detection may be left out.
         if ix == 0
@@ -915,7 +988,6 @@ pub fn generate_constraint_checks(p: &mut Parse, tab: &Table, c: &ConstraintChec
                 || (tab.fkeys().is_empty() && !fk_references(p, tab)))
         {
             p.resolve_label(addr_unique_ok);
-            ix += 1;
             continue;
         }
         verify_abortable(p, on_error);
@@ -985,6 +1057,16 @@ pub fn generate_constraint_checks(p: &mut Parse, tab: &Table, c: &ConstraintChec
         let n_conflict_ck = p.current_addr() - addr_conflict_ck;
         match on_error {
             oe::ROLLBACK | oe::ABORT | oe::FAIL => unique_constraint(p, on_error, tab, idx),
+            oe::UPDATE => {
+                super::upsert::do_update(
+                    p,
+                    upsert.expect("an UPSERT"),
+                    tab,
+                    Some(ix),
+                    c.i_idx_cur + ix as i32,
+                );
+                p.vdbe().goto(c.ignore_dest);
+            }
             oe::IGNORE => {
                 p.vdbe().goto(c.ignore_dest);
             }
@@ -1047,8 +1129,15 @@ pub fn generate_constraint_checks(p: &mut Parse, tab: &Table, c: &ConstraintChec
         if reg_r != reg_idx {
             p.release_temp_range(reg_r, n_pk_field);
         }
-        ix += 1;
+        if let (Some(k), Some(u)) = (upsert_clause, upsert) {
+            if upsert_ipk_return != 0 && u.next_is_ipk(k) {
+                p.vdbe().goto(upsert_ipk_delay + 1);
+                p.vdbe().jump_here(upsert_ipk_return);
+                upsert_ipk_return = 0;
+            }
+        }
     }
+    let ix = tab.indexes.len();
 
     if ipk_top != 0 {
         p.vdbe().goto(ipk_top);
@@ -1713,9 +1802,28 @@ pub fn insert(
         p.n_mem += 1;
         reg_idx.push(p.n_mem);
     }
-    if upsert.is_some() {
-        p.not_yet("an UPSERT");
-        return;
+    let mut upsert_ctx = None;
+    if let Some(u) = upsert {
+        if is_view {
+            p.error_msg("cannot UPSERT a view");
+            return;
+        }
+        if super::build::has_explicit_nulls(p, u.target.as_deref()) {
+            return;
+        }
+        src.a[0].i_cursor = i_data_cur;
+        let mut ctx = super::upsert::UpsertCtx::new(u);
+        ctx.reg_data = reg_data;
+        ctx.i_data_cur = i_data_cur;
+        ctx.i_idx_cur = i_idx_cur;
+        ctx.src = Some(src.clone());
+        // (C analyzes from each clause with a target in turn; each pass
+        // covers the clauses after it too, and the later passes change
+        // nothing.)
+        if ctx.clauses[0].target.is_some() && super::upsert::analyze_target(p, &tab, &mut ctx) {
+            return;
+        }
+        upsert_ctx = Some(ctx);
     }
     // The top of the loop.
     let addr_ins_top;
@@ -1900,6 +2008,7 @@ pub fn insert(
                 override_error: on_error,
                 ignore_dest: end_of_loop,
                 ai_chng: None,
+                upsert: upsert_ctx.as_ref(),
             },
         );
         if p.unsupported.is_some() {

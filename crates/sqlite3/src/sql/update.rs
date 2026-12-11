@@ -15,12 +15,14 @@ use super::insert::{
     expr_references_updated_column, generate_constraint_checks, ConstraintChecks,
 };
 use super::parse::Parse;
+use super::resolve::ncf;
 use super::resolve::{NameCtx, Resolver};
 use super::schema::{colflag, Index, Table, XN_EXPR};
 use super::schema::{TRIGGER_AFTER, TRIGGER_BEFORE};
 use super::selectcode::{select_code, srt, SelectDest};
 use super::tk;
 use super::trigger_code::{code_row_trigger, trigger_colmask, triggers_exist, TRIGGER_BOTH};
+use super::upsert::UpsertUpd;
 use super::where_::{self, wf2, ONEPASS_MULTI, ONEPASS_OFF, ONEPASS_SINGLE};
 use crate::connection::flags as cflags;
 use crate::util::bstr::bstr;
@@ -138,6 +140,7 @@ pub fn update(
     changes: Option<Box<ExprList>>,
     where_: Option<Box<Expr>>,
     on_error: u8,
+    upsert: Option<&UpsertUpd>,
 ) {
     if p.n_err > 0 {
         return;
@@ -175,7 +178,7 @@ pub fn update(
     let i_base_cur = p.n_tab;
     let mut i_data_cur = p.n_tab;
     p.n_tab += 1;
-    let i_idx_cur = i_data_cur + 1;
+    let mut i_idx_cur = i_data_cur + 1;
     let pk: Option<Index> = if tab.has_rowid() {
         None
     } else {
@@ -187,6 +190,12 @@ pub fn update(
             i_data_cur = p.n_tab;
         }
         p.n_tab += 1;
+    }
+    if let Some(u) = upsert {
+        // The INSERT's cursors.
+        i_data_cur = u.i_data_cur;
+        i_idx_cur = u.i_idx_cur;
+        p.n_tab = i_base_cur;
     }
     src.a[0].i_cursor = i_data_cur;
     let mut xref = vec![-1i32; n_col];
@@ -203,6 +212,8 @@ pub fn update(
         p,
         stack: vec![NameCtx {
             src: Some(src),
+            nc_flags: ncf::U_UPSERT,
+            upsert: upsert.map(|u| (u.tab.clone(), u.reg_data)),
             ..Default::default()
         }],
     };
@@ -373,6 +384,7 @@ pub fn update(
         && p.nested == 0
         && p.trigger_tab.is_none()
         && !p.b_returning
+        && upsert.is_none()
     {
         p.n_mem += 1;
         reg_row_count = p.n_mem;
@@ -397,30 +409,35 @@ pub fn update(
         p.n_mem += 1;
         reg_key = p.n_mem;
         let n_eph_col = n_pk + n_change_from as i32 + if is_view { n_col as i32 } else { 0 };
-        i_eph = p.n_tab;
-        p.n_tab += 1;
-        if pk.is_some() {
-            p.vdbe().add_op3(op::NULL, 0, i_pk, i_pk + n_pk - 1);
-        }
-        addr_open = p.vdbe().add_op2(op::OPEN_EPHEMERAL, i_eph, n_eph_col);
-        if let Some(k) = pk.as_ref() {
-            if let Some(mut ki) = p.key_info_of_index(k) {
-                ki.n_all_field = n_eph_col as u16;
-                p.vdbe().append_p4(P4::KeyInfo(Arc::new(ki)));
+        if upsert.is_some() {
+            i_eph = 0;
+            addr_open = 0;
+        } else {
+            i_eph = p.n_tab;
+            p.n_tab += 1;
+            if pk.is_some() {
+                p.vdbe().add_op3(op::NULL, 0, i_pk, i_pk + n_pk - 1);
             }
-        }
-        if n_change_from > 0 {
-            update_from_select(
-                p,
-                i_eph,
-                pk.as_ref(),
-                &tab,
-                &changes,
-                &src,
-                where_.as_deref(),
-            );
-            if is_view {
-                i_data_cur = i_eph;
+            addr_open = p.vdbe().add_op2(op::OPEN_EPHEMERAL, i_eph, n_eph_col);
+            if let Some(k) = pk.as_ref() {
+                if let Some(mut ki) = p.key_info_of_index(k) {
+                    ki.n_all_field = n_eph_col as u16;
+                    p.vdbe().append_p4(P4::KeyInfo(Arc::new(ki)));
+                }
+            }
+            if n_change_from > 0 {
+                update_from_select(
+                    p,
+                    i_eph,
+                    pk.as_ref(),
+                    &tab,
+                    &changes,
+                    &src,
+                    where_.as_deref(),
+                );
+                if is_view {
+                    i_data_cur = i_eph;
+                }
             }
         }
     }
@@ -434,41 +451,51 @@ pub fn update(
         n_key = n_pk;
         reg_key = i_pk;
     } else {
-        let mut flags = wf2::ONEPASS_DESIRED;
-        if p.nested == 0
-            && trig.is_empty()
-            && !chng_key
-            && !b_replace
-            && where_.as_deref().map_or(true, |w| !w.has(ep::SUBQUERY))
-        {
-            flags |= wf2::ONEPASS_MULTIROW;
-        }
-        let w = match where_::where_begin(
-            p,
-            *src.clone(),
-            where_.as_deref(),
-            None,
-            None,
-            None,
-            None,
-            flags,
-            i_idx_cur,
-        ) {
-            Ok(wi) => wi,
-            Err(_) => return,
-        };
-        e_one_pass = w.e_one_pass;
-        ai_cur_one_pass = w.ai_cur_one_pass;
-        b_finish_seek = w.b_deferred_seek;
-        if e_one_pass != ONEPASS_SINGLE {
-            multi_write(p);
-            if e_one_pass == ONEPASS_MULTI {
-                let c = ai_cur_one_pass[1];
-                if c >= 0 && c != i_data_cur && to_open[(c - i_base_cur) as usize] {
-                    e_one_pass = ONEPASS_OFF;
+        let w = if upsert.is_some() {
+            e_one_pass = ONEPASS_SINGLE;
+            if let Some(w) = where_.as_deref_mut() {
+                super::exprcode::if_false(p, w, label_break, super::codegen::JUMPIFNULL);
+            }
+            b_finish_seek = false;
+            None
+        } else {
+            let mut flags = wf2::ONEPASS_DESIRED;
+            if p.nested == 0
+                && trig.is_empty()
+                && !chng_key
+                && !b_replace
+                && where_.as_deref().map_or(true, |w| !w.has(ep::SUBQUERY))
+            {
+                flags |= wf2::ONEPASS_MULTIROW;
+            }
+            let w = match where_::where_begin(
+                p,
+                *src.clone(),
+                where_.as_deref(),
+                None,
+                None,
+                None,
+                None,
+                flags,
+                i_idx_cur,
+            ) {
+                Ok(wi) => wi,
+                Err(_) => return,
+            };
+            e_one_pass = w.e_one_pass;
+            ai_cur_one_pass = w.ai_cur_one_pass;
+            b_finish_seek = w.b_deferred_seek;
+            if e_one_pass != ONEPASS_SINGLE {
+                multi_write(p);
+                if e_one_pass == ONEPASS_MULTI {
+                    let c = ai_cur_one_pass[1];
+                    if c >= 0 && c != i_data_cur && to_open[(c - i_base_cur) as usize] {
+                        e_one_pass = ONEPASS_OFF;
+                    }
                 }
             }
-        }
+            Some(w)
+        };
         if tab.has_rowid() {
             p.vdbe().add_op2(op::ROWID, i_data_cur, reg_old_rowid);
             if e_one_pass == ONEPASS_OFF {
@@ -476,7 +503,7 @@ pub fn update(
                 reg_idx[n_idx] = p.n_mem;
                 p.vdbe()
                     .add_op3(op::INSERT, i_eph, reg_row_set, reg_old_rowid);
-            } else {
+            } else if addr_open != 0 {
                 p.vdbe().change_to_noop(addr_open);
             }
         } else {
@@ -491,7 +518,9 @@ pub fn update(
                 );
             }
             if e_one_pass != ONEPASS_OFF {
-                p.vdbe().change_to_noop(addr_open);
+                if addr_open != 0 {
+                    p.vdbe().change_to_noop(addr_open);
+                }
                 n_key = n_pk;
                 reg_key = i_pk;
             } else {
@@ -503,70 +532,74 @@ pub fn update(
                     .add_op4_int(op::IDX_INSERT, i_eph, reg_key, i_pk, n_pk);
             }
         }
-        wi = Some(w);
+        wi = w;
         if e_one_pass != ONEPASS_MULTI {
-            where_::where_end(p, wi.take().expect("the loop"));
+            if let Some(w) = wi.take() {
+                where_::where_end(p, w);
+            }
         }
     }
-    // Open the table and the indexes that change.
-    if e_one_pass != ONEPASS_OFF {
-        if ai_cur_one_pass[0] >= 0 {
-            to_open[(ai_cur_one_pass[0] - i_base_cur) as usize] = false;
-        }
-        if ai_cur_one_pass[1] >= 0 {
-            to_open[(ai_cur_one_pass[1] - i_base_cur) as usize] = false;
-        }
-    }
-    let mut addr_once = 0;
-    if e_one_pass == ONEPASS_MULTI && n_idx as i32 - i32::from(ai_cur_one_pass[1] >= 0) > 0 {
-        addr_once = p.vdbe().add_op0(op::ONCE);
-    }
-    if !is_view {
-        open_table_and_indices(p, &tab, op::OPEN_WRITE, 0, i_base_cur, Some(&to_open));
-    }
-    if addr_once != 0 {
-        p.vdbe().jump_here_or_pop_inst(addr_once);
-    }
-    // The top of the loop.
     let mut addr_top = 0;
-    if e_one_pass != ONEPASS_OFF {
-        if ai_cur_one_pass[0] != i_data_cur && ai_cur_one_pass[1] != i_data_cur {
-            p.vdbe()
-                .add_op4_int(op::NOT_FOUND, i_data_cur, label_break, reg_key, n_key);
+    if upsert.is_none() {
+        // Open the table and the indexes that change.
+        if e_one_pass != ONEPASS_OFF {
+            if ai_cur_one_pass[0] >= 0 {
+                to_open[(ai_cur_one_pass[0] - i_base_cur) as usize] = false;
+            }
+            if ai_cur_one_pass[1] >= 0 {
+                to_open[(ai_cur_one_pass[1] - i_base_cur) as usize] = false;
+            }
         }
-        if e_one_pass != ONEPASS_SINGLE {
+        let mut addr_once = 0;
+        if e_one_pass == ONEPASS_MULTI && n_idx as i32 - i32::from(ai_cur_one_pass[1] >= 0) > 0 {
+            addr_once = p.vdbe().add_op0(op::ONCE);
+        }
+        if !is_view {
+            open_table_and_indices(p, &tab, op::OPEN_WRITE, 0, i_base_cur, Some(&to_open));
+        }
+        if addr_once != 0 {
+            p.vdbe().jump_here_or_pop_inst(addr_once);
+        }
+        // The top of the loop.
+        if e_one_pass != ONEPASS_OFF {
+            if ai_cur_one_pass[0] != i_data_cur && ai_cur_one_pass[1] != i_data_cur {
+                p.vdbe()
+                    .add_op4_int(op::NOT_FOUND, i_data_cur, label_break, reg_key, n_key);
+            }
+            if e_one_pass != ONEPASS_SINGLE {
+                label_continue = p.make_label();
+            }
+            let r = if pk.is_some() { reg_key } else { reg_old_rowid };
+            p.vdbe().add_op2(op::IS_NULL, r, label_break);
+        } else if pk.is_some() || n_change_from > 0 {
             label_continue = p.make_label();
-        }
-        let r = if pk.is_some() { reg_key } else { reg_old_rowid };
-        p.vdbe().add_op2(op::IS_NULL, r, label_break);
-    } else if pk.is_some() || n_change_from > 0 {
-        label_continue = p.make_label();
-        p.vdbe().add_op2(op::REWIND, i_eph, label_break);
-        addr_top = p.current_addr();
-        if n_change_from > 0 && is_view {
-        } else if n_change_from > 0 {
-            if pk.is_some() {
-                for i in 0..n_pk {
-                    p.vdbe().add_op3(op::COLUMN, i_eph, i, i_pk + i);
+            p.vdbe().add_op2(op::REWIND, i_eph, label_break);
+            addr_top = p.current_addr();
+            if n_change_from > 0 && is_view {
+            } else if n_change_from > 0 {
+                if pk.is_some() {
+                    for i in 0..n_pk {
+                        p.vdbe().add_op3(op::COLUMN, i_eph, i, i_pk + i);
+                    }
+                    p.vdbe()
+                        .add_op4_int(op::NOT_FOUND, i_data_cur, label_continue, i_pk, n_pk);
+                } else {
+                    p.vdbe().add_op2(op::ROWID, i_eph, reg_old_rowid);
+                    p.vdbe()
+                        .add_op3(op::NOT_EXISTS, i_data_cur, label_continue, reg_old_rowid);
                 }
-                p.vdbe()
-                    .add_op4_int(op::NOT_FOUND, i_data_cur, label_continue, i_pk, n_pk);
             } else {
-                p.vdbe().add_op2(op::ROWID, i_eph, reg_old_rowid);
+                p.vdbe().add_op2(op::ROW_DATA, i_eph, reg_key);
                 p.vdbe()
-                    .add_op3(op::NOT_EXISTS, i_data_cur, label_continue, reg_old_rowid);
+                    .add_op4_int(op::NOT_FOUND, i_data_cur, label_continue, reg_key, 0);
             }
         } else {
-            p.vdbe().add_op2(op::ROW_DATA, i_eph, reg_key);
+            p.vdbe().add_op2(op::REWIND, i_eph, label_break);
+            label_continue = p.make_label();
+            addr_top = p.vdbe().add_op2(op::ROWID, i_eph, reg_old_rowid);
             p.vdbe()
-                .add_op4_int(op::NOT_FOUND, i_data_cur, label_continue, reg_key, 0);
+                .add_op3(op::NOT_EXISTS, i_data_cur, label_continue, reg_old_rowid);
         }
-    } else {
-        p.vdbe().add_op2(op::REWIND, i_eph, label_break);
-        label_continue = p.make_label();
-        addr_top = p.vdbe().add_op2(op::ROWID, i_eph, reg_old_rowid);
-        p.vdbe()
-            .add_op3(op::NOT_EXISTS, i_data_cur, label_continue, reg_old_rowid);
     }
     // The new rowid.
     if chng_rowid {
@@ -703,6 +736,7 @@ pub fn update(
                 override_error: on_error,
                 ignore_dest: label_continue,
                 ai_chng: Some(&xref),
+                upsert: None,
             },
         );
         if p.unsupported.is_some() {
@@ -768,7 +802,7 @@ pub fn update(
         p.vdbe().add_op2(op::NEXT, i_eph, addr_top);
     }
     p.resolve_label(label_break);
-    if p.nested == 0 && p.trigger_tab.is_none() {
+    if p.nested == 0 && p.trigger_tab.is_none() && upsert.is_none() {
         autoincrement_end(p);
     }
     if reg_row_count != 0 {

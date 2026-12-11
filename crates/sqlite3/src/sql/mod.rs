@@ -33,6 +33,7 @@ pub mod treeview;
 pub mod trigger;
 pub mod trigger_code;
 pub mod update;
+pub mod upsert;
 pub mod walker;
 pub mod where_;
 pub mod wherecode;

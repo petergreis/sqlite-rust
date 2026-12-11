@@ -83,6 +83,10 @@ pub struct NameCtx {
     pub multi_part: bool,
     /// The table of a self-reference ([`TabRef::Owner`]).
     pub owner: Option<Table>,
+    /// `uNC.pUpsert` (with `NC_UUpsert`): the table an UPSERT inserts
+    /// into and the register of its first new column (`regData`), for
+    /// `excluded.*`.
+    pub upsert: Option<(Box<Table>, i32)>,
 }
 
 /// The resolver: the parse context and the name contexts in scope.
@@ -562,7 +566,31 @@ impl Resolver<'_, '_> {
                     }
                 }
             }
-            // Triggers' new.* and old.* (upserts' excluded: later in step 7).
+            // Triggers' new.* and old.*, and upserts' excluded.*.
+            if cnt == 0 && z_db.is_none() && self.stack[k].nc_flags & ncf::U_UPSERT != 0 {
+                if let (Some((ut, reg_data)), Some(t)) =
+                    (self.stack[k].upsert.as_ref(), z_tab.as_deref())
+                {
+                    if str_icmp(b"excluded", t) == 0 {
+                        cnt_tab += 1;
+                        let n_col = ut.cols.len() as i32;
+                        let mut i_col = match ut.column_index(z_col) {
+                            Some(j) => j as i32,
+                            None if is_rowid(z_col) && ut.visible_rowid() => -1,
+                            None => n_col,
+                        };
+                        if i_col >= 0 && i_col == i32::from(ut.i_pkey) {
+                            i_col = -1;
+                        }
+                        if i_col < n_col {
+                            cnt += 1;
+                            m = None;
+                            e.i_table = reg_data + i32::from(ut.column_to_storage(i_col as i16));
+                            e_new_op = tk::REGISTER;
+                        }
+                    }
+                }
+            }
             if cnt == 0 && z_db.is_none() && !self.p.b_returning {
                 if let Some(tt) = self.p.trigger_tab.as_deref() {
                     let op = self.p.e_trigger_op;

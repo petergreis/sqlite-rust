@@ -149,6 +149,7 @@ fn code_trigger_program(p: &mut Parse, steps: &[TriggerStep], orconf: u8) {
                     st.expr_list.clone(),
                     st.where_.clone(),
                     e_orconf,
+                    None,
                 );
                 p.vdbe().add_op0(op::RESET_COUNT);
             }

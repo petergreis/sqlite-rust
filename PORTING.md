@@ -754,6 +754,14 @@ statements see the tables earlier ones made), run in order.  The steps:
    statement's program takes the trigger programs when it is finished.
    A program's identity for `OP_Program`'s recursion check is a hash of
    the trigger's database and name (C uses its address).
+   7e ✅: UPSERT (`sql/upsert.rs`: `sqlite3UpsertAnalyzeTarget` with its
+   errors, `UpsertOfIndex`, `UpsertNextIsIPK`, `UpsertDoUpdate`; in the
+   constraint checks the order of the named indexes first, DO NOTHING and
+   DO UPDATE per constraint, the delayed rowid check; `sqlite3Update` on
+   the INSERT's cursors; `excluded.*` in the resolver, as registers).
+   C keeps the clauses as a list whose nodes also carry the INSERT's
+   cursors and registers; here they are a vector with that state beside
+   it (`UpsertCtx`).
 8. DDL and the rest: `build.c`, `alter.c`, `attach.c`, `analyze.c`,
    `vacuum.c`, `auth.c`, window functions (`window.c`), `pragma.c`.
 
@@ -781,6 +789,7 @@ statements see the tables earlier ones made), run in order.  The steps:
 | `expr.c` (the code generator), `select.c` (`sqlite3Select` and what it calls, for SELECTs without a FROM clause) | `sql/exprcode.rs`, `sql/selectcode.rs` | 5 ✅ | `sqlite3ExprCodeTarget` (every expression kind: columns of the aggregate context, vectors, `CASE`, `BETWEEN`, `IN` with its subroutine and Bloom filter, `EXISTS` and scalar subqueries with reuse of subroutines by signature, inline functions, `likely()`, the comparison short-cuts, `RAISE` is step 7), `ExprCodeTemp`, `ExprCodeFactorable` and the constant factoring of `sqlite3ExprCodeRunJustOnce`, `ExprCodeExprList`, `ExprIfTrue`/`IfFalse` (with the AND/OR simplification), `FindInIndex` for SELECTs without a FROM clause.  `sqlite3Select`: `selectInnerLoop` (every destination; the queue ones came with recursive CTEs in 6d), DISTINCT (ordered, unordered, unique and the DISTINCT-to-GROUP-BY rewrite), the sorter (`pushOntoSorter`, `generateSortTail`), LIMIT and OFFSET, `multiSelect` (UNION ALL, VALUES lists, and `multiSelectByMerge`, which C 3.54 uses for every other compound), aggregates (`analyzeAggregate`, `havingToWhere`, `resetAccumulator`, `updateAccumulator` with DISTINCT and ORDER BY arguments, `finalizeAggFunctions`, GROUP BY with the sorter or by index, `isSimpleCount`, `minMaxQuery` (6b)). |
 | `whereInt.h`, `whereexpr.c` | `sql/whereint.rs`, `sql/whereexpr.rs` | 6a ✅ | `WhereTerm`, `WhereClause`, `WhereMaskSet`; `sqlite3WhereSplit`, `exprAnalyze` (commuted copies, BETWEEN, OR terms with their AND sub-clauses and the OR-to-IN rewrite, `whereCombineDisjuncts`, LIKE and GLOB prefixes, `IS NOT NULL`, row values and vector IN slices), the usage masks.  A term owns its expression; the terms of a sub-clause record where they came from, and are copied back into the OR term once analyzed (C changes them in place). |
 | `delete.c` | `sql/delete.rs` | 7a ✅ | See step 7 above.  `sqlite3MaterializeView` and the trigger and foreign-key calls come with those. |
+| `upsert.c` | `sql/upsert.rs` | 7e ✅ | See step 7 above. |
 | `trigger.c` (coding) | `sql/trigger_code.rs` | 7d ✅ | See step 7 above.  RETURNING (`codeReturningTrigger` and friends) comes later in step 7. |
 | `update.c` | `sql/update.rs` | 7c ✅ | See step 7 above.  `sqlite3LimitWhere` (ORDER BY and LIMIT on UPDATE and DELETE) needs `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`, which the default build does not set; `updateVirtualTable` comes with Phase 8. |
 | `insert.c`, `build.c` (`sqlite3HaltConstraint`, `UniqueConstraint`, `RowidConstraint`) | `sql/insert.rs` | 7b ✅ | See step 7 above.  `SQLITE_ENABLE_NULL_TRIM` and the pre-update hook are off in the default build, so `sqlite3SetMakeRecordP5` and `codeWithoutRowidPreupdate` are left out.  `sqlite3VdbeVerifyAbortable`'s `OP_Abortable` is coded, as the SQLITE_DEBUG build the golden listings come from does. |
@@ -906,6 +915,15 @@ Checks for step 7:
   SQLITE_DEBUG-only details are coded so the listings match:
   `OPFLAG_NOCHNG_MAGIC` on the `OP_MakeRecord` of an UPDATE ... FROM a
   view, and (already) `OP_Abortable`.
+* After 7e: 14,600 statements compared (11,673 programs, 2,927 errors),
+  all matching, UPSERTs among them (`code_extra.sql` has the multi-clause,
+  rowid, expression-index, partial-index and WITHOUT ROWID cases and the
+  errors).  Skipped: foreign keys (77), RETURNING (54), window functions
+  (363).
+* Planted bugs for 7e: 15, all caught once `code_extra.sql` gained an
+  expression target with a COLLATE the index lacks, a deferred
+  INTEGER PRIMARY KEY REPLACE with a later ON CONFLICT target, and an
+  UPSERT under `count_changes`.
 * Planted bugs for 7d: 15, all caught once `code_extra.sql` gained two
   TEMP triggers on one table of `main` (their order).
 * Planted bugs for 7c: 15, all caught once `code_extra.sql` gained a

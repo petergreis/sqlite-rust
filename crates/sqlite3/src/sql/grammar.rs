@@ -963,7 +963,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 if self.p.code_select && self.p.resolve_trace.is_none() {
                     let fixed = self.p.db.m_db_flags & crate::connection::DBFLAG_ENCODING_FIXED != 0;
                     if fixed || super::prepare::read_schema(self.p) == crate::error::ErrorCode::OK {
-                        super::update::update(self.p, s, set, w, on_error);
+                        super::update::update(self.p, s, set, w, on_error, None);
                     }
                 }
                 Minor::None
