@@ -361,7 +361,8 @@ pub fn delete_from(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<
                 p.n_mem += 1;
                 i_key = p.n_mem;
                 n_key = 0;
-                let aff = where_::index_affinity_str(&tab, k);
+                let mut aff = where_::index_affinity_str(&tab, k);
+                aff.truncate(n_pk as usize);
                 p.vdbe()
                     .add_op4(op::MAKE_RECORD, i_pk, n_pk, i_key, P4::Str(aff));
                 p.vdbe()

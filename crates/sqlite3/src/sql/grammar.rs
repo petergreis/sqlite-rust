@@ -931,9 +931,6 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             }
             159 /* cmd ::= with UPDATE orconf xfullname indexed_opt SET setlist from
                    where_opt_ret */ => {
-                if self.p.code_select {
-                    self.p.not_yet("an UPDATE");
-                }
                 let mut s = r[3].minor.src();
                 indexed_by(self.p, s.as_deref_mut(), &r[4].minor.tok());
                 let set = r[6].minor.list();
@@ -963,6 +960,12 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     tv.update(with_of(p), s.as_deref(), set.as_deref(), w.as_deref(), on_error);
                     th_returning(p, tv);
                 });
+                if self.p.code_select && self.p.resolve_trace.is_none() {
+                    let fixed = self.p.db.m_db_flags & crate::connection::DBFLAG_ENCODING_FIXED != 0;
+                    if fixed || super::prepare::read_schema(self.p) == crate::error::ErrorCode::OK {
+                        super::update::update(self.p, s, set, w, on_error);
+                    }
+                }
                 Minor::None
             }
             160 /* setlist ::= setlist COMMA nm EQ expr */ => {

@@ -31,6 +31,7 @@ pub mod selectcode;
 pub mod tk;
 pub mod treeview;
 pub mod trigger;
+pub mod update;
 pub mod walker;
 pub mod where_;
 pub mod wherecode;

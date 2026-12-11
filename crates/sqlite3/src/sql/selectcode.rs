@@ -614,6 +614,25 @@ fn select_inner_loop_src(
         srt::EXISTS => {
             p.vdbe().add_op2(op::INTEGER, 1, i_parm);
         }
+        srt::UPFROM => {
+            if sort.is_some() {
+                // (Only with SQLITE_ENABLE_UPDATE_DELETE_LIMIT.)
+                p.not_yet("an UPDATE FROM with ORDER BY");
+            } else {
+                let i2 = dest.i_sd_parm2;
+                let r1 = p.get_temp_reg();
+                p.vdbe().add_op2(op::IS_NULL, reg_result, i_break);
+                let k = i32::from(i2 < 0);
+                p.vdbe()
+                    .add_op3(op::MAKE_RECORD, reg_result + k, n_result_col - k, r1);
+                if i2 < 0 {
+                    p.vdbe().add_op3(op::INSERT, i_parm, r1, reg_result);
+                } else {
+                    p.vdbe()
+                        .add_op4_int(op::IDX_INSERT, i_parm, r1, reg_result, i2);
+                }
+            }
+        }
         srt::MEM => {
             if let (Some(st), Some(ob)) = (sort.as_deref_mut(), order_by.as_deref_mut()) {
                 push_onto_sorter(
@@ -859,6 +878,38 @@ fn copy_sort_order(p1: &mut ExprList, p2: Option<&ExprList>) -> bool {
     }
 }
 
+/// `sameSrcAlias`: whether a FROM item other than `p0` (the first of
+/// `src` if `skip_first`) has its table and alias.
+fn same_src_alias(p0: &SrcItem, src: &SrcList, skip_first: bool) -> bool {
+    for (i, p1) in src.a.iter().enumerate() {
+        if skip_first && i == 0 {
+            continue;
+        }
+        let same_tab = match (&p0.tab, &p1.tab) {
+            (Some(TabRef::Eph(a)), Some(TabRef::Eph(b))) => std::sync::Arc::ptr_eq(&a.0, &b.0),
+            (a, b) => a == b,
+        };
+        let same_alias = match (&p0.z_alias, &p1.z_alias) {
+            (None, None) => true,
+            (Some(a), Some(b)) => crate::util::strings::str_icmp(a, b) == 0,
+            _ => false,
+        };
+        if same_tab && same_alias {
+            return true;
+        }
+        if let SrcU4::Subq(sq) = &p1.u4 {
+            if p1.fg.is_subquery && sq.select.sel_flags & sf::NESTED_FROM != 0 {
+                if let Some(inner) = sq.select.src.as_deref() {
+                    if same_src_alias(p0, inner, false) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
 /// `sqlite3Select`: code `s`, sending its rows to `dest`.  True on error.
 #[allow(clippy::too_many_lines)]
 pub fn select_code(p: &mut Parse, s: &mut Select, dest: &mut SelectDest) -> bool {
@@ -890,6 +941,24 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
     if p.n_err > 0 {
         p.explain_pop();
         return true;
+    }
+    if s.sel_flags & sf::UF_SRC_CHECK != 0 {
+        let src = s.src.as_deref().expect("a FROM clause");
+        if same_src_alias(&src.a[0], src, true) {
+            let p0 = &src.a[0];
+            let name = match (&p0.z_alias, &p0.tab) {
+                (Some(a), _) => a.clone(),
+                (None, Some(TabRef::Schema { name, .. })) => name.clone(),
+                _ => p0.z_name.clone().unwrap_or_default(),
+            };
+            p.error_msg(format!(
+                "target object/alias may not appear in FROM clause: {}",
+                crate::util::bstr::bstr(&name)
+            ));
+            p.explain_pop();
+            return true;
+        }
+        s.sel_flags &= !sf::UF_SRC_CHECK;
     }
     if subquery_prep(p, s, dest) {
         p.explain_pop();
