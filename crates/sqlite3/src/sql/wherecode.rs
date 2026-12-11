@@ -522,6 +522,42 @@ fn code_in_term(
     }
 }
 
+/// `filterPullDown`: checks the Bloom filters of inner loops as early as
+/// their keys are known.
+fn filter_pull_down(
+    p: &mut Parse,
+    wi: &mut WhereInfo,
+    i_level: usize,
+    addr_nxt: i32,
+    not_ready: Bitmask,
+) {
+    for il in i_level + 1..wi.levels.len() {
+        let rf = wi.levels[il].reg_filter;
+        if rf == 0 || wi.levels[il].wloop.n_skip != 0 {
+            continue;
+        }
+        if wi.levels[il].wloop.prereq & not_ready != 0 {
+            continue;
+        }
+        let saved_brk = wi.levels[il].addr_brk;
+        wi.levels[il].addr_brk = addr_nxt;
+        if wi.levels[il].wloop.flags() & ws::IPK != 0 {
+            let t = lterm(wi, il, 0);
+            let r = p.get_temp_reg();
+            let r = code_equality_term(p, wi, il, t, 0, false, r);
+            p.vdbe().add_op2(op::MUST_BE_INT, r, addr_nxt);
+            p.vdbe().add_op4_int(op::FILTER, rf, addr_nxt, r, 1);
+        } else {
+            let n_eq = i32::from(wi.levels[il].wloop.n_eq);
+            let (r1, aff) = code_all_equality_terms(p, wi, il, false, 0);
+            code_apply_affinity(p, r1, n_eq, Some(&aff));
+            p.vdbe().add_op4_int(op::FILTER, rf, addr_nxt, r1, n_eq);
+        }
+        wi.levels[il].reg_filter = 0;
+        wi.levels[il].addr_brk = saved_brk;
+    }
+}
+
 /// `codeEqualityTerm`
 fn code_equality_term(
     p: &mut Parse,
@@ -771,8 +807,11 @@ pub fn code_one_loop_start(
             p.release_temp_reg(i_release);
         }
         let addr_nxt = wi.levels[i_level].addr_nxt;
-        if wi.levels[i_level].reg_filter != 0 {
-            p.not_yet("a Bloom filter");
+        let rf = wi.levels[i_level].reg_filter;
+        if rf != 0 {
+            p.vdbe().add_op2(op::MUST_BE_INT, i_rowid, addr_nxt);
+            p.vdbe().add_op4_int(op::FILTER, rf, addr_nxt, i_rowid, 1);
+            filter_pull_down(p, wi, i_level, addr_nxt, not_ready);
         }
         p.vdbe().add_op3(op::SEEK_ROWID, i_cur, addr_nxt, i_rowid);
         wi.levels[i_level].op = op::NOOP;
@@ -1141,8 +1180,12 @@ fn code_indexed_loop(
             p.vdbe().add_op2(op::INTEGER, 1, reg_bignull);
             p.vdbe().comment("NULL-scan pass ctr");
         }
-        if wi.levels[i_level].reg_filter != 0 {
-            p.not_yet("a Bloom filter");
+        let rf = wi.levels[i_level].reg_filter;
+        if rf != 0 {
+            let addr_nxt = wi.levels[i_level].addr_nxt;
+            p.vdbe()
+                .add_op4_int(op::FILTER, rf, addr_nxt, reg_base, n_eq as i32);
+            filter_pull_down(p, wi, i_level, addr_nxt, not_ready);
         }
         let mut o = START_OP[(usize::from(start_constraints) << 2)
             + (usize::from(start_eq) << 1)
@@ -1287,22 +1330,357 @@ fn code_indexed_loop(
     }
 }
 
+/// `sqlite3ExprCodeLoadIndexColumn` for an index on table columns.
+fn load_index_column(
+    p: &mut Parse,
+    tab: &Table,
+    idx: &Index,
+    i_tab_cur: i32,
+    j: usize,
+    reg_out: i32,
+) {
+    let c = idx.ai_column[j];
+    if c == super::schema::XN_EXPR {
+        p.not_yet("an index on an expression");
+        return;
+    }
+    super::exprcode::code_get_column_of_table(p, tab, i_tab_cur, i32::from(c), reg_out);
+}
+
+/// `sqlite3GenerateIndexKey` (no prefix, no partial index, no prior key):
+/// the first register of the key.
+fn generate_index_key(
+    p: &mut Parse,
+    tab: &Table,
+    idx: &Index,
+    i_data_cur: i32,
+    reg_out: i32,
+) -> i32 {
+    let n_col = i32::from(idx.n_column);
+    let reg_base = p.get_temp_range(n_col);
+    for j in 0..n_col as usize {
+        load_index_column(p, tab, idx, i_data_cur, j, reg_base + j as i32);
+        if idx.ai_column[j] >= 0 {
+            p.vdbe().delete_prior_opcode(op::REAL_AFFINITY);
+        }
+    }
+    if reg_out != 0 {
+        p.vdbe().add_op3(op::MAKE_RECORD, reg_base, n_col, reg_out);
+    }
+    p.release_temp_range(reg_base, n_col);
+    reg_base
+}
+
+/// `sqlite3WhereExplainBloomFilter`
+fn explain_bloom_filter(p: &mut Parse, wi: &WhereInfo, i_level: usize) {
+    let lv = &wi.levels[i_level];
+    let it = &wi.ctx.src.a[lv.i_from];
+    let tab = &wi.ctx.tabs[lv.i_from];
+    let l = &lv.wloop;
+    let mut s = b"BLOOM FILTER ON ".to_vec();
+    match &it.z_alias {
+        Some(a) => s.extend_from_slice(a),
+        None => s.extend(super::select::src_item_name(it)),
+    }
+    s.extend_from_slice(b" (");
+    if l.flags() & ws::IPK != 0 {
+        if tab.i_pkey >= 0 {
+            s.extend_from_slice(&tab.cols[tab.i_pkey as usize].name);
+            s.extend_from_slice(b"=?");
+        } else {
+            s.extend_from_slice(b"rowid=?");
+        }
+    } else if let Some(idx) = wi.level_index(lv) {
+        for i in usize::from(l.n_skip)..usize::from(l.n_eq) {
+            if i > usize::from(l.n_skip) {
+                s.extend_from_slice(b" AND ");
+            }
+            s.extend(index_column_name(tab, idx, i));
+            s.extend_from_slice(b"=?");
+        }
+    }
+    s.push(b')');
+    let v = p.vdbe();
+    let parent = v.addr_explain;
+    let addr = v.current_addr();
+    v.add_op3(op::EXPLAIN, addr, parent, 0);
+    v.change_p4(-1, P4::Str(s));
+}
+
 /// `constructAutomaticIndex`
+#[allow(clippy::too_many_lines)]
 pub fn construct_automatic_index(
     p: &mut Parse,
-    _wi: &mut WhereInfo,
-    _not_ready: Bitmask,
-    _i_level: usize,
+    wi: &mut WhereInfo,
+    not_ready: Bitmask,
+    i_level: usize,
 ) {
-    p.not_yet("an automatic index");
+    let addr_init = p.vdbe().add_op0(op::ONCE);
+    let i_from = wi.levels[i_level].i_from;
+    let tab = wi.ctx.tabs[i_from].clone();
+    let mut partial: Option<Box<Expr>> = None;
+    let mut idx_cols: Bitmask = 0;
+    let mut l_term: Vec<Option<TermRef>> = Vec::new();
+    let mut drive: Vec<usize> = Vec::new();
+    for ti in 0..wi.ctx.wc.a.len() {
+        let t = &wi.ctx.wc.a[ti];
+        if t.flags() & term::VIRTUAL == 0
+            && super::selectcode::is_single_table_constraint(&t.expr, &wi.ctx.src, i_from, false)
+        {
+            let e = super::expr::expr_dup(&t.expr);
+            partial = super::expr::expr_and(p, partial, Some(e));
+        }
+        let t = &wi.ctx.wc.a[ti];
+        if term_can_drive_index(p, t, &wi.ctx, i_from, not_ready) {
+            let i_col = t.left_column;
+            let m = if i_col >= 63 {
+                1u64 << 63
+            } else {
+                1u64 << i_col
+            };
+            if idx_cols & m == 0 {
+                l_term.push(Some(TermRef { c: 0, i: ti as u16 }));
+                drive.push(ti);
+                idx_cols |= m;
+            }
+        }
+    }
+    let n_eq = l_term.len();
+    let col_used = wi.ctx.src.a[i_from].col_used;
+    let mut extra_cols: Bitmask = if tab.is_view() {
+        !idx_cols
+    } else {
+        col_used & (!idx_cols | (1u64 << 63))
+    };
+    if !tab.has_rowid() {
+        for (i, c) in tab.cols.iter().enumerate() {
+            if c.col_flags & super::schema::colflag::PRIMKEY == 0 {
+                continue;
+            }
+            if i >= 63 {
+                extra_cols |= 1u64 << 63;
+                break;
+            }
+            if idx_cols & (1u64 << i) != 0 {
+                continue;
+            }
+            extra_cols |= 1u64 << i;
+        }
+    }
+    let mx_bit_col = tab.cols.len().min(63);
+    let mut n_key_col = n_eq;
+    for i in 0..mx_bit_col {
+        if extra_cols & (1u64 << i) != 0 {
+            n_key_col += 1;
+        }
+    }
+    if col_used & (1u64 << 63) != 0 {
+        n_key_col += tab.cols.len() - 63;
+    }
+    let has_rowid = tab.has_rowid();
+    let n_column = n_key_col + usize::from(has_rowid);
+    let mut idx = Index {
+        name: b"auto-index".to_vec(),
+        table: tab.name.clone(),
+        n_key_col: n_key_col as u16,
+        n_column: n_column as u16,
+        sort_order: vec![0; n_column],
+        ai_row_log_est: vec![0; n_column + 1],
+        ..Default::default()
+    };
+    let mut use_bloom = true;
+    for &ti in &drive {
+        let t = &wi.ctx.wc.a[ti];
+        idx.ai_column.push(t.left_column as i16);
+        let x = t.expr.clone();
+        let c = super::exprcode::expr_compare_coll(p, &x);
+        if !c
+            .as_ref()
+            .map_or(true, |c| c.name.eq_ignore_ascii_case("BINARY"))
+        {
+            use_bloom = false;
+        }
+        idx.coll
+            .push(c.map_or_else(|| b"BINARY".to_vec(), |c| c.name.as_bytes().to_vec()));
+        idx.coll_dflt.push(false);
+    }
+    for i in 0..mx_bit_col {
+        if extra_cols & (1u64 << i) != 0 {
+            idx.ai_column.push(i as i16);
+            idx.coll.push(b"BINARY".to_vec());
+            idx.coll_dflt.push(true);
+        }
+    }
+    if col_used & (1u64 << 63) != 0 {
+        for i in 63..tab.cols.len() {
+            idx.ai_column.push(i as i16);
+            idx.coll.push(b"BINARY".to_vec());
+            idx.coll_dflt.push(true);
+        }
+    }
+    if has_rowid {
+        idx.ai_column.push(super::schema::XN_ROWID);
+        idx.coll.push(b"BINARY".to_vec());
+        idx.coll_dflt.push(true);
+    }
+    {
+        let lp = &mut wi.levels[i_level].wloop;
+        lp.l_term = l_term;
+        lp.n_eq = n_eq as u16;
+        lp.set_flags(ws::COLUMN_EQ | ws::IDX_ONLY | ws::INDEXED | ws::AUTO_INDEX);
+    }
+    let i_idx_cur = p.n_tab;
+    p.n_tab += 1;
+    wi.levels[i_level].i_idx_cur = i_idx_cur;
+    p.vdbe()
+        .add_op2(op::OPEN_AUTOINDEX, i_idx_cur, n_key_col as i32 + 1);
+    p.set_p4_key_info(&idx);
+    let mut c = b"for ".to_vec();
+    c.extend_from_slice(&tab.name);
+    p.vdbe().comment(c);
+    let idx = std::rc::Rc::new(idx);
+    wi.levels[i_level].wloop.index = IdxRef::Auto(idx.clone());
+    if use_bloom {
+        explain_bloom_filter(p, wi, i_level);
+        p.n_mem += 1;
+        wi.levels[i_level].reg_filter = p.n_mem;
+        let rf = p.n_mem;
+        p.vdbe().add_op2(op::BLOB, 10000, rf);
+    }
+    let i_tab_cur = wi.levels[i_level].i_tab_cur;
+    let via_coroutine = wi.ctx.src.a[i_from].fg.via_coroutine;
+    let (addr_top, addr_counter, reg_result) = if via_coroutine {
+        let super::ast::SrcU4::Subq(q) = &wi.ctx.src.a[i_from].u4 else {
+            unreachable!()
+        };
+        let (reg_yield, fill, reg_result) = (q.reg_return, q.addr_fill_sub, q.reg_result);
+        let ac = p.vdbe().add_op2(op::INTEGER, 0, 0);
+        p.vdbe().add_op3(op::INIT_COROUTINE, reg_yield, 0, fill);
+        let at = p.vdbe().add_op1(op::YIELD, reg_yield);
+        let mut c = b"next row of ".to_vec();
+        c.extend_from_slice(&tab.name);
+        p.vdbe().comment(c);
+        (at, ac, reg_result)
+    } else {
+        let halt = wi.levels[i_level].addr_halt;
+        (p.vdbe().add_op2(op::REWIND, i_tab_cur, halt), 0, 0)
+    };
+    let mut i_continue = 0;
+    if let Some(mut pe) = partial {
+        i_continue = p.make_label();
+        super::exprcode::if_false(p, &mut pe, i_continue, super::codegen::JUMPIFNULL);
+        wi.levels[i_level].wloop.add_flags(ws::PARTIALIDX);
+    }
+    let reg_record = p.get_temp_reg();
+    let reg_base = generate_index_key(p, &tab, &idx, i_tab_cur, reg_record);
+    let rf = wi.levels[i_level].reg_filter;
+    if rf != 0 {
+        p.vdbe()
+            .add_op4_int(op::FILTER_ADD, rf, 0, reg_base, n_eq as i32);
+    }
+    p.vdbe().add_op2(op::IDX_INSERT, i_idx_cur, reg_record);
+    p.vdbe().change_p5(0x10);
+    if i_continue != 0 {
+        p.resolve_label(i_continue);
+    }
+    if via_coroutine {
+        p.vdbe()
+            .change_p2(addr_counter, reg_base + n_key_col as i32);
+        super::where_::translate_column_to_copy(p, addr_top, i_tab_cur, reg_result, i_idx_cur);
+        p.vdbe().goto(addr_top);
+        wi.ctx.src.a[i_from].fg.via_coroutine = false;
+        p.vdbe().jump_here(addr_top);
+    } else {
+        p.vdbe().add_op2(op::NEXT, i_tab_cur, addr_top + 1);
+        p.vdbe().change_p5(3); // SQLITE_STMTSTATUS_AUTOINDEX
+        if wi.ctx.src.a[i_from].fg.jointype & jt::LEFT != 0 {
+            p.vdbe().jump_here(addr_top);
+        }
+    }
+    p.release_temp_reg(reg_record);
+    p.vdbe().jump_here(addr_init);
 }
 
 /// `sqlite3ConstructBloomFilter`
 pub fn construct_bloom_filter(
     p: &mut Parse,
-    _wi: &mut WhereInfo,
-    _i_level: usize,
-    _not_ready: Bitmask,
+    wi: &mut WhereInfo,
+    i_level: usize,
+    not_ready: Bitmask,
 ) {
-    p.not_yet("a Bloom filter");
+    let saved_part = std::mem::take(&mut p.idx_part_expr);
+    let addr_once = p.vdbe().add_op0(op::ONCE);
+    let mut i_level = i_level;
+    loop {
+        explain_bloom_filter(p, wi, i_level);
+        let addr_cont = p.make_label();
+        let i_cur = wi.levels[i_level].i_tab_cur;
+        p.n_mem += 1;
+        wi.levels[i_level].reg_filter = p.n_mem;
+        let rf = p.n_mem;
+        let i_src = wi.levels[i_level].i_from;
+        let tab = wi.ctx.tabs[i_src].clone();
+        let sz = crate::util::logest::log_est_to_int(tab.n_row_log_est).clamp(10000, 10_000_000);
+        p.vdbe().add_op2(op::BLOB, sz as i32, rf);
+        let addr_top = p.vdbe().add_op1(op::REWIND, i_cur);
+        for ti in 0..wi.ctx.wc.a.len() {
+            let t = &wi.ctx.wc.a[ti];
+            if t.flags() & term::VIRTUAL == 0
+                && super::selectcode::is_single_table_constraint(&t.expr, &wi.ctx.src, i_src, false)
+            {
+                let mut e = t.expr.clone();
+                super::exprcode::if_false(p, &mut e, addr_cont, super::codegen::JUMPIFNULL);
+            }
+        }
+        let flags = wi.levels[i_level].wloop.flags();
+        if flags & ws::IPK != 0 {
+            let r1 = p.get_temp_reg();
+            p.vdbe().add_op2(op::ROWID, i_cur, r1);
+            p.vdbe().add_op4_int(op::FILTER_ADD, rf, 0, r1, 1);
+            p.release_temp_reg(r1);
+        } else {
+            let idx = wi
+                .level_index(&wi.levels[i_level])
+                .cloned()
+                .expect("an index");
+            let n = usize::from(wi.levels[i_level].wloop.n_eq);
+            let r1 = p.get_temp_range(n as i32);
+            for jj in 0..n {
+                load_index_column(p, &tab, &idx, i_cur, jj, r1 + jj as i32);
+            }
+            p.vdbe().add_op4_int(op::FILTER_ADD, rf, 0, r1, n as i32);
+            p.release_temp_range(r1, n as i32);
+        }
+        p.resolve_label(addr_cont);
+        let tc = wi.levels[i_level].i_tab_cur;
+        p.vdbe().add_op2(op::NEXT, tc, addr_top + 1);
+        p.vdbe().jump_here(addr_top);
+        {
+            let lp = &wi.levels[i_level].wloop;
+            lp.set_flags(lp.flags() & !ws::BLOOMFILTER);
+        }
+        let n_level = wi.levels.len();
+        loop {
+            i_level += 1;
+            if i_level >= n_level {
+                break;
+            }
+            let lv = &wi.levels[i_level];
+            if wi.ctx.src.a[lv.i_from].fg.jointype & (jt::LEFT | jt::LTORJ) != 0 {
+                continue;
+            }
+            let lp = &lv.wloop;
+            if lp.prereq & not_ready != 0 {
+                continue;
+            }
+            if lp.flags() & (ws::BLOOMFILTER | ws::COLUMN_IN) == ws::BLOOMFILTER {
+                break;
+            }
+        }
+        if i_level >= n_level {
+            break;
+        }
+    }
+    p.vdbe().jump_here(addr_once);
+    p.idx_part_expr = saved_part;
 }

@@ -952,7 +952,7 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
             dist.is_tnct = 2;
         }
     }
-    let n_result = s.e_list.as_ref().map_or(0, |l| l.a.len());
+    let mut n_result = s.e_list.as_ref().map_or(0, |l| l.a.len());
     if let Some(ob) = order_by.as_deref() {
         let k = key_info_from_expr_list(p, ob, 0, n_result);
         sort.i_ecursor = p.n_tab;
@@ -971,6 +971,22 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
     if dest.e_dest == srt::EPHEM_TAB {
         p.vdbe()
             .add_op2(op::OPEN_EPHEMERAL, dest.i_sd_parm, n_result as i32);
+        if s.sel_flags & sf::NESTED_FROM != 0 {
+            // Result columns that are never used: the trailing ones go,
+            // the others become NULL.
+            let el = s.e_list.as_deref_mut().expect("a result set");
+            while el.a.len() > 1 && !el.a[el.a.len() - 1].b_used {
+                el.a.pop();
+            }
+            for it in &mut el.a {
+                if !it.b_used {
+                    if let Some(e) = it.expr.as_deref_mut() {
+                        e.op = tk::NULL;
+                    }
+                }
+            }
+            n_result = el.a.len();
+        }
     }
     let i_end = p.make_label();
     if s.sel_flags & sf::FIXED_LIMIT == 0 {
@@ -3766,7 +3782,7 @@ fn code_from_subqueries(p: &mut Parse, s: &mut Select) -> bool {
 }
 
 /// `sqlite3ExprIsSingleTableConstraint`
-fn is_single_table_constraint(e: &Expr, src: &SrcList, i_src: usize, allow_subq: bool) -> bool {
+pub fn is_single_table_constraint(e: &Expr, src: &SrcList, i_src: usize, allow_subq: bool) -> bool {
     let it = &src.a[i_src];
     if it.fg.jointype & jt::LTORJ != 0 {
         return false;

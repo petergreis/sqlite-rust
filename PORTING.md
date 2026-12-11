@@ -689,8 +689,12 @@ statements see the tables earlier ones made), run in order.  The steps:
    `pushDownWhereTerms`, `disableUnusedSubqueryResultColumns`,
    `countOfViewOptimization`, co-routines, materialization (reused for
    CTEs and self-joined views) and recursive CTEs
-   (`generateWithRecursiveQuery`, with the queue destinations).
-   Still to come: automatic indexes, Bloom filters, the OR-of-indexes loop,
+   (`generateWithRecursiveQuery`, with the queue destinations).  6e ✅:
+   automatic indexes (`constructAutomaticIndex`, partial and from
+   co-routines) and Bloom filters (`sqlite3ConstructBloomFilter`,
+   `filterPullDown`), and the trimming of unused columns of a nested
+   FROM.
+   Still to come: the OR-of-indexes loop,
    indexes on expressions, generated columns, RIGHT JOIN, and IN with a
    table on the right.
 7. `INSERT`, `UPDATE`, `DELETE`, `UPSERT`, `RETURNING`; triggers and
@@ -815,11 +819,10 @@ Checks for step 3a:
 
 Checks for step 6:
 
-* `golden_code` (as for step 5): 8,907 SELECT statements compared (7,695
-  programs, 1,212 errors), all matching.  Skipped (861): window functions
-  (361), RIGHT JOIN (285), automatic indexes (65), indexes on expressions
-  (24), generated columns (17), the OR-of-indexes loop (15), a Bloom
-  filter (1), and the step-4 skips.  (Most of the RIGHT JOINs were hidden
+* `golden_code` (as for step 5): 8,973 SELECT statements compared (7,761
+  programs, 1,212 errors), all matching.  Skipped (795): window functions
+  (361), RIGHT JOIN (285), indexes on expressions (24), generated columns
+  (17), the OR-of-indexes loop (15), and the step-4 skips.  (Most of the RIGHT JOINs were hidden
   behind subqueries in FROM before 6d.)  `code_extra.sql` gained the
   6d statements.  Regenerate `code.txt` with an empty work folder: the
   corpus attaches files there, and files left from a run change the
