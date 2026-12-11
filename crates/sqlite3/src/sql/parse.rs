@@ -136,6 +136,27 @@ pub struct Parse<'a> {
     pub gen_notavail: Vec<(Vec<u8>, i32)>,
     /// `pAinc`: the AUTOINCREMENT tables written (newest first).
     pub ainc: Vec<super::insert::AutoincInfo>,
+    /// `pTriggerTab`: the table whose trigger this parse codes.
+    pub trigger_tab: Option<Box<super::schema::Table>>,
+    /// `eTriggerOp`
+    pub e_trigger_op: u8,
+    /// `eOrconf`
+    pub e_orconf: u8,
+    /// `oldmask`: the `old.*` columns the trigger reads.
+    pub oldmask: u32,
+    /// `newmask`: the `new.*` columns the trigger reads.
+    pub newmask: u32,
+    /// How deep in trigger programs this parse is (0: the statement
+    /// itself, C's `pToplevel==0`).  The state C keeps on the top-level
+    /// parse (`cookieMask`, `writeMask`, `isMultiWrite`, `mayAbort`, the
+    /// table locks, `pAinc`, `pTriggerPrg`) moves into a trigger's parse
+    /// while it is coded, and back.
+    pub sub_depth: u32,
+    /// `pTriggerPrg`: the trigger programs coded for the statement.
+    pub trigger_prgs: Vec<super::trigger_code::TriggerPrg>,
+    /// In a trigger's parse, the top-level parse's `nMem` (AUTOINCREMENT
+    /// registers live in the top-level program).
+    pub top_n_mem: i32,
     /// The tables whose own expressions (generated columns, index
     /// expressions) are being coded: `TabRef::Owner` columns refer to the
     /// last.
@@ -223,6 +244,14 @@ impl<'a> Parse<'a> {
             gen_busy: Vec::new(),
             gen_notavail: Vec::new(),
             ainc: Vec::new(),
+            trigger_tab: None,
+            e_trigger_op: 0,
+            e_orconf: 0,
+            oldmask: 0,
+            newmask: 0,
+            sub_depth: 0,
+            trigger_prgs: Vec::new(),
+            top_n_mem: 0,
             owner_tabs: Vec::new(),
             table_locks: Vec::new(),
             agg_infos: Vec::new(),

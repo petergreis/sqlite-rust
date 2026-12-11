@@ -185,24 +185,42 @@ static char *snapshot(sqlite3 *db){
   return zOut;
 }
 
-/* The listing of the statement's program, as text. */
+/* The listing of the statement's program, as text, then that of each
+** trigger program it calls (in the order first called, breadth first),
+** after a "sub NMEM NCSR" line. */
 static char *listing(sqlite3_stmt *pStmt, int *pnOp){
   Vdbe *v = (Vdbe*)pStmt;
   char *z = 0;
   size_t n = 0;
   FILE *f = open_memstream(&z, &n);
-  int i;
-  for(i=0; i<v->nOp; i++){
-    Op *pOp = &v->aOp[i];
-    char *zP4 = sqlite3VdbeDisplayP4(v->db, pOp);
-    fprintf(f, "%s %d %d %d ", sqlite3OpcodeName(pOp->opcode),
-            pOp->p1, pOp->p2, pOp->p3);
-    hexOut(f, (const unsigned char*)zP4, zP4 ? (int)strlen(zP4) : 0);
-    fprintf(f, " %x ", pOp->p5);
-    hexOut(f, (const unsigned char*)pOp->zComment,
-           pOp->zComment ? (int)strlen(pOp->zComment) : 0);
-    fprintf(f, "\n");
-    sqlite3_free(zP4);
+  int i, k;
+  SubProgram *aSub[200];
+  int nSub = 0;
+  Op *aOp = v->aOp;
+  int nOp = v->nOp;
+  for(k=-1; k<nSub; k++){
+    if( k>=0 ){
+      aOp = aSub[k]->aOp;
+      nOp = aSub[k]->nOp;
+      fprintf(f, "sub %d %d\n", aSub[k]->nMem, aSub[k]->nCsr);
+    }
+    for(i=0; i<nOp; i++){
+      Op *pOp = &aOp[i];
+      char *zP4 = sqlite3VdbeDisplayP4(v->db, pOp);
+      fprintf(f, "%s %d %d %d ", sqlite3OpcodeName(pOp->opcode),
+              pOp->p1, pOp->p2, pOp->p3);
+      hexOut(f, (const unsigned char*)zP4, zP4 ? (int)strlen(zP4) : 0);
+      fprintf(f, " %x ", pOp->p5);
+      hexOut(f, (const unsigned char*)pOp->zComment,
+             pOp->zComment ? (int)strlen(pOp->zComment) : 0);
+      fprintf(f, "\n");
+      sqlite3_free(zP4);
+      if( pOp->p4type==P4_SUBPROGRAM && nSub<200 ){
+        int j;
+        for(j=0; j<nSub && aSub[j]!=pOp->p4.pProgram; j++){}
+        if( j==nSub ) aSub[nSub++] = pOp->p4.pProgram;
+      }
+    }
   }
   fclose(f);
   *pnOp = v->nOp;

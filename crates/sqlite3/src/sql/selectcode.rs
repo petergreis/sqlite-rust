@@ -567,6 +567,11 @@ fn select_inner_loop_src(
             let r1 = p.get_temp_range(n_prefix_reg + 1);
             p.vdbe()
                 .add_op3(op::MAKE_RECORD, reg_result, n_result_col, r1 + n_prefix_reg);
+            if e_dest == srt::TABLE && dest.i_sd_parm2 != 0 {
+                // OPFLAG_NOCHNG_MAGIC: an UPDATE ... FROM of a view (the
+                // SQLITE_DEBUG build the golden listings come from marks it).
+                p.vdbe().change_p5(0x6d);
+            }
             if e_dest == srt::DIST_FIFO {
                 let v = p.vdbe();
                 let addr = v.current_addr() + 4;
@@ -704,6 +709,7 @@ fn select_inner_loop_src(
             p.release_temp_reg(r1);
             p.release_temp_range(r2, n_key + 2);
         }
+        srt::DISCARD => {}
         _ => p.not_yet("a queue destination"),
     }
     if sort.is_none() && s.i_limit != 0 {

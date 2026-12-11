@@ -894,13 +894,64 @@ pub fn expr_code_target(p: &mut Parse, e: &mut Expr, target: i32) -> i32 {
         }
         tk::CASE => code_case(p, e, target),
         tk::RAISE => {
-            if p.nested == 0 {
+            if p.trigger_tab.is_none() && p.nested == 0 {
                 p.error_msg("RAISE() may only be used within a trigger-program");
                 return 0;
             }
-            p.not_yet("RAISE");
+            if e.aff_expr == super::ast::oe::ABORT {
+                p.may_abort();
+            }
+            if e.aff_expr == super::ast::oe::IGNORE {
+                p.vdbe()
+                    .add_op2(op::HALT, 0, i32::from(super::ast::oe::IGNORE));
+            } else {
+                let (r1, f1) = match e.left.as_deref_mut() {
+                    Some(l) => expr_code_temp(p, l),
+                    None => (0, 0),
+                };
+                free1 = f1;
+                let err = if p.trigger_tab.is_some() {
+                    crate::error::ErrorCode::CONSTRAINT_TRIGGER.0
+                } else {
+                    crate::error::ErrorCode::ERROR.0
+                };
+                p.vdbe().add_op3(op::HALT, err, i32::from(e.aff_expr), r1);
+            }
         }
-        tk::TRIGGER => p.not_yet("a trigger column"),
+        tk::TRIGGER => {
+            let tab = match &e.y {
+                ExprY::Tab(t) => super::exprinfo::with_tab(p.db, t, super::schema::Table::clone),
+                _ => None,
+            };
+            let Some(tab) = tab else {
+                p.not_yet("a trigger column");
+                return target;
+            };
+            let i_col = e.i_column;
+            let p1 = e.i_table * (tab.cols.len() as i32 + 1)
+                + 1
+                + i32::from(tab.column_to_storage(i_col));
+            p.vdbe().add_op2(op::PARAM, p1, target);
+            let col = if i_col < 0 {
+                b"rowid".to_vec()
+            } else {
+                tab.cols[i_col as usize].name.clone()
+            };
+            p.comment(format!(
+                "r[{target}]={}.{}",
+                if e.i_table != 0 { "new" } else { "old" },
+                crate::util::bstr::bstr(&col)
+            ));
+            let c_aff = if i_col < 0 {
+                aff::INTEGER
+            } else {
+                tab.cols[i_col as usize].affinity
+            };
+            if i_col >= 0 && c_aff == aff::REAL {
+                p.vdbe().add_op1(op::REAL_AFFINITY, target);
+            }
+            return target;
+        }
         _ => {
             p.vdbe().add_op2(op::NULL, 0, target);
             return target;

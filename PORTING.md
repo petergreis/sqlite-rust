@@ -737,6 +737,23 @@ statements see the tables earlier ones made), run in order.  The steps:
    cut to the key's length in DELETE too, as C's `P4` length does.
    Triggers, foreign keys, RETURNING, UPSERT and virtual tables are still
    skipped.
+   7d ✅: triggers (`sql/trigger_code.rs`: `sqlite3TriggerList`,
+   `TriggersExist`, `codeRowTrigger` with its own parse,
+   `codeTriggerProgram`, `getRowTrigger`, `CodeRowTriggerDirect`,
+   `CodeRowTrigger`, `TriggerColmask`), and the trigger paths of DELETE
+   (`sqlite3MaterializeView`, the OLD.* registers and the re-seek after
+   BEFORE triggers in `GenerateRowDelete`), INSERT (the NEW.* registers
+   and BEFORE triggers, views, the temporary table when a trigger fires)
+   and UPDATE (the old and new column masks, the reload after BEFORE
+   triggers, views, UPDATE ... FROM a view), the replace-trigger rechecks
+   of the constraint checks (`PRAGMA recursive_triggers`), `new.*` and
+   `old.*` in the resolver (`TK_TRIGGER`, coded as `OP_Param`), and
+   `RAISE`.  A trigger's parse borrows the connection from the
+   statement's; the state C keeps on the top-level parse moves into it
+   while it is coded and back after (`Parse::sub_depth`), and the
+   statement's program takes the trigger programs when it is finished.
+   A program's identity for `OP_Program`'s recursion check is a hash of
+   the trigger's database and name (C uses its address).
 8. DDL and the rest: `build.c`, `alter.c`, `attach.c`, `analyze.c`,
    `vacuum.c`, `auth.c`, window functions (`window.c`), `pragma.c`.
 
@@ -764,6 +781,7 @@ statements see the tables earlier ones made), run in order.  The steps:
 | `expr.c` (the code generator), `select.c` (`sqlite3Select` and what it calls, for SELECTs without a FROM clause) | `sql/exprcode.rs`, `sql/selectcode.rs` | 5 ✅ | `sqlite3ExprCodeTarget` (every expression kind: columns of the aggregate context, vectors, `CASE`, `BETWEEN`, `IN` with its subroutine and Bloom filter, `EXISTS` and scalar subqueries with reuse of subroutines by signature, inline functions, `likely()`, the comparison short-cuts, `RAISE` is step 7), `ExprCodeTemp`, `ExprCodeFactorable` and the constant factoring of `sqlite3ExprCodeRunJustOnce`, `ExprCodeExprList`, `ExprIfTrue`/`IfFalse` (with the AND/OR simplification), `FindInIndex` for SELECTs without a FROM clause.  `sqlite3Select`: `selectInnerLoop` (every destination; the queue ones came with recursive CTEs in 6d), DISTINCT (ordered, unordered, unique and the DISTINCT-to-GROUP-BY rewrite), the sorter (`pushOntoSorter`, `generateSortTail`), LIMIT and OFFSET, `multiSelect` (UNION ALL, VALUES lists, and `multiSelectByMerge`, which C 3.54 uses for every other compound), aggregates (`analyzeAggregate`, `havingToWhere`, `resetAccumulator`, `updateAccumulator` with DISTINCT and ORDER BY arguments, `finalizeAggFunctions`, GROUP BY with the sorter or by index, `isSimpleCount`, `minMaxQuery` (6b)). |
 | `whereInt.h`, `whereexpr.c` | `sql/whereint.rs`, `sql/whereexpr.rs` | 6a ✅ | `WhereTerm`, `WhereClause`, `WhereMaskSet`; `sqlite3WhereSplit`, `exprAnalyze` (commuted copies, BETWEEN, OR terms with their AND sub-clauses and the OR-to-IN rewrite, `whereCombineDisjuncts`, LIKE and GLOB prefixes, `IS NOT NULL`, row values and vector IN slices), the usage masks.  A term owns its expression; the terms of a sub-clause record where they came from, and are copied back into the OR term once analyzed (C changes them in place). |
 | `delete.c` | `sql/delete.rs` | 7a ✅ | See step 7 above.  `sqlite3MaterializeView` and the trigger and foreign-key calls come with those. |
+| `trigger.c` (coding) | `sql/trigger_code.rs` | 7d ✅ | See step 7 above.  RETURNING (`codeReturningTrigger` and friends) comes later in step 7. |
 | `update.c` | `sql/update.rs` | 7c ✅ | See step 7 above.  `sqlite3LimitWhere` (ORDER BY and LIMIT on UPDATE and DELETE) needs `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`, which the default build does not set; `updateVirtualTable` comes with Phase 8. |
 | `insert.c`, `build.c` (`sqlite3HaltConstraint`, `UniqueConstraint`, `RowidConstraint`) | `sql/insert.rs` | 7b ✅ | See step 7 above.  `SQLITE_ENABLE_NULL_TRIM` and the pre-update hook are off in the default build, so `sqlite3SetMakeRecordP5` and `codeWithoutRowidPreupdate` are left out.  `sqlite3VdbeVerifyAbortable`'s `OP_Abortable` is coded, as the SQLITE_DEBUG build the golden listings come from does. |
 | `where.c` | `sql/where_.rs` | 6a ✅ | `WhereScan` (with the equivalence classes), `sqlite3WhereFindTerm`, `isDistinctRedundant`, the loop builders (`whereLoopAddBtree`, `whereLoopAddBtreeIndex`, `whereLoopAddOr`, `whereLoopAddAll`, `whereLoopInsert` with its subset tests), the estimates without STAT4, `wherePathSatisfiesOrderBy`, `whereSortingCost`, `computeMxChoice` (the star-query heuristic), `wherePathSolver`, `whereInterstageHeuristic`, `whereShortCut`, `whereOmitNoopJoin`, the Bloom-filter usefulness test, `sqlite3WhereBegin` and `sqlite3WhereEnd` (the index-cursor rewrite, skip-ahead DISTINCT, IN loops, LEFT JOIN null rows). The FROM clause moves into the `WhereInfo` until `WhereEnd` gives it back. |
@@ -879,6 +897,17 @@ Checks for step 7:
   errors), all matching, the UPDATEs (UPDATE ... FROM too) among them.
   Skipped: triggers (282), foreign keys (75), RETURNING (54), UPSERT (14)
   and window functions (361).
+* The listings now include the trigger programs a statement calls
+  (`tools/golden/code_golden.c` and the test print each after a
+  `sub NMEM NCSR` line, in the order first called), so trigger bodies are
+  compared too.  After 7d: 14,559 statements compared (11,640 programs,
+  2,919 errors), all matching, triggers among them.  Skipped: foreign keys
+  (77), RETURNING (54), UPSERT (18) and window functions (363).  Two
+  SQLITE_DEBUG-only details are coded so the listings match:
+  `OPFLAG_NOCHNG_MAGIC` on the `OP_MakeRecord` of an UPDATE ... FROM a
+  view, and (already) `OP_Abortable`.
+* Planted bugs for 7d: 15, all caught once `code_extra.sql` gained two
+  TEMP triggers on one table of `main` (their order).
 * Planted bugs for 7c: 15, all caught once `code_extra.sql` gained a
   table whose CHECK constraint reads only the rowid (it is checked only
   when the rowid changes).

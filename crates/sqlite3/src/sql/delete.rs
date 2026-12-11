@@ -1,17 +1,18 @@
 //! DELETE (`delete.c`): `sqlite3DeleteFrom` and the code that removes a
 //! row and its index entries, which INSERT and UPDATE use too.
 //!
-//! Not yet (Phase 6 step 7): triggers, foreign keys, RETURNING and
-//! virtual tables; DELETE on a view needs an INSTEAD OF trigger, so it
-//! waits for triggers.  There is no authorizer callback yet, so
+//! Not yet (Phase 6 step 7): foreign keys, RETURNING and virtual tables.  There is no authorizer callback yet, so
 //! `sqlite3AuthCheck` always allows.
 
+use super::ast::oe;
 use super::ast::{Expr, SrcList, TabRef};
 use super::codegen::JUMPIFNULL;
 use super::exprcode::{code_get_column_of_table, if_false_dup};
 use super::parse::Parse;
 use super::resolve::{ncf, NameCtx, Resolver};
-use super::schema::{Index, Table, XN_EXPR};
+use super::schema::{Index, Table, Trigger, TRIGGER_AFTER, TRIGGER_BEFORE, XN_EXPR};
+use super::tk;
+use super::trigger_code::{code_row_trigger, trigger_colmask, triggers_exist, TRIGGER_BOTH};
 use super::where_::{self, wf2, ONEPASS_MULTI, ONEPASS_OFF, ONEPASS_SINGLE};
 use crate::connection::flags as cflags;
 use crate::vdbe::exec::{OPFLAG_NCHANGE, OPFLAG_SAVEPOSITION};
@@ -85,27 +86,6 @@ pub fn is_read_only(p: &mut Parse, tab: &Table, has_trigger: bool) -> bool {
         return true;
     }
     false
-}
-
-/// `sqlite3TriggersExist` for the purpose of knowing whether a statement
-/// needs trigger code (which is not ported yet): true if `tab` has any
-/// trigger, or the statement has a RETURNING clause.
-pub fn triggers_exist(p: &Parse, tab: &Table) -> bool {
-    if p.b_returning {
-        return true;
-    }
-    if p.disable_triggers {
-        return false;
-    }
-    if !tab.triggers.is_empty() {
-        return true;
-    }
-    // TEMP triggers on tables of other databases.
-    p.db.dbs.get(1).is_some_and(|d| {
-        d.schema.trig_hash.iter().any(|(_, t)| {
-            t.i_tab_db == tab.i_db && crate::util::strings::str_icmp(&t.table, &tab.name) == 0
-        })
-    })
 }
 
 /// `sqlite3FkRequired` for a DELETE (`aChange` and `chngRowid` zero):
@@ -190,20 +170,18 @@ pub fn delete_from(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<
     let Some(tab) = src_list_lookup(p, &mut src) else {
         return;
     };
-    let has_trigger = triggers_exist(p, &tab);
-    if has_trigger {
-        p.not_yet(if p.b_returning {
-            "RETURNING"
-        } else {
-            "a trigger"
-        });
+    if p.b_returning {
+        p.not_yet("RETURNING");
         return;
     }
-    let mut b_complex = fk_required_for_delete(p, &tab);
-    if b_complex {
+    let (trig, _) = triggers_exist(p, &tab, tk::DELETE, None);
+    let has_trigger = !trig.is_empty();
+    let is_view = tab.is_view();
+    if fk_required_for_delete(p, &tab) {
         p.not_yet("a foreign key");
         return;
     }
+    let mut b_complex = has_trigger;
     if tab.is_virtual() {
         p.not_yet("a virtual table");
         return;
@@ -212,6 +190,10 @@ pub fn delete_from(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<
     if super::select_prep::view_get_column_names(p, &tref) {
         return;
     }
+    // (A view's columns are known now.)
+    let Some(tab) = super::exprinfo::with_tab(p.db, &tref, Table::clone) else {
+        return;
+    };
     if is_read_only(p, &tab, has_trigger) {
         return;
     }
@@ -224,6 +206,9 @@ pub fn delete_from(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<
         p.vdbe().change_cnt_on = true;
     }
     begin_write_operation(p, b_complex, i_db);
+    if is_view {
+        materialize_view(p, &tab, where_.as_deref(), i_tab_cur);
+    }
     // Resolve the names of the WHERE clause.
     let mut r = Resolver {
         p,
@@ -239,7 +224,11 @@ pub fn delete_from(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<
     let p = r.p;
     let src = nc.src.expect("the FROM clause");
     let mut mem_cnt = 0;
-    if p.db.flags & cflags::COUNT_ROWS != 0 && p.nested == 0 && !p.b_returning {
+    if p.db.flags & cflags::COUNT_ROWS != 0
+        && p.nested == 0
+        && p.trigger_tab.is_none()
+        && !p.b_returning
+    {
         p.n_mem += 1;
         mem_cnt = p.n_mem;
         p.vdbe().add_op2(op::INTEGER, 0, mem_cnt);
@@ -373,25 +362,30 @@ pub fn delete_from(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<
             }
             where_::where_end(p, wi.take().expect("the loop"));
         }
-        // Open the table and its indexes for writing.
-        let mut i_addr_once = 0;
-        if e_one_pass == ONEPASS_MULTI {
-            i_addr_once = p.vdbe().add_op0(op::ONCE);
-        }
-        let (_, i_data_cur, i_idx_cur) = open_table_and_indices(
-            p,
-            &tab,
-            op::OPEN_WRITE,
-            where_::OPFLAG_FORDELETE,
-            i_tab_cur,
-            if to_open.is_empty() {
-                None
-            } else {
-                Some(&to_open)
-            },
-        );
-        if e_one_pass == ONEPASS_MULTI {
-            p.vdbe().jump_here_or_pop_inst(i_addr_once);
+        // Open the table and its indexes for writing (unless it is a
+        // view, whose rows are in the table `i_tab_cur` now).
+        let (mut i_data_cur, mut i_idx_cur) = (i_tab_cur, i_tab_cur);
+        if !is_view {
+            let mut i_addr_once = 0;
+            if e_one_pass == ONEPASS_MULTI {
+                i_addr_once = p.vdbe().add_op0(op::ONCE);
+            }
+            let (_, d, x) = open_table_and_indices(
+                p,
+                &tab,
+                op::OPEN_WRITE,
+                where_::OPFLAG_FORDELETE,
+                i_tab_cur,
+                if to_open.is_empty() {
+                    None
+                } else {
+                    Some(&to_open)
+                },
+            );
+            (i_data_cur, i_idx_cur) = (d, x);
+            if e_one_pass == ONEPASS_MULTI {
+                p.vdbe().jump_here_or_pop_inst(i_addr_once);
+            }
         }
         let mut addr_loop = 0;
         if e_one_pass != ONEPASS_OFF {
@@ -409,11 +403,13 @@ pub fn delete_from(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<
         generate_row_delete(
             p,
             &tab,
+            &trig,
             i_data_cur,
             i_idx_cur,
             i_key,
             n_key,
             count,
+            oe::DEFAULT,
             e_one_pass,
             ai_cur_one_pass[1],
         );
@@ -428,24 +424,55 @@ pub fn delete_from(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<
             p.vdbe().jump_here(addr_loop);
         }
     }
+    if p.nested == 0 && p.trigger_tab.is_none() {
+        super::insert::autoincrement_end(p);
+    }
     if mem_cnt != 0 {
         code_change_count(p, mem_cnt, "rows deleted");
     }
 }
 
-/// `sqlite3GenerateRowDelete` (no triggers or foreign keys yet).
+/// `sqlite3MaterializeView`: fills the table `i_cur` with the rows of
+/// view `view` that `where_` selects.
+pub fn materialize_view(p: &mut Parse, view: &Table, where_: Option<&Expr>, i_cur: i32) {
+    let Some(mut from) = super::select::src_list_append(p, None, None, None) else {
+        return;
+    };
+    from.a[0].z_name = Some(view.name.clone());
+    from.a[0].u4 = super::ast::SrcU4::Database(p.db.dbs[view.i_db].name.as_bytes().to_vec());
+    let mut sel = super::select::select_new(
+        p,
+        None,
+        Some(from),
+        where_.map(|w| Box::new(w.clone())),
+        None,
+        None,
+        None,
+        super::ast::sf::INCLUDE_HIDDEN,
+        None,
+    );
+    let mut dest = super::selectcode::SelectDest::new(super::selectcode::srt::EPHEM_TAB, i_cur);
+    super::selectcode::select_code(p, &mut sel, &mut dest);
+}
+
+/// `sqlite3GenerateRowDelete` (no foreign keys yet): deletes the row
+/// whose key is in `i_pk`, firing the triggers of `trig` (with conflict
+/// rule `onconf`).
 #[allow(clippy::too_many_arguments)]
 pub fn generate_row_delete(
     p: &mut Parse,
     tab: &Table,
+    trig: &[Trigger],
     i_data_cur: i32,
     i_idx_cur: i32,
     i_pk: i32,
     n_pk: i32,
     count: bool,
+    onconf: u8,
     e_mode: u8,
     i_idx_no_seek: i32,
 ) {
+    let mut i_idx_no_seek = i_idx_no_seek;
     let i_label = p.make_label();
     let op_seek = if tab.has_rowid() {
         op::NOT_EXISTS
@@ -455,6 +482,36 @@ pub fn generate_row_delete(
     if e_mode == ONEPASS_OFF {
         p.vdbe()
             .add_op4_int(op_seek, i_data_cur, i_label, i_pk, n_pk);
+    }
+    let mut i_old = 0;
+    if !trig.is_empty() {
+        let mask = trigger_colmask(p, trig, None, false, TRIGGER_BOTH, tab, onconf);
+        i_old = p.n_mem + 1;
+        p.n_mem += 1 + tab.cols.len() as i32;
+        p.vdbe().add_op2(op::COPY, i_pk, i_old);
+        for i_col in 0..tab.cols.len() {
+            if mask == 0xffff_ffff || (i_col <= 31 && mask & (1u32 << i_col) != 0) {
+                let kk = i32::from(tab.column_to_storage(i_col as i16));
+                code_get_column_of_table(p, tab, i_data_cur, i_col as i32, i_old + kk + 1);
+            }
+        }
+        let addr_start = p.current_addr();
+        code_row_trigger(
+            p,
+            trig,
+            tk::DELETE,
+            None,
+            TRIGGER_BEFORE,
+            tab,
+            i_old,
+            onconf,
+            i_label,
+        );
+        if addr_start < p.current_addr() {
+            p.vdbe()
+                .add_op4_int(op_seek, i_data_cur, i_label, i_pk, n_pk);
+            i_idx_no_seek = -1;
+        }
     }
     if !tab.is_view() {
         let mut p5 = 0;
@@ -480,6 +537,19 @@ pub fn generate_row_delete(
             p5 |= OPFLAG_SAVEPOSITION;
         }
         p.vdbe().change_p5(p5);
+    }
+    if !trig.is_empty() {
+        code_row_trigger(
+            p,
+            trig,
+            tk::DELETE,
+            None,
+            TRIGGER_AFTER,
+            tab,
+            i_old,
+            onconf,
+            i_label,
+        );
     }
     p.resolve_label(i_label);
 }

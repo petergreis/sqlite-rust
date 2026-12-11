@@ -562,7 +562,52 @@ impl Resolver<'_, '_> {
                     }
                 }
             }
-            // (Triggers' new and old, and upserts' excluded: step 7.)
+            // Triggers' new.* and old.* (upserts' excluded: later in step 7).
+            if cnt == 0 && z_db.is_none() && !self.p.b_returning {
+                if let Some(tt) = self.p.trigger_tab.as_deref() {
+                    let op = self.p.e_trigger_op;
+                    let which = match z_tab.as_deref() {
+                        Some(t) if op != tk::DELETE && str_icmp(b"new", t) == 0 => Some(1),
+                        Some(t) if op != tk::INSERT && str_icmp(b"old", t) == 0 => Some(0),
+                        _ => None,
+                    };
+                    if let Some(w) = which {
+                        e.i_table = w;
+                        cnt_tab += 1;
+                        let n_col = tt.cols.len() as i32;
+                        let mut i_col = match tt.column_index(z_col) {
+                            Some(j) => j as i32,
+                            None if is_rowid(z_col) && tt.visible_rowid() => -1,
+                            None => n_col,
+                        };
+                        if i_col >= 0 && i_col == i32::from(tt.i_pkey) {
+                            i_col = -1;
+                        }
+                        if i_col < n_col {
+                            cnt += 1;
+                            m = None;
+                            e.y = ExprY::Tab(TabRef::Schema {
+                                i_db: tt.i_db,
+                                name: tt.name.clone(),
+                            });
+                            e.i_column = i_col as i16;
+                            e_new_op = tk::TRIGGER;
+                            let bit = if i_col >= 32 {
+                                0xffff_ffff
+                            } else {
+                                1u32 << i_col.max(0)
+                            };
+                            if i_col < 0 {
+                                e.aff_expr = aff::INTEGER;
+                            } else if w == 0 {
+                                self.p.oldmask |= bit;
+                            } else {
+                                self.p.newmask |= bit;
+                            }
+                        }
+                    }
+                }
+            }
             if cnt == 0 && cnt_tab >= 1 {
                 if let Some((mk, mi)) = m {
                     let it = &self.stack[mk].src.as_ref().expect("a FROM clause").a[mi];

@@ -39,7 +39,9 @@ impl Parse<'_> {
     /// use.
     pub fn vdbe(&mut self) -> &mut Vdbe {
         if self.v.is_none() {
-            self.ok_const_factor = true;
+            if self.sub_depth == 0 {
+                self.ok_const_factor = true;
+            }
             let mut v = Vdbe::new();
             v.explain = self.explain;
             v.explain_always = self.explain_always;
@@ -191,6 +193,9 @@ impl Parse<'_> {
         }
         if !self.ainc.is_empty() {
             super::insert::autoincrement_begin(self);
+        }
+        for t in std::mem::take(&mut self.trigger_prgs) {
+            self.vdbe().link_sub_program(t.program);
         }
         if !self.const_expr.is_empty() {
             self.ok_const_factor = false;

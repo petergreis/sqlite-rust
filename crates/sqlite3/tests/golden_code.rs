@@ -73,8 +73,9 @@ fn hex(z: Option<&[u8]>) -> String {
 
 /// The listing of a program, as code_golden.c prints it.
 fn listing(v: &Vdbe) -> String {
-    let mut s = String::new();
-    for o in &v.ops {
+    use sqlite3::vdbe::program::{Op, SubProgram, P4};
+    use std::sync::Arc;
+    fn line(s: &mut String, o: &Op) {
         let p4 = display_p4(o);
         s.push_str(&format!(
             "{} {} {} {} {} {:x} {}\n",
@@ -88,6 +89,30 @@ fn listing(v: &Vdbe) -> String {
             o.p5,
             hex(o.comment.as_deref()),
         ));
+    }
+    // The statement's program, then each trigger program it calls (in the
+    // order first called, breadth first), as code_golden.c prints them.
+    let mut s = String::new();
+    let mut subs: Vec<Arc<SubProgram>> = Vec::new();
+    let scan = |s: &mut String, ops: &[Op], subs: &mut Vec<Arc<SubProgram>>| {
+        for o in ops {
+            line(s, o);
+            if let P4::SubProgram(r) = &o.p4 {
+                if let Some(sp) = r.get() {
+                    if !subs.iter().any(|x| Arc::ptr_eq(x, &sp)) && subs.len() < 200 {
+                        subs.push(sp);
+                    }
+                }
+            }
+        }
+    };
+    scan(&mut s, &v.ops, &mut subs);
+    let mut k = 0;
+    while k < subs.len() {
+        let sp = subs[k].clone();
+        s.push_str(&format!("sub {} {}\n", sp.n_mem(), sp.n_csr()));
+        scan(&mut s, sp.ops(), &mut subs);
+        k += 1;
     }
     s
 }

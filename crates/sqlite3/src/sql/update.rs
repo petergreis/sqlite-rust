@@ -7,7 +7,7 @@
 use super::ast::{ep, oe, sf, Expr, ExprList, SrcList};
 use super::delete::{
     begin_write_operation, code_change_count, generate_row_index_delete, is_read_only, multi_write,
-    open_table_and_indices, src_list_lookup, triggers_exist,
+    open_table_and_indices, src_list_lookup,
 };
 use super::exprcode::{code_get_column_of_table, expr_code};
 use super::insert::{
@@ -17,7 +17,10 @@ use super::insert::{
 use super::parse::Parse;
 use super::resolve::{NameCtx, Resolver};
 use super::schema::{colflag, Index, Table, XN_EXPR};
+use super::schema::{TRIGGER_AFTER, TRIGGER_BEFORE};
 use super::selectcode::{select_code, srt, SelectDest};
+use super::tk;
+use super::trigger_code::{code_row_trigger, trigger_colmask, triggers_exist, TRIGGER_BOTH};
 use super::where_::{self, wf2, ONEPASS_MULTI, ONEPASS_OFF, ONEPASS_SINGLE};
 use crate::connection::flags as cflags;
 use crate::util::bstr::bstr;
@@ -60,6 +63,7 @@ fn update_from_select(
     p: &mut Parse,
     i_eph: i32,
     pk: Option<&Index>,
+    tab: &Table,
     changes: &ExprList,
     src: &SrcList,
     where_: Option<&Expr>,
@@ -68,11 +72,18 @@ fn update_from_select(
     s.a[0].i_cursor = -1;
     s.a[0].tab = None;
     let mut list: Option<Box<ExprList>> = None;
+    let mut e_dest = srt::UPFROM;
     if let Some(k) = pk {
         for i in 0..usize::from(k.n_key_col) {
             let e = expr_row_column(p, i32::from(k.ai_column[i]));
             list = Some(super::expr::list_append(list, Some(e)));
         }
+    } else if tab.is_view() {
+        for i in 0..tab.cols.len() {
+            let e = expr_row_column(p, i as i32);
+            list = Some(super::expr::list_append(list, Some(e)));
+        }
+        e_dest = srt::TABLE;
     } else {
         let e = super::expr::p_expr(p, super::tk::ROW, None, None);
         list = Some(super::expr::list_append(list, Some(e)));
@@ -92,7 +103,7 @@ fn update_from_select(
         None,
     );
     sel.sel_flags |= sf::ORDER_BY_REQD;
-    let mut dest = SelectDest::new(srt::UPFROM, i_eph);
+    let mut dest = SelectDest::new(e_dest, i_eph);
     dest.i_sd_parm2 = pk.map_or(-1, |k| i32::from(k.n_key_col));
     select_code(p, &mut sel, &mut dest);
 }
@@ -138,14 +149,12 @@ pub fn update(
         return;
     };
     let i_db = tab.i_db;
-    if triggers_exist(p, &tab) {
-        p.not_yet(if p.b_returning {
-            "RETURNING"
-        } else {
-            "a trigger"
-        });
+    if p.b_returning {
+        p.not_yet("RETURNING");
         return;
     }
+    let (trig, tmask) = triggers_exist(p, &tab, tk::UPDATE, Some(&changes));
+    let is_view = tab.is_view();
     let n_change_from = if src.a.len() > 1 { changes.a.len() } else { 0 };
     if tab.is_virtual() {
         p.not_yet("a virtual table");
@@ -155,7 +164,11 @@ pub fn update(
     if super::select_prep::view_get_column_names(p, &tref) {
         return;
     }
-    if is_read_only(p, &tab, false) {
+    // (A view's columns are known now.)
+    let Some(tab) = super::exprinfo::with_tab(p.db, &tref, Table::clone) else {
+        return;
+    };
+    if is_read_only(p, &tab, !trig.is_empty()) {
         return;
     }
     let n_col = tab.cols.len();
@@ -320,23 +333,26 @@ pub fn update(
     if p.nested == 0 {
         p.vdbe().change_cnt_on = true;
     }
-    begin_write_operation(p, false, i_db);
+    begin_write_operation(p, !trig.is_empty(), i_db);
     let reg_row_set = reg_idx[n_idx];
     p.n_mem += 1;
     let reg_old_rowid = p.n_mem;
     let mut reg_new_rowid = reg_old_rowid;
     let mut reg_old = 0;
-    if chng_pk {
+    if chng_pk || !trig.is_empty() {
         reg_old = p.n_mem + 1;
         p.n_mem += n_col as i32;
     }
-    if chng_key {
+    if chng_key || !trig.is_empty() {
         p.n_mem += 1;
         reg_new_rowid = p.n_mem;
     }
     let reg_new = p.n_mem + 1;
     p.n_mem += n_col as i32;
 
+    if n_change_from == 0 && is_view {
+        super::delete::materialize_view(p, &tab, where_.as_deref(), i_data_cur);
+    }
     // Resolve the WHERE clause.
     let mut nc = nc;
     if let Some(s) = nc.src.as_deref_mut() {
@@ -353,7 +369,11 @@ pub fn update(
     let label_break = p.make_label();
     let mut label_continue = label_break;
     let mut reg_row_count = 0;
-    if p.db.flags & cflags::COUNT_ROWS != 0 && p.nested == 0 && !p.b_returning {
+    if p.db.flags & cflags::COUNT_ROWS != 0
+        && p.nested == 0
+        && p.trigger_tab.is_none()
+        && !p.b_returning
+    {
         p.n_mem += 1;
         reg_row_count = p.n_mem;
         p.vdbe().add_op2(op::INTEGER, 0, reg_row_count);
@@ -376,7 +396,7 @@ pub fn update(
         p.n_mem += n_change_from as i32;
         p.n_mem += 1;
         reg_key = p.n_mem;
-        let n_eph_col = n_pk + n_change_from as i32;
+        let n_eph_col = n_pk + n_change_from as i32 + if is_view { n_col as i32 } else { 0 };
         i_eph = p.n_tab;
         p.n_tab += 1;
         if pk.is_some() {
@@ -390,7 +410,18 @@ pub fn update(
             }
         }
         if n_change_from > 0 {
-            update_from_select(p, i_eph, pk.as_ref(), &changes, &src, where_.as_deref());
+            update_from_select(
+                p,
+                i_eph,
+                pk.as_ref(),
+                &tab,
+                &changes,
+                &src,
+                where_.as_deref(),
+            );
+            if is_view {
+                i_data_cur = i_eph;
+            }
         }
     }
     let _ = addr_open;
@@ -405,6 +436,7 @@ pub fn update(
     } else {
         let mut flags = wf2::ONEPASS_DESIRED;
         if p.nested == 0
+            && trig.is_empty()
             && !chng_key
             && !b_replace
             && where_.as_deref().map_or(true, |w| !w.has(ep::SUBQUERY))
@@ -489,7 +521,9 @@ pub fn update(
     if e_one_pass == ONEPASS_MULTI && n_idx as i32 - i32::from(ai_cur_one_pass[1] >= 0) > 0 {
         addr_once = p.vdbe().add_op0(op::ONCE);
     }
-    open_table_and_indices(p, &tab, op::OPEN_WRITE, 0, i_base_cur, Some(&to_open));
+    if !is_view {
+        open_table_and_indices(p, &tab, op::OPEN_WRITE, 0, i_base_cur, Some(&to_open));
+    }
     if addr_once != 0 {
         p.vdbe().jump_here_or_pop_inst(addr_once);
     }
@@ -509,7 +543,8 @@ pub fn update(
         label_continue = p.make_label();
         p.vdbe().add_op2(op::REWIND, i_eph, label_break);
         addr_top = p.current_addr();
-        if n_change_from > 0 {
+        if n_change_from > 0 && is_view {
+        } else if n_change_from > 0 {
             if pk.is_some() {
                 for i in 0..n_pk {
                     p.vdbe().add_op3(op::COLUMN, i_eph, i, i_pk + i);
@@ -546,10 +581,22 @@ pub fn update(
         p.may_abort();
     }
     // The old row, as far as needed.
-    if chng_pk {
+    if chng_pk || !trig.is_empty() {
+        let oldmask = trigger_colmask(
+            p,
+            &trig,
+            Some(&changes),
+            false,
+            TRIGGER_BOTH,
+            &tab,
+            on_error,
+        );
         for i in 0..n_col {
             let k = i32::from(tab.column_to_storage(i as i16)) + reg_old;
-            if tab.cols[i].col_flags & colflag::PRIMKEY != 0 {
+            if oldmask == 0xffff_ffff
+                || (i < 32 && oldmask & (1u32 << i) != 0)
+                || tab.cols[i].col_flags & colflag::PRIMKEY != 0
+            {
                 code_get_column_of_table(p, &tab, i_data_cur, i as i32, k);
             } else {
                 p.vdbe().add_op2(op::NULL, 0, k);
@@ -560,6 +607,15 @@ pub fn update(
         }
     }
     // The new row.
+    let newmask = trigger_colmask(
+        p,
+        &trig,
+        Some(&changes),
+        true,
+        TRIGGER_BEFORE,
+        &tab,
+        on_error,
+    );
     let mut k = reg_new;
     #[allow(clippy::needless_range_loop)]
     for i in 0..n_col {
@@ -572,16 +628,19 @@ pub fn update(
         } else {
             let j = xref[i];
             if j >= 0 && n_change_from > 0 {
-                p.vdbe().add_op3(op::COLUMN, i_eph, n_pk + j, k);
+                let n_off = if is_view { n_col as i32 } else { n_pk };
+                p.vdbe().add_op3(op::COLUMN, i_eph, n_off + j, k);
             } else if j >= 0 {
                 let e = changes.a[j as usize]
                     .expr
                     .as_deref_mut()
                     .expect("an expression");
                 expr_code(p, e, k);
-            } else {
+            } else if tmask & TRIGGER_BEFORE == 0 || i > 31 || newmask & (1u32 << i) != 0 {
                 code_get_column_of_table(p, &tab, i_data_cur, i as i32, k);
                 b_finish_seek = false;
+            } else {
+                p.vdbe().add_op2(op::NULL, 0, k);
             }
         }
         k += 1;
@@ -589,60 +648,115 @@ pub fn update(
     if tab.tab_flags & super::schema::tf::HAS_GENERATED != 0 {
         compute_generated_columns(p, reg_new, &tab);
     }
-    // Constraint checks.
-    let replaced = generate_constraint_checks(
-        p,
-        &tab,
-        &ConstraintChecks {
-            reg_idx: &reg_idx,
-            i_data_cur,
-            i_idx_cur,
-            reg_new_data: reg_new_rowid,
-            reg_old_data: reg_old_rowid,
-            pk_chng: chng_key,
-            override_error: on_error,
-            ignore_dest: label_continue,
-            ai_chng: Some(&xref),
-        },
-    );
-    if p.unsupported.is_some() {
-        return;
-    }
-    if replaced || chng_key {
-        if pk.is_some() {
-            p.vdbe()
-                .add_op4_int(op::NOT_FOUND, i_data_cur, label_continue, reg_key, n_key);
-        } else {
-            p.vdbe()
-                .add_op3(op::NOT_EXISTS, i_data_cur, label_continue, reg_old_rowid);
+    // BEFORE triggers.
+    if tmask & TRIGGER_BEFORE != 0 {
+        super::insert::table_affinity(p, &tab, reg_new);
+        code_row_trigger(
+            p,
+            &trig,
+            tk::UPDATE,
+            Some(&changes),
+            TRIGGER_BEFORE,
+            &tab,
+            reg_old_rowid,
+            on_error,
+            label_continue,
+        );
+        if !is_view {
+            // The trigger may have deleted the row, or changed it.
+            if pk.is_some() {
+                p.vdbe()
+                    .add_op4_int(op::NOT_FOUND, i_data_cur, label_continue, reg_key, n_key);
+            } else {
+                p.vdbe()
+                    .add_op3(op::NOT_EXISTS, i_data_cur, label_continue, reg_old_rowid);
+            }
+            let mut k = reg_new;
+            #[allow(clippy::needless_range_loop)]
+            for i in 0..n_col {
+                if tab.cols[i].col_flags & colflag::GENERATED != 0 {
+                    if tab.cols[i].col_flags & colflag::VIRTUAL != 0 {
+                        k -= 1;
+                    }
+                } else if xref[i] < 0 && i as i32 != i32::from(tab.i_pkey) {
+                    code_get_column_of_table(p, &tab, i_data_cur, i as i32, k);
+                }
+                k += 1;
+            }
+            if tab.tab_flags & super::schema::tf::HAS_GENERATED != 0 {
+                compute_generated_columns(p, reg_new, &tab);
+            }
         }
     }
-    generate_row_index_delete(p, &tab, i_data_cur, i_idx_cur, Some(&reg_idx), -1);
-    if b_finish_seek {
-        p.vdbe().add_op1(op::FINISH_SEEK, i_data_cur);
+    if !is_view {
+        // Constraint checks.
+        let replaced = generate_constraint_checks(
+            p,
+            &tab,
+            &ConstraintChecks {
+                reg_idx: &reg_idx,
+                i_data_cur,
+                i_idx_cur,
+                reg_new_data: reg_new_rowid,
+                reg_old_data: reg_old_rowid,
+                pk_chng: chng_key,
+                override_error: on_error,
+                ignore_dest: label_continue,
+                ai_chng: Some(&xref),
+            },
+        );
+        if p.unsupported.is_some() {
+            return;
+        }
+        if replaced || chng_key {
+            if pk.is_some() {
+                p.vdbe()
+                    .add_op4_int(op::NOT_FOUND, i_data_cur, label_continue, reg_key, n_key);
+            } else {
+                p.vdbe()
+                    .add_op3(op::NOT_EXISTS, i_data_cur, label_continue, reg_old_rowid);
+            }
+        }
+        generate_row_index_delete(p, &tab, i_data_cur, i_idx_cur, Some(&reg_idx), -1);
+        if b_finish_seek {
+            p.vdbe().add_op1(op::FINISH_SEEK, i_data_cur);
+        }
+        if chng_key {
+            p.vdbe().add_op2(op::DELETE, i_data_cur, 0);
+        }
+        let flags = OPFLAG_ISUPDATE
+            | if e_one_pass == ONEPASS_MULTI {
+                OPFLAG_SAVEPOSITION
+            } else {
+                0
+            };
+        complete_insertion(
+            p,
+            &tab,
+            i_data_cur,
+            i_idx_cur,
+            reg_new_rowid,
+            &reg_idx,
+            flags,
+            false,
+            false,
+        );
     }
-    if chng_key {
-        p.vdbe().add_op2(op::DELETE, i_data_cur, 0);
-    }
-    let flags = OPFLAG_ISUPDATE
-        | if e_one_pass == ONEPASS_MULTI {
-            OPFLAG_SAVEPOSITION
-        } else {
-            0
-        };
-    complete_insertion(
-        p,
-        &tab,
-        i_data_cur,
-        i_idx_cur,
-        reg_new_rowid,
-        &reg_idx,
-        flags,
-        false,
-        false,
-    );
     if reg_row_count != 0 {
         p.vdbe().add_op2(op::ADD_IMM, reg_row_count, 1);
+    }
+    if !trig.is_empty() {
+        code_row_trigger(
+            p,
+            &trig,
+            tk::UPDATE,
+            Some(&changes),
+            TRIGGER_AFTER,
+            &tab,
+            reg_old_rowid,
+            on_error,
+            label_continue,
+        );
     }
     // The end of the loop.
     if e_one_pass == ONEPASS_SINGLE {
@@ -654,7 +768,7 @@ pub fn update(
         p.vdbe().add_op2(op::NEXT, i_eph, addr_top);
     }
     p.resolve_label(label_break);
-    if p.nested == 0 {
+    if p.nested == 0 && p.trigger_tab.is_none() {
         autoincrement_end(p);
     }
     if reg_row_count != 0 {
