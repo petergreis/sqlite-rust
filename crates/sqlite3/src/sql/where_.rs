@@ -1524,6 +1524,61 @@ pub struct IdxPartExpr {
     pub aff: u8,
 }
 
+/// `IndexedExpr`: an expression of an index on expressions that a loop
+/// reads, so code can take its value from the index.
+#[derive(Debug, Clone)]
+pub struct IndexedExpr {
+    /// `pExpr`
+    pub expr: Box<Expr>,
+    /// `iDataCur`
+    pub i_data_cur: i32,
+    /// `iIdxCur`
+    pub i_idx_cur: i32,
+    /// `iIdxCol`
+    pub i_idx_col: i32,
+    /// `bMaybeNullRow`
+    pub b_maybe_null_row: bool,
+    /// `aff`
+    pub aff: u8,
+    /// `zIdxName`
+    pub idx_name: Vec<u8>,
+}
+
+/// `whereAddIndexedExpr`
+fn add_indexed_expr(
+    p: &mut Parse,
+    tab: &Table,
+    idx: &Index,
+    i_idx_cur: i32,
+    item: &super::ast::SrcItem,
+) {
+    let aff = index_affinity_str(tab, idx);
+    for i in 0..usize::from(idx.n_column) {
+        let j = idx.ai_column[i];
+        let e = if j == super::schema::XN_EXPR {
+            idx.col_expr.as_ref().and_then(|l| l.a[i].expr.clone())
+        } else if j >= 0 && tab.cols[j as usize].col_flags & super::schema::colflag::VIRTUAL != 0 {
+            tab.column_expr(j as usize).map(|x| Box::new(x.clone()))
+        } else {
+            continue;
+        };
+        let Some(e) = e else { continue };
+        let mut c = e.clone();
+        if super::expr::is_constant(None, &mut c) {
+            continue;
+        }
+        p.idx_epr.push(IndexedExpr {
+            expr: e,
+            i_data_cur: item.i_cursor,
+            i_idx_cur,
+            i_idx_col: i as i32,
+            b_maybe_null_row: item.fg.jointype & (jt::LEFT | jt::LTORJ | jt::RIGHT) != 0,
+            aff: aff.get(i).copied().unwrap_or(0),
+            idx_name: idx.name.clone(),
+        });
+    }
+}
+
 /// `wherePartIdxExpr` (the coding half: the columns go into
 /// `pParse->pIdxPartExpr`).
 fn part_idx_expr_record(
@@ -3470,7 +3525,8 @@ pub fn where_begin(
                 i_index_cur = p.n_tab;
                 p.n_tab += 1;
                 if ix.b_has_expr {
-                    p.not_yet("an index on an expression");
+                    let item = wi.ctx.src.a[i_from].clone();
+                    add_indexed_expr(p, &tab, &ix, i_index_cur, &item);
                 }
                 if let Some(w) = ix.part_idx_where.as_deref() {
                     if jointype & jt::RIGHT == 0 {
@@ -3765,6 +3821,15 @@ pub fn where_end(p: &mut Parse, mut wi: Box<WhereInfo>) -> SrcList {
         } else {
             wi.i_end_where
         };
+        if idx.b_has_expr {
+            for x in &mut p.idx_epr {
+                if x.i_idx_cur == lv.i_idx_cur {
+                    x.i_data_cur = -1;
+                    x.i_idx_cur = -1;
+                }
+            }
+        }
+        let mut expridx_cleared = false;
         let mut k = lv.addr_body + 1;
         while k < last {
             let o = p.vdbe().get_op(k).clone();
@@ -3782,12 +3847,12 @@ pub fn where_end(p: &mut Parse, mut wi: Box<WhereInfo>) -> SrcList {
                         let o = p.vdbe().get_op(k);
                         o.p2 = x;
                         o.p1 = lv.i_idx_cur;
-                    } else if lp.flags() & (ws::IDX_ONLY | ws::EXPRIDX) != 0 {
-                        if lp.flags() & ws::IDX_ONLY != 0 {
-                            p.error_msg("internal query planner error");
-                        } else {
-                            p.not_yet("an index on an expression");
-                        }
+                    } else if lp.flags() & ws::IDX_ONLY != 0 {
+                        p.error_msg("internal query planner error");
+                    } else if lp.flags() & ws::EXPRIDX != 0 && !expridx_cleared {
+                        // Not covering after all: the EXPLAIN text says
+                        // so below.
+                        expridx_cleared = true;
                     }
                 } else if o.opcode == op::ROWID {
                     let o = p.vdbe().get_op(k);
@@ -3799,6 +3864,11 @@ pub fn where_end(p: &mut Parse, mut wi: Box<WhereInfo>) -> SrcList {
                 }
             }
             k += 1;
+        }
+        if expridx_cleared {
+            let lpf = wi.levels[i].wloop.flags();
+            wi.levels[i].wloop.set_flags(lpf & !ws::EXPRIDX);
+            super::wherecode::add_explain_text(p, &wi, i, lv.addr_body - 1);
         }
     }
     p.resolve_label(wi.i_break);

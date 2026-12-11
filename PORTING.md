@@ -693,10 +693,13 @@ statements see the tables earlier ones made), run in order.  The steps:
    automatic indexes (`constructAutomaticIndex`, partial and from
    co-routines) and Bloom filters (`sqlite3ConstructBloomFilter`,
    `filterPullDown`), and the trimming of unused columns of a nested
-   FROM.
-   Still to come: the OR-of-indexes loop,
-   indexes on expressions, generated columns, RIGHT JOIN, and IN with a
-   table on the right.
+   FROM.  6f ✅: the OR-of-indexes loop (with the column map of a
+   deferred seek), indexes on expressions (`pIdxEpr`: reading them from
+   the index, in aggregates too, and coding index keys from them) and
+   generated columns of SELECTs (`sqlite3ExprCodeGeneratedColumn`; their
+   code for INSERT and UPDATE is step 7, and so is `OP_TypeCheck` for
+   STRICT tables).
+   Still to come: RIGHT JOIN.
 7. `INSERT`, `UPDATE`, `DELETE`, `UPSERT`, `RETURNING`; triggers and
    foreign keys.
 8. DDL and the rest: `build.c`, `alter.c`, `attach.c`, `analyze.c`,
@@ -819,10 +822,11 @@ Checks for step 3a:
 
 Checks for step 6:
 
-* `golden_code` (as for step 5): 8,973 SELECT statements compared (7,761
-  programs, 1,212 errors), all matching.  Skipped (795): window functions
-  (361), RIGHT JOIN (285), indexes on expressions (24), generated columns
-  (17), the OR-of-indexes loop (15), and the step-4 skips.  (Most of the RIGHT JOINs were hidden
+* `golden_code` (as for step 5): 9,044 SELECT statements compared (7,832
+  programs, 1,212 errors), all matching.  Skipped (739): window functions
+  (361, step 8), RIGHT JOIN (285), and the step-4 skips.  When a program
+  differs, the harness now shows C's program for the same occurrence of
+  the statement's text (it showed the last one).  (Most of the RIGHT JOINs were hidden
   behind subqueries in FROM before 6d.)  `code_extra.sql` gained the
   6d statements.  Regenerate `code.txt` with an empty work folder: the
   corpus attaches files there, and files left from a run change the

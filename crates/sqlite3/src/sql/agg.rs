@@ -181,7 +181,39 @@ impl Walker for Analyzer<'_, '_> {
                 e.agg = (self.ai + 1) as u16;
                 Wrc::Prune
             }
-            _ => Wrc::Continue,
+            _ => {
+                // An expression of an index on expressions, in the
+                // arguments of an aggregate function: read it from the
+                // index.
+                if !self.in_agg_func || self.p.idx_epr.is_empty() {
+                    return Wrc::Continue;
+                }
+                let found = self.p.idx_epr.iter().rev().find(|x| {
+                    x.i_data_cur >= 0 && expr_compare(Some(e), Some(&x.expr), x.i_data_cur) == 0
+                });
+                let Some(x) = found else { return Wrc::Continue };
+                let (i_idx_cur, i_idx_col, i_data_cur) = (x.i_idx_cur, x.i_idx_col, x.i_data_cur);
+                if !self.p.agg_infos[self.ai].cursors.contains(&i_data_cur) || e.agg != 0 {
+                    return Wrc::Continue;
+                }
+                if self.p.n_err > 0 {
+                    return Wrc::Abort;
+                }
+                let mut tmp = Expr::new(tk::AGG_COLUMN);
+                tmp.i_table = i_idx_cur;
+                tmp.i_column = i_idx_col as i16;
+                find_or_create_column(self.p, self.ai, &mut tmp);
+                if self.p.n_err > 0 {
+                    return Wrc::Abort;
+                }
+                let k = tmp.i_agg;
+                e.agg = (self.ai + 1) as u16;
+                e.i_agg = k;
+                let col = &mut self.p.agg_infos[self.ai].cols[k as usize];
+                *col.c_expr = e.clone();
+                col.tab = None;
+                Wrc::Prune
+            }
         }
     }
 
@@ -383,4 +415,52 @@ fn find_or_create_column(p: &mut Parse, ai: usize, e: &mut Expr) {
         e.op = tk::AGG_COLUMN;
     }
     e.i_agg = k as i16;
+}
+
+/// `optimizeAggregateUseOfIndexedExpr`: the arguments of the aggregate
+/// functions again, now that the loop reads an index on expressions.
+pub fn optimize_aggregate_use_of_indexed_expr(p: &mut Parse, ai: usize, n_group_by: usize) {
+    let info = &mut p.agg_infos[ai];
+    info.cols.truncate(info.n_accumulator.max(0) as usize);
+    if info.n_sorting_column > 0 {
+        let mut mx = n_group_by as i32 - 1;
+        for c in &info.cols {
+            mx = mx.max(c.i_sorter_column);
+        }
+        info.n_sorting_column = (mx + 1) as u32;
+    }
+    analyze_agg_func_args(p, ai);
+}
+
+/// `aggregateConvertIndexedExprRefToColumn`: the expressions read from an
+/// index on expressions become references to its columns.
+pub fn convert_indexed_expr_ref_to_column(p: &mut Parse, ai: usize) {
+    struct Conv<'i> {
+        cols: &'i [AggCol],
+    }
+    impl Walker for Conv<'_> {
+        fn expr(&mut self, e: &mut Expr) -> Wrc {
+            if e.agg == 0 || matches!(e.op, tk::AGG_COLUMN | tk::AGG_FUNCTION | tk::IF_NULL_ROW) {
+                return Wrc::Continue;
+            }
+            let Some(c) = self.cols.get(e.i_agg as usize) else {
+                return Wrc::Continue;
+            };
+            e.op = tk::AGG_COLUMN;
+            e.i_table = c.i_table;
+            e.i_column = c.i_column as i16;
+            e.flags &= !(ep::SKIP | ep::COLLATE | ep::UNLIKELY);
+            Wrc::Prune
+        }
+    }
+    let info = &mut p.agg_infos[ai];
+    let cols = info.cols.clone();
+    let mut w = Conv { cols: &cols };
+    for f in &mut info.funcs {
+        walk_expr(&mut w, Some(&mut f.f_expr));
+    }
+    // C's pCExpr of such a column is the converted node itself.
+    for c in &mut info.cols {
+        walk_expr(&mut w, Some(&mut c.c_expr));
+    }
 }

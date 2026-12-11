@@ -119,6 +119,16 @@ pub struct Parse<'a> {
     /// `pIdxPartExpr`: columns whose values partial indexes fix
     /// (newest first).
     pub idx_part_expr: Vec<super::where_::IdxPartExpr>,
+    /// `pIdxEpr`: expressions of indexes on expressions that loops read
+    /// (newest last; C's list is newest first).
+    pub idx_epr: Vec<super::where_::IndexedExpr>,
+    /// The generated columns being coded (C's `COLFLAG_BUSY`): table name
+    /// and column.
+    pub gen_busy: Vec<(Vec<u8>, i32)>,
+    /// The tables whose own expressions (generated columns, index
+    /// expressions) are being coded: `TabRef::Owner` columns refer to the
+    /// last.
+    pub owner_tabs: Vec<super::schema::Table>,
     /// `nQueryLoop`
     pub n_query_loop: i16,
     /// The aggregate contexts of the SELECTs being coded (`AggInfo`);
@@ -191,6 +201,9 @@ impl<'a> Parse<'a> {
             m_subrtn_sig: 0,
             n_query_loop: 0,
             idx_part_expr: Vec::new(),
+            idx_epr: Vec::new(),
+            gen_busy: Vec::new(),
+            owner_tabs: Vec::new(),
             table_locks: Vec::new(),
             agg_infos: Vec::new(),
             code_select: false,

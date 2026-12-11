@@ -556,6 +556,12 @@ fn put_back(slot: &mut Option<Box<Expr>>, e: Box<Expr>) {
 /// register returned.
 #[allow(clippy::too_many_lines)]
 pub fn expr_code_target(p: &mut Parse, e: &mut Expr, target: i32) -> i32 {
+    if !p.idx_epr.is_empty() && !e.has(ep::LEAF) {
+        let r = indexed_expr_lookup(p, e, target);
+        if r >= 0 {
+            return r;
+        }
+    }
     let mut in_reg = target;
     let mut free1 = 0;
     let mut free2 = 0;
@@ -2501,6 +2507,70 @@ pub fn column_default(p: &mut Parse, tab: &super::schema::Table, i: usize, i_reg
     }
 }
 
+/// Points the `TabRef::Owner` columns of `e` (an expression of `tab`
+/// itself: a generated column or an index expression) at `tab` in its
+/// schema, as C's `y.pTab` does.
+pub fn owner_to_schema(e: &mut Expr, tab: &super::schema::Table) {
+    struct W<'t> {
+        tab: &'t super::schema::Table,
+    }
+    impl super::walker::Walker for W<'_> {
+        fn expr(&mut self, e: &mut Expr) -> super::walker::Wrc {
+            if let ExprY::Tab(t) = &mut e.y {
+                if matches!(t, super::ast::TabRef::Owner) {
+                    *t = super::ast::TabRef::Schema {
+                        i_db: self.tab.i_db,
+                        name: self.tab.name.clone(),
+                    };
+                }
+            }
+            super::walker::Wrc::Continue
+        }
+    }
+    super::walker::walk_expr(&mut W { tab }, Some(e));
+}
+
+/// `sqlite3ExprCodeGeneratedColumn`
+pub fn code_generated_column(
+    p: &mut Parse,
+    tab: &super::schema::Table,
+    i_col: usize,
+    reg_out: i32,
+) {
+    let n_err = p.n_err;
+    let i_addr = if p.i_self_tab > 0 {
+        let c = p.i_self_tab - 1;
+        p.vdbe().add_op3(op::IF_NULL_ROW, c, 0, reg_out)
+    } else {
+        0
+    };
+    let e = tab.column_expr(i_col).cloned();
+    p.owner_tabs.push(tab.clone());
+    match e {
+        Some(mut e) => {
+            owner_to_schema(&mut e, tab);
+            expr_code_copy(p, &e, reg_out);
+        }
+        None => {
+            p.vdbe().add_op2(op::NULL, 0, reg_out);
+        }
+    }
+    p.owner_tabs.pop();
+    let col = &tab.cols[i_col];
+    if col.col_flags & super::schema::colflag::VIRTUAL != 0
+        && tab.tab_flags & super::schema::tf::STRICT != 0
+    {
+        p.not_yet("a generated column of a STRICT table");
+    } else if col.affinity >= aff::TEXT {
+        p.vdbe()
+            .add_op4(op::AFFINITY, reg_out, 1, 0, P4::Str(vec![col.affinity]));
+    }
+    if i_addr != 0 {
+        p.vdbe().jump_here(i_addr);
+    }
+    let _ = n_err;
+}
+
 /// `sqlite3ExprCodeGetColumnOfTable`
 pub fn code_get_column_of_table(
     p: &mut Parse,
@@ -2522,7 +2592,20 @@ pub fn code_get_column_of_table(
         return;
     }
     if col.col_flags & super::schema::colflag::VIRTUAL != 0 {
-        p.not_yet("a generated column");
+        let key = (tab.name.clone(), i_col);
+        if p.gen_busy.contains(&key) {
+            p.error_msg(format!(
+                "generated column loop on \"{}\"",
+                crate::util::bstr::bstr(&col.name)
+            ));
+        } else {
+            let saved = p.i_self_tab;
+            p.gen_busy.push(key);
+            p.i_self_tab = i_tab_cur + 1;
+            code_generated_column(p, tab, i_col as usize, reg_out);
+            p.i_self_tab = saved;
+            p.gen_busy.pop();
+        }
         return;
     }
     let x = if !tab.has_rowid() {
@@ -2559,8 +2642,11 @@ pub fn code_get_column(
 
 /// The `TK_COLUMN` case of `sqlite3ExprCodeTarget`.
 fn code_column(p: &mut Parse, e: &mut Expr, target: i32) -> i32 {
-    let tab = super::exprinfo::expr_tab(e)
-        .and_then(|t| super::exprinfo::with_tab(p.db, t, super::schema::Table::clone));
+    let tab = match super::exprinfo::expr_tab(e) {
+        Some(super::ast::TabRef::Owner) => p.owner_tabs.last().cloned(),
+        Some(t) => super::exprinfo::with_tab(p.db, t, super::schema::Table::clone),
+        None => None,
+    };
     let mut i_tab = e.i_table;
     if e.has(ep::FIXED_COL) {
         let i_reg = expr_code_target(p, e.left.as_deref_mut().expect("the value"), target);
@@ -2619,4 +2705,56 @@ fn part_idx_expr_lookup(p: &mut Parse, e: &Expr, target: i32) -> i32 {
         p.vdbe().change_p3(addr, ret);
     }
     ret
+}
+
+/// `sqlite3IndexedExprLookup`: codes `e` by reading it from an index on
+/// expressions, if a loop reads one that holds it.
+fn indexed_expr_lookup(p: &mut Parse, e: &mut Expr, target: i32) -> i32 {
+    for k in (0..p.idx_epr.len()).rev() {
+        let x = &p.idx_epr[k];
+        let mut i_data_cur = x.i_data_cur;
+        if i_data_cur < 0 {
+            continue;
+        }
+        if p.i_self_tab != 0 {
+            if x.i_data_cur != p.i_self_tab - 1 {
+                continue;
+            }
+            i_data_cur = -1;
+        }
+        if super::exprinfo::expr_compare(Some(e), Some(&x.expr), i_data_cur) != 0 {
+            continue;
+        }
+        let expr_aff = super::exprinfo::expr_affinity(p.db, e);
+        if (expr_aff <= aff::BLOB && x.aff != aff::BLOB)
+            || (expr_aff == aff::TEXT && x.aff != aff::TEXT)
+            || (expr_aff >= aff::NUMERIC && x.aff != aff::NUMERIC)
+        {
+            continue;
+        }
+        if e.has(ep::SUBT_ARG) && can_return_subtype(p, e) {
+            continue;
+        }
+        let (i_idx_cur, i_idx_col, maybe_null) = (x.i_idx_cur, x.i_idx_col, x.b_maybe_null_row);
+        let mut comment = x.idx_name.clone();
+        comment.extend_from_slice(format!(" expr-column {i_idx_col}").as_bytes());
+        let mut c = e.clone();
+        if maybe_null || super::expr::is_constant(Some(p), &mut c) {
+            let addr = p.current_addr();
+            p.vdbe()
+                .add_op3(op::IF_NULL_ROW, i_idx_cur, addr + 3, target);
+            p.vdbe().add_op3(op::COLUMN, i_idx_cur, i_idx_col, target);
+            p.vdbe().comment(comment);
+            p.vdbe().goto(0);
+            let saved = std::mem::take(&mut p.idx_epr);
+            expr_code(p, e, target);
+            p.idx_epr = saved;
+            p.vdbe().jump_here(addr + 2);
+        } else {
+            p.vdbe().add_op3(op::COLUMN, i_idx_cur, i_idx_col, target);
+            p.vdbe().comment(comment);
+        }
+        return target;
+    }
+    -1
 }

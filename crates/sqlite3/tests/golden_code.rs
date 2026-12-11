@@ -92,20 +92,21 @@ fn listing(v: &Vdbe) -> String {
     s
 }
 
-/// C's trees in full (from a `RESOLVE_FULL=1` run), by SQL text (hex).
-fn full_trees() -> HashMap<String, String> {
+/// C's programs in full (from a `CODE_FULL=1` run), by SQL text (hex):
+/// one per occurrence of the text, in order.
+fn full_trees() -> HashMap<String, Vec<String>> {
     let Ok(path) = std::env::var("CODE_FULL_FILE") else {
         return HashMap::new();
     };
     let text = std::fs::read_to_string(path).expect("CODE_FULL_FILE");
-    let mut m: HashMap<String, String> = HashMap::new();
+    let mut m: HashMap<String, Vec<String>> = HashMap::new();
     let mut cur = String::new();
     for l in text.lines() {
         if let Some(h) = l.strip_prefix("s ") {
             cur = h.to_string();
-            m.insert(cur.clone(), String::new());
+            m.entry(cur.clone()).or_default().push(String::new());
         } else if let Some(d) = l.strip_prefix("| ") {
-            let t = m.get_mut(&cur).unwrap();
+            let t = m.get_mut(&cur).unwrap().last_mut().unwrap();
             t.push_str(d);
             t.push('\n');
         }
@@ -117,6 +118,7 @@ fn full_trees() -> HashMap<String, String> {
 fn programs_match_c() {
     let golden = golden_text();
     let full = full_trees();
+    let mut seen: HashMap<String, usize> = HashMap::new();
     let mut rows: HashMap<usize, [Option<Vec<u8>>; 5]> = HashMap::new();
     let mut stats: HashMap<usize, [Option<Vec<u8>>; 3]> = HashMap::new();
     let lines: Vec<&str> = golden.lines().collect();
@@ -147,6 +149,12 @@ fn programs_match_c() {
         }
         let at = i;
         let hexsql = f[1].to_string();
+        let nth = {
+            let c = seen.entry(hexsql.clone()).or_insert(0);
+            *c += 1;
+            *c - 1
+        };
+        let c_full = full.get(&hexsql).and_then(|v| v.get(nth)).cloned();
         let sql = unhex(f[1]);
         let mut dbs: Vec<(String, u8, Option<SchemaRows>)> = Vec::new();
         let mut sharable: Vec<bool> = Vec::new();
@@ -314,7 +322,7 @@ fn programs_match_c() {
                 let mut pt = head.clone().into_bytes();
                 pt.extend_from_slice(out.as_bytes());
                 std::fs::write(format!("{dir}/{k}.port"), pt).unwrap();
-                let ct = format!("{head}{}", full.get(&hexsql).cloned().unwrap_or_default());
+                let ct = format!("{head}{}", c_full.clone().unwrap_or_default());
                 std::fs::write(format!("{dir}/{k}.c"), ct).unwrap();
             }
             let mut s = format!(
@@ -324,7 +332,7 @@ fn programs_match_c() {
             if failures.len() < 3 {
                 s.push_str("--- port:\n");
                 s.push_str(&out);
-                if let Some(c) = full.get(&hexsql) {
+                if let Some(c) = &c_full {
                     s.push_str("--- C:\n");
                     s.push_str(c);
                 }

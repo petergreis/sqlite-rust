@@ -2126,6 +2126,9 @@ fn code_aggregate(
                 return;
             }
         };
+        if !p.idx_epr.is_empty() {
+            super::agg::optimize_aggregate_use_of_indexed_expr(p, ai, n_gb as usize);
+        }
         assign_aggregate_registers(p, ai);
         let e_dist = wi.as_ref().map_or(0, |w| w.e_distinct);
         let group_by_sort = wi.as_ref().is_some_and(|w| w.is_ordered() != n_gb);
@@ -2175,6 +2178,9 @@ fn code_aggregate(
             p.vdbe().add_op2(op::SORTER_SORT, sorting_idx, addr_end);
             p.comment("GROUP BY sort");
             p.agg_infos[ai].use_sorting_idx = true;
+        }
+        if !p.idx_epr.is_empty() {
+            super::agg::convert_indexed_expr_ref_to_column(p, ai);
         }
         if order_by_grp && (group_by_sort || wi.as_ref().is_some_and(|w| w.sorted)) {
             *order_by = None;

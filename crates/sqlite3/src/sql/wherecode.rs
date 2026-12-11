@@ -167,6 +167,16 @@ fn explain_text(wi: &WhereInfo, i_level: usize, wctrl: u16) -> Vec<u8> {
     s
 }
 
+/// `sqlite3WhereAddExplainText`: rewrites the text of the OP_Explain at
+/// `addr`, if there is one, for level `i_level`.
+pub fn add_explain_text(p: &mut Parse, wi: &WhereInfo, i_level: usize, addr: i32) {
+    if addr < 0 || p.vdbe().get_op(addr).opcode != op::EXPLAIN {
+        return;
+    }
+    let text = explain_text(wi, i_level, wi.ctx.wctrl);
+    p.vdbe().get_op(addr).p4 = P4::Str(text);
+}
+
 /// `sqlite3WhereExplainOneScan`
 pub fn explain_one_scan(p: &mut Parse, wi: &WhereInfo, i_level: usize, wctrl: u16) -> i32 {
     let lv = &wi.levels[i_level];
@@ -675,11 +685,30 @@ fn like_string_fixup(p: &mut Parse, wi: &WhereInfo, i_level: usize, t: usize) {
 }
 
 /// `codeDeferredSeek`
-fn code_deferred_seek(p: &mut Parse, wi: &mut WhereInfo, i_cur: i32, i_idx_cur: i32) {
+fn code_deferred_seek(
+    p: &mut Parse,
+    wi: &mut WhereInfo,
+    tab: &Table,
+    idx: &Index,
+    i_cur: i32,
+    i_idx_cur: i32,
+) {
     wi.b_deferred_seek = true;
     p.vdbe().add_op3(op::DEFERRED_SEEK, i_idx_cur, 0, i_cur);
     if wi.ctx.wctrl & (wf2::OR_SUBCLAUSE | wf2::RIGHT_JOIN) != 0 && p.write_mask == 0 {
-        p.not_yet("a deferred seek in an OR loop");
+        // Which index column holds each table column, for reading the
+        // table's columns from the index.
+        // (C's array starts with its length; P4::IntArray leaves it out.)
+        let mut ai = vec![0u32; tab.cols.len()];
+        for i in 0..usize::from(idx.n_column).saturating_sub(1) {
+            let x1 = idx.ai_column[i];
+            if x1 >= 0 {
+                let x2 = tab.column_to_storage(x1);
+                ai[x2 as usize] = i as u32 + 1;
+            }
+        }
+        p.vdbe()
+            .change_p4(-1, crate::vdbe::program::P4::IntArray(ai));
     }
 }
 
@@ -734,6 +763,191 @@ fn loop_is_one_row(wi: &WhereInfo, i_level: usize) -> bool {
         return true;
     }
     false
+}
+
+/// Case 5 of `sqlite3WhereCodeOneLoopStart`: two or more separately
+/// indexed terms connected by OR, each run as its own WHERE loop.
+#[allow(clippy::too_many_lines)]
+fn code_multi_or(p: &mut Parse, wi: &mut WhereInfo, i_level: usize, i_cur: i32) {
+    let i_cov_cur = p.n_tab;
+    p.n_tab += 1;
+    p.n_mem += 1;
+    let reg_return = p.n_mem;
+    let mut reg_rowset = 0;
+    let mut reg_rowid = 0;
+    let i_loop_body = p.make_label();
+    let mut untested_terms = false;
+    let i_from = wi.levels[i_level].i_from;
+    let tab = wi.ctx.tabs[i_from].clone();
+    let t = lterm(wi, i_level, 0);
+    let or_wc = wi.ctx.wc.a[t].sub.as_deref().expect("an OR clause").clone();
+    wi.levels[i_level].op = op::RETURN;
+    wi.levels[i_level].p1 = reg_return;
+    // The FROM clause of the sub-WHEREs: this table and those not ready.
+    let n_level = wi.levels.len();
+    let mut or_tab = super::ast::SrcList::default();
+    if n_level > 1 || wi.ctx.src.a[i_from].fg.from_exists {
+        let mut it0 = wi.ctx.src.a[i_from].clone();
+        it0.fg.from_exists = false;
+        or_tab.a.push(it0);
+        for k in i_level + 1..n_level {
+            or_tab.a.push(wi.ctx.src.a[wi.levels[k].i_from].clone());
+        }
+        or_tab.n_alloc = or_tab.a.len() as u32;
+    } else {
+        or_tab = wi.ctx.src.clone();
+    }
+    let duplicates_ok = wi.ctx.wctrl & wf2::DUPLICATES_OK != 0;
+    let pk = if tab.has_rowid() {
+        None
+    } else {
+        tab.primary_key_index().map(|i| tab.indexes[i].clone())
+    };
+    if !duplicates_ok {
+        if let Some(pk) = &pk {
+            reg_rowset = p.n_tab;
+            p.n_tab += 1;
+            p.vdbe()
+                .add_op2(op::OPEN_EPHEMERAL, reg_rowset, i32::from(pk.n_key_col));
+            p.set_p4_key_info(pk);
+        } else {
+            p.n_mem += 1;
+            reg_rowset = p.n_mem;
+            p.vdbe().add_op2(op::NULL, 0, reg_rowset);
+        }
+        p.n_mem += 1;
+        reg_rowid = p.n_mem;
+    }
+    let i_ret_init = p.vdbe().add_op2(op::INTEGER, 0, reg_return);
+    // (x1 OR x2 OR ...) AND y: y goes into each sub-WHERE.
+    let mut and_expr: Option<Box<Expr>> = None;
+    if wi.ctx.wc.a.len() > 1 {
+        for it in 0..wi.ctx.wc.a.len() {
+            if it == t {
+                continue;
+            }
+            let x = &wi.ctx.wc.a[it];
+            if x.flags() & (term::VIRTUAL | term::CODED | term::SLICE) != 0 {
+                continue;
+            }
+            if x.e_operator & wo::ALL == 0 {
+                continue;
+            }
+            if x.expr.has(ep::SUBQUERY) {
+                continue;
+            }
+            if !expr_is_ready(wi, i_level, &x.expr) {
+                continue;
+            }
+            let e = super::expr::expr_dup(&wi.ctx.wc.a[it].expr);
+            and_expr = super::expr::expr_and(p, and_expr, Some(e));
+        }
+        if and_expr.is_some() {
+            and_expr = Some(super::expr::p_expr(p, tk::AND, None, and_expr));
+        }
+    }
+    p.explain_qp(true, "MULTI-INDEX OR");
+    let mut cov: Option<IdxRef> = None;
+    let n_or = or_wc.a.len();
+    for ii in 0..n_or {
+        let ot = &or_wc.a[ii];
+        if !(ot.left_cursor == i_cur || ot.e_operator & wo::AND != 0) {
+            continue;
+        }
+        let or_expr = super::expr::expr_dup(&ot.expr);
+        let full = match &and_expr {
+            Some(a) => {
+                let mut a = a.clone();
+                a.left = Some(or_expr);
+                a
+            }
+            None => or_expr,
+        };
+        p.explain_qp(true, format!("INDEX {}", ii + 1));
+        let r = super::where_::where_begin(
+            p,
+            or_tab.clone(),
+            Some(&full),
+            None,
+            None,
+            None,
+            None,
+            wf2::OR_SUBCLAUSE,
+            i_cov_cur,
+        );
+        if let Ok(sub) = r {
+            explain_one_scan(p, &sub, 0, 0);
+            let mut jmp1 = 0;
+            if !duplicates_ok {
+                let i_set = if ii == n_or - 1 { -1 } else { ii as i32 };
+                if let Some(pk) = &pk {
+                    let n_pk = i32::from(pk.n_key_col);
+                    let r = p.get_temp_range(n_pk);
+                    for i_pk in 0..n_pk as usize {
+                        let c = i32::from(pk.ai_column[i_pk]);
+                        super::exprcode::code_get_column_of_table(
+                            p,
+                            &tab,
+                            i_cur,
+                            c,
+                            r + i_pk as i32,
+                        );
+                    }
+                    if i_set != 0 {
+                        jmp1 = p.vdbe().add_op4_int(op::FOUND, reg_rowset, 0, r, n_pk);
+                    }
+                    if i_set >= 0 {
+                        p.vdbe().add_op3(op::MAKE_RECORD, r, n_pk, reg_rowid);
+                        p.vdbe()
+                            .add_op4_int(op::IDX_INSERT, reg_rowset, reg_rowid, r, n_pk);
+                        if i_set != 0 {
+                            p.vdbe().change_p5(0x10);
+                        }
+                    }
+                    p.release_temp_range(r, n_pk);
+                } else {
+                    super::exprcode::code_get_column_of_table(p, &tab, i_cur, -1, reg_rowid);
+                    jmp1 = p
+                        .vdbe()
+                        .add_op4_int(op::ROW_SET_TEST, reg_rowset, 0, reg_rowid, i_set);
+                }
+            }
+            p.vdbe().add_op2(op::GOSUB, reg_return, i_loop_body);
+            if jmp1 != 0 {
+                p.vdbe().jump_here(jmp1);
+            }
+            if sub.untested_terms {
+                untested_terms = true;
+            }
+            let sl = &sub.levels[0].wloop;
+            let ok = sl.flags() & ws::INDEXED != 0
+                && (ii == 0 || cov.as_ref().is_some_and(|c| c.same(&sl.index)))
+                && (tab.has_rowid()
+                    || !sub
+                        .level_index(&sub.levels[0])
+                        .is_some_and(Index::is_primary_key));
+            cov = if ok { Some(sl.index.clone()) } else { None };
+            if sub.b_deferred_seek {
+                wi.b_deferred_seek = true;
+            }
+            super::where_::where_end(p, sub);
+            p.explain_pop();
+        }
+    }
+    p.explain_pop();
+    if cov.is_some() {
+        wi.levels[i_level].i_idx_cur = i_cov_cur;
+    }
+    wi.levels[i_level].covering_idx = cov;
+    let a = p.current_addr();
+    p.vdbe().change_p1(i_ret_init, a);
+    let brk = wi.levels[i_level].addr_brk;
+    p.vdbe().goto(brk);
+    p.resolve_label(i_loop_body);
+    wi.levels[i_level].p2 = p.current_addr();
+    if !untested_terms {
+        disable_term(wi, i_level, t);
+    }
 }
 
 /// `whereExprIsReady`
@@ -901,7 +1115,7 @@ pub fn code_one_loop_start(
     } else if flags & ws::INDEXED != 0 {
         omit_idx = code_indexed_loop(p, wi, i_level, not_ready, b_rev, i_cur, addr_cont);
     } else if flags & ws::MULTI_OR != 0 {
-        p.not_yet("an OR of indexes");
+        code_multi_or(p, wi, i_level, i_cur);
     } else if wi.ctx.src.a[i_from].fg.is_recursive {
         wi.levels[i_level].op = op::NOOP;
     } else {
@@ -1288,7 +1502,7 @@ fn code_indexed_loop(
     if omit_table {
         // Nothing to read from the table.
     } else if tab.has_rowid() {
-        code_deferred_seek(p, wi, i_cur, i_idx_cur);
+        code_deferred_seek(p, wi, &tab, &idx, i_cur, i_idx_cur);
     } else if i_cur != i_idx_cur {
         let pk = tab.indexes[tab.primary_key_index().expect("a primary key")].clone();
         let n = i32::from(pk.n_key_col);
@@ -1341,7 +1555,17 @@ fn load_index_column(
 ) {
     let c = idx.ai_column[j];
     if c == super::schema::XN_EXPR {
-        p.not_yet("an index on an expression");
+        p.i_self_tab = i_tab_cur + 1;
+        let mut e = idx
+            .col_expr
+            .as_ref()
+            .and_then(|l| l.a[j].expr.clone())
+            .expect("an index expression");
+        super::exprcode::owner_to_schema(&mut e, tab);
+        p.owner_tabs.push(tab.clone());
+        super::exprcode::expr_code_copy(p, &e, reg_out);
+        p.owner_tabs.pop();
+        p.i_self_tab = 0;
         return;
     }
     super::exprcode::code_get_column_of_table(p, tab, i_tab_cur, i32::from(c), reg_out);
@@ -1608,6 +1832,7 @@ pub fn construct_bloom_filter(
     i_level: usize,
     not_ready: Bitmask,
 ) {
+    let saved_epr = std::mem::take(&mut p.idx_epr);
     let saved_part = std::mem::take(&mut p.idx_part_expr);
     let addr_once = p.vdbe().add_op0(op::ONCE);
     let mut i_level = i_level;
@@ -1682,5 +1907,6 @@ pub fn construct_bloom_filter(
         }
     }
     p.vdbe().jump_here(addr_once);
+    p.idx_epr = saved_epr;
     p.idx_part_expr = saved_part;
 }
