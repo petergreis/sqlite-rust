@@ -307,6 +307,89 @@ fn with_term_expr<R>(wi: &mut WhereInfo, t: usize, f: impl FnOnce(&mut Box<Expr>
     r
 }
 
+/// `adjustOrderByCol`
+fn adjust_order_by_col(ob: Option<&mut super::ast::ExprList>, el: &super::ast::ExprList) {
+    let Some(ob) = ob else { return };
+    for it in &mut ob.a {
+        let t = it.i_order_by_col;
+        if t == 0 {
+            continue;
+        }
+        it.i_order_by_col =
+            el.a.iter()
+                .position(|x| x.i_order_by_col == t)
+                .map_or(0, |j| (j + 1) as u16);
+    }
+}
+
+/// `removeUnindexableInClauseTerms`: a copy of the vector IN `x` with
+/// only the fields `fields` (in that order) on both sides.
+fn remove_unindexable_in_clause_terms(p: &mut Parse, x: &Expr, fields: &[usize]) -> Box<Expr> {
+    let mut new = super::expr::expr_dup(x);
+    let mut reordered = false;
+    for (n, &f) in fields.iter().enumerate() {
+        if f != n {
+            reordered = true;
+        }
+    }
+    if reordered {
+        new.flags &= !ep::SUBRTN;
+    }
+    let ExprX::Select(sel) = &mut new.x else {
+        unreachable!()
+    };
+    let mut cur: Option<&mut super::ast::Select> = Some(&mut **sel);
+    while let Some(s) = cur {
+        let mut orig = s.e_list.take().expect("a result set");
+        let mut rhs = super::ast::ExprList::default();
+        for &f in fields {
+            let Some(e) = orig.a[f].expr.take() else {
+                continue;
+            };
+            rhs.a.push(super::ast::ExprListItem {
+                expr: Some(e),
+                i_order_by_col: (f + 1) as u16,
+                ..Default::default()
+            });
+        }
+        p.n_select += 1;
+        s.sel_id = p.n_select;
+        adjust_order_by_col(s.order_by.as_deref_mut(), &rhs);
+        adjust_order_by_col(s.group_by.as_deref_mut(), &rhs);
+        for it in &mut rhs.a {
+            it.i_order_by_col = 0;
+        }
+        s.e_list = Some(Box::new(rhs));
+        cur = s.prior.as_deref_mut();
+    }
+    // The left side: the same fields of the vector.
+    let left = new.left.take().expect("an operand");
+    let mut left = *left;
+    if let ExprX::List(l) = &mut left.x {
+        let mut picked: Vec<Box<Expr>> = Vec::new();
+        for &f in fields {
+            if let Some(e) = l.a[f].expr.take() {
+                picked.push(e);
+            }
+        }
+        if picked.len() == 1 {
+            new.left = picked.pop();
+        } else {
+            l.a = picked
+                .into_iter()
+                .map(|e| super::ast::ExprListItem {
+                    expr: Some(e),
+                    ..Default::default()
+                })
+                .collect();
+            new.left = Some(Box::new(left));
+        }
+    } else {
+        new.left = Some(Box::new(left));
+    }
+    new
+}
+
 /// `codeINTerm`
 fn code_in_term(
     p: &mut Parse,
@@ -367,13 +450,28 @@ fn code_in_term(
         .expr
         .select()
         .is_some_and(|s| s.e_list.as_ref().map_or(0, |l| l.a.len()) != 1);
-    if multi {
-        p.not_yet("a vector IN on an index");
-        return;
-    }
-    let (e_type, i_tab, _) = with_term_expr(wi, t, |e| {
-        super::exprcode::find_in_index(p, e, super::exprcode::in_index::LOOP, false)
-    });
+    let (e_type, i_tab, ai_map) = if multi {
+        let fields: Vec<usize> = (i_eq..n_lterm)
+            .filter(|&i| chain_id(wi, i) == my_id)
+            .map(|i| {
+                let tr = wi.levels[i_level].wloop.l_term[i].expect("a term");
+                (wi.ctx.wc.a[usize::from(tr.i)].i_field - 1) as usize
+            })
+            .collect();
+        let mut x_mod = remove_unindexable_in_clause_terms(p, &wi.ctx.wc.a[t].expr, &fields);
+        if n_eq > 1 {
+            let lp = &wi.levels[i_level].wloop;
+            lp.set_flags(lp.flags() & !ws::IN_SEEKSCAN);
+        }
+        let (e_type, i_tab, _, ai_map) =
+            super::exprcode::find_in_index(p, &mut x_mod, super::exprcode::in_index::LOOP, false);
+        (e_type, i_tab, ai_map)
+    } else {
+        let (e_type, i_tab, _, ai_map) = with_term_expr(wi, t, |e| {
+            super::exprcode::find_in_index(p, e, super::exprcode::in_index::LOOP, false)
+        });
+        (e_type, i_tab, ai_map)
+    };
     if e_type == super::exprcode::in_index::INDEX_DESC {
         b_rev = !b_rev;
     }
@@ -387,7 +485,7 @@ fn code_in_term(
     if i_eq > 0 && lv.wloop.flags() & ws::IN_SEEKSCAN == 0 {
         lv.wloop.add_flags(ws::IN_EARLYOUT);
     }
-    let _ = n_eq;
+    let mut i_map = 0;
     for i in i_eq..n_lterm {
         if chain_id(wi, i) != my_id {
             continue;
@@ -396,7 +494,9 @@ fn code_in_term(
         let addr = if e_type == super::exprcode::in_index::ROWID {
             p.vdbe().add_op2(op::ROWID, i_tab, i_out)
         } else {
-            p.vdbe().add_op3(op::COLUMN, i_tab, 0, i_out)
+            let c = if multi { ai_map[i_map] } else { 0 };
+            i_map += 1;
+            p.vdbe().add_op3(op::COLUMN, i_tab, c, i_out)
         };
         p.vdbe().add_op1(op::IS_NULL, i_out);
         let mut inl = InLoop {

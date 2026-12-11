@@ -1725,16 +1725,46 @@ fn in_rhs_is_constant(p: &Parse, e: &mut Expr) -> bool {
     r
 }
 
-/// `sqlite3FindInIndex` (no table can serve yet: the query planner and the
-/// tables of a FROM clause come with step 6): (`eType`, `iTab`,
-/// `rRhsHasNull`).
+/// `isCandidateForInOpt`: the SELECT on the right of an IN if it reads
+/// the columns of one ordinary table and nothing else.
+fn is_candidate_for_in_opt(e: &Expr) -> Option<&Select> {
+    let s = e.select()?;
+    if e.has(ep::VAR_SELECT) || s.prior.is_some() || s.sel_flags & sf::AGGREGATE != 0 {
+        return None;
+    }
+    if s.limit.is_some() || s.where_.is_some() {
+        return None;
+    }
+    let src = s.src.as_deref()?;
+    if src.a.len() != 1 || src.a[0].fg.is_subquery {
+        return None;
+    }
+    if !matches!(src.a[0].tab, Some(TabRef::Schema { .. })) {
+        return None;
+    }
+    let l = s.e_list.as_deref()?;
+    if l.a
+        .iter()
+        .any(|it| it.expr.as_deref().map_or(true, |x| x.op != tk::COLUMN))
+    {
+        return None;
+    }
+    Some(s)
+}
+
+/// `sqlite3FindInIndex`: (`eType`, `iTab`, `rRhsHasNull`, `aiMap`).
+/// `aiMap` maps each field on the left to the column of the b-tree that
+/// holds it.
 pub fn find_in_index(
     p: &mut Parse,
     e: &mut Expr,
     in_flags: u32,
     want_null: bool,
-) -> (i32, i32, i32) {
+) -> (i32, i32, i32, Vec<i32>) {
     let mut want_null = want_null;
+    let must_be_unique = in_flags & in_index::LOOP != 0;
+    let n_vector = expr_vector_size(e.left.as_deref().expect("an operand"));
+    let mut ai_map: Vec<i32> = (0..n_vector as i32).collect();
     let mut i_tab = p.n_tab;
     p.n_tab += 1;
     if want_null {
@@ -1749,15 +1779,139 @@ pub fn find_in_index(
             }
         }
     }
-    if e.select()
-        .is_some_and(|s| s.src.as_ref().is_some_and(|x| !x.a.is_empty()))
-    {
-        // (isCandidateForInOpt: a table or index on the right.)
-        p.not_yet("IN with a table on the right");
-    }
     let mut e_type = 0;
     let mut r_has_null = 0;
-    if in_flags & in_index::NOOP_OK != 0
+    let cand = if p.n_err == 0 {
+        is_candidate_for_in_opt(e).cloned()
+    } else {
+        None
+    };
+    if let Some(sel) = cand {
+        let it = &sel.src.as_ref().expect("a FROM clause").a[0];
+        let Some(TabRef::Schema { i_db, .. }) = &it.tab else {
+            unreachable!()
+        };
+        let i_db = *i_db;
+        let tab = super::exprinfo::with_tab(
+            p.db,
+            it.tab.as_ref().expect("a table"),
+            super::schema::Table::clone,
+        )
+        .expect("a table");
+        let el = sel.e_list.as_deref().expect("a result set");
+        let n_expr = el.a.len();
+        let col = |i: usize| el.a[i].expr.as_deref().expect("a column");
+        p.code_verify_schema(i_db);
+        p.table_lock(i_db, tab.tnum, false, &tab.name);
+        if n_expr == 1 && col(0).i_column < 0 {
+            let i_addr = p.vdbe().add_op0(op::ONCE);
+            p.open_table(i_tab, i_db, &tab, op::OPEN_READ);
+            e_type = in_index::ROWID;
+            p.explain_qp(
+                false,
+                format!(
+                    "USING ROWID SEARCH ON TABLE {} FOR IN-OPERATOR",
+                    crate::util::bstr::bstr(&tab.name)
+                ),
+            );
+            p.vdbe().jump_here(i_addr);
+        } else {
+            let mut affinity_ok = true;
+            for i in 0..n_expr {
+                if !affinity_ok {
+                    break;
+                }
+                let lhs = vector_field(e.left.as_deref().expect("an operand"), i);
+                let idxaff = super::exprinfo::table_column_affinity(&tab, col(i).i_column);
+                let cmpaff = compare_affinity(p, lhs, idxaff);
+                if cmpaff != aff::BLOB && cmpaff != aff::TEXT {
+                    affinity_ok = is_numeric_affinity(idxaff);
+                }
+            }
+            if affinity_ok {
+                for ix in &tab.indexes {
+                    if e_type != 0 {
+                        break;
+                    }
+                    let n_column = usize::from(ix.n_column);
+                    if n_column < n_expr || ix.part_idx_where.is_some() || n_column >= 63 {
+                        continue;
+                    }
+                    if must_be_unique
+                        && (usize::from(ix.n_key_col) > n_expr
+                            || (n_column > n_expr && !ix.is_unique()))
+                    {
+                        continue;
+                    }
+                    let mut col_used: u64 = 0;
+                    let mut map = vec![0i32; n_vector];
+                    let mut i = 0;
+                    while i < n_expr {
+                        let lhs = vector_field(e.left.as_deref().expect("an operand"), i).clone();
+                        let rhs = col(i).clone();
+                        let req = binary_compare_coll(p, &lhs, Some(&rhs));
+                        let mut j = 0;
+                        while j < n_expr {
+                            if ix.ai_column[j] != rhs.i_column {
+                                j += 1;
+                                continue;
+                            }
+                            if let Some(r) = &req {
+                                if crate::util::strings::str_icmp(r.name.as_bytes(), &ix.coll[j])
+                                    != 0
+                                {
+                                    j += 1;
+                                    continue;
+                                }
+                            }
+                            break;
+                        }
+                        if j == n_expr {
+                            break;
+                        }
+                        let m = 1u64 << j;
+                        if m & col_used != 0 {
+                            break;
+                        }
+                        col_used |= m;
+                        map[i] = j as i32;
+                        i += 1;
+                    }
+                    if col_used == (1u64 << n_expr) - 1 {
+                        let i_addr = p.vdbe().add_op0(op::ONCE);
+                        p.explain_qp(
+                            false,
+                            format!(
+                                "USING INDEX {} FOR IN-OPERATOR",
+                                crate::util::bstr::bstr(&ix.name)
+                            ),
+                        );
+                        p.vdbe()
+                            .add_op3(op::OPEN_READ, i_tab, ix.tnum as i32, i_db as i32);
+                        p.set_p4_key_info(ix);
+                        p.vdbe().comment(ix.name.clone());
+                        e_type = in_index::INDEX_ASC + i32::from(ix.sort_order[0]);
+                        ai_map = map;
+                        if want_null {
+                            p.n_mem += 1;
+                            r_has_null = p.n_mem;
+                            if n_expr == 1 {
+                                set_has_null_flag(
+                                    p,
+                                    i_tab,
+                                    r_has_null,
+                                    i32::from(ix.sort_order[0]),
+                                );
+                            }
+                        }
+                        p.vdbe().jump_here(i_addr);
+                    }
+                }
+            }
+        }
+    }
+    if e_type == 0
+        && in_flags & in_index::NOOP_OK != 0
         && matches!(e.x, ExprX::List(_))
         && (!in_rhs_is_constant(p, e) || e.list().map_or(0, |l| l.a.len()) <= 2)
     {
@@ -1767,19 +1921,26 @@ pub fn find_in_index(
     }
     if e_type == 0 {
         e_type = in_index::EPH;
-        if want_null {
+        let saved = p.n_query_loop;
+        if in_flags & in_index::LOOP != 0 {
+            p.n_query_loop = 0;
+        } else if want_null {
             p.n_mem += 1;
             r_has_null = p.n_mem;
         }
-        let bloom_ok = in_flags & in_index::MEMBERSHIP != 0;
-        let saved = p.n_query_loop;
+        let bloom_ok = in_flags & in_index::MEMBERSHIP != 0
+            || e.select()
+                .is_some_and(|s| s.sel_flags & sf::CLONED_RHS_IN != 0);
         code_rhs_of_in(p, e, i_tab, bloom_ok);
         if r_has_null != 0 {
             set_has_null_flag(p, i_tab, r_has_null, 0);
         }
         p.n_query_loop = saved;
     }
-    (e_type, i_tab, r_has_null)
+    if e_type != in_index::INDEX_ASC && e_type != in_index::INDEX_DESC {
+        ai_map = (0..n_vector as i32).collect();
+    }
+    (e_type, i_tab, r_has_null, ai_map)
 }
 
 /// `sqlite3SetHasNullFlag`
@@ -1794,7 +1955,12 @@ fn set_has_null_flag(p: &mut Parse, i_cur: i32, reg_has_null: i32, sort_order: i
     let addr1 = v.add_op1(op_rewind, i_cur);
     v.add_op3(op::COLUMN, i_cur, 0, reg_has_null);
     v.change_p5(crate::vdbe::program::OPFLAG_TYPEOFARG);
-    v.comment("first_entry_in(%d)".replace("%d", &i_cur.to_string()));
+    let what = if sort_order != 0 {
+        "last_entry_in"
+    } else {
+        "first_entry_in"
+    };
+    v.comment(format!("{what}({i_cur})"));
     v.jump_here(addr1);
 }
 
@@ -2009,7 +2175,7 @@ fn expr_code_in(p: &mut Parse, e: &mut Expr, dest_if_false: i32, dest_if_null: i
     let z_aff = in_affinity(p, e);
     let n_vector = expr_vector_size(e.left.as_deref().expect("an operand"));
     p.noop_comment("begin IN expr");
-    let (e_type, i_tab, r_rhs_has_null) = find_in_index(
+    let (e_type, i_tab, r_rhs_has_null, ai_map) = find_in_index(
         p,
         e,
         in_index::MEMBERSHIP | in_index::NOOP_OK,
@@ -2062,7 +2228,8 @@ fn expr_code_in(p: &mut Parse, e: &mut Expr, dest_if_false: i32, dest_if_null: i
         p.comment("end IN expr");
         return;
     }
-    if n_vector == 1 {
+    let not_rowid = e_type != in_index::ROWID;
+    if not_rowid && n_vector == 1 {
         let a = z_aff[0];
         if a >= aff::TEXT && a != expr_affinity(p.db, e.left.as_deref().expect("an operand")) {
             let r_tmp = p.get_temp_reg();
@@ -2071,7 +2238,7 @@ fn expr_code_in(p: &mut Parse, e: &mut Expr, dest_if_false: i32, dest_if_null: i
             r_lhs = r_tmp;
             v.add_op4(op::AFFINITY, r_lhs, 1, 0, P4::Str(z_aff[..1].to_vec()));
         }
-    } else {
+    } else if not_rowid {
         p.vdbe().add_op4(
             op::AFFINITY,
             r_lhs,
@@ -2079,6 +2246,13 @@ fn expr_code_in(p: &mut Parse, e: &mut Expr, dest_if_false: i32, dest_if_null: i
             0,
             P4::Str(z_aff.clone()),
         );
+    }
+    if e_type != in_index::ROWID && ai_map.iter().enumerate().any(|(i, &m)| m != i as i32) {
+        let orig = r_lhs;
+        r_lhs = p.get_temp_range(n_vector as i32);
+        for (i, &m) in ai_map.iter().enumerate() {
+            p.vdbe().add_op3(op::COPY, orig + i as i32, r_lhs + m, 0);
+        }
     }
     let dest_step2;
     let mut dest_step6 = 0;
@@ -2088,7 +2262,7 @@ fn expr_code_in(p: &mut Parse, e: &mut Expr, dest_if_false: i32, dest_if_null: i
         dest_step6 = p.make_label();
         dest_step2 = dest_step6;
     }
-    for i in 0..n_vector {
+    for (i, &m) in ai_map.iter().enumerate() {
         if p.n_err > 0 {
             return;
         }
@@ -2097,41 +2271,54 @@ fn expr_code_in(p: &mut Parse, e: &mut Expr, dest_if_false: i32, dest_if_null: i
             vector_field(e.left.as_deref().expect("an operand"), i),
         );
         if can_null {
-            p.vdbe().add_op2(op::IS_NULL, r_lhs + i as i32, dest_step2);
+            p.vdbe().add_op2(op::IS_NULL, r_lhs + m, dest_step2);
         }
     }
-    if dest_if_false == dest_if_null {
-        if e.has(ep::SUBRTN) {
-            if let ExprY::Sub { i_addr, .. } = e.y {
-                let p3 = p.vdbe().get_op(i_addr).p3;
-                if p3 > 0 {
-                    p.vdbe()
-                        .add_op4_int(op::FILTER, p3, dest_if_false, r_lhs, n_vector as i32);
+    let addr_truth_op = if e_type == in_index::ROWID {
+        p.vdbe()
+            .add_op3(op::SEEK_ROWID, i_tab, dest_if_false, r_lhs);
+        p.vdbe().add_op0(op::GOTO)
+    } else {
+        if dest_if_false == dest_if_null {
+            if e.has(ep::SUBRTN) {
+                if let ExprY::Sub { i_addr, .. } = e.y {
+                    let p3 = p.vdbe().get_op(i_addr).p3;
+                    if p3 > 0 {
+                        p.vdbe()
+                            .add_op4_int(op::FILTER, p3, dest_if_false, r_lhs, n_vector as i32);
+                    }
                 }
             }
+            p.vdbe()
+                .add_op4_int(op::NOT_FOUND, i_tab, dest_if_false, r_lhs, n_vector as i32);
+            p.comment("end IN expr");
+            return;
         }
         p.vdbe()
-            .add_op4_int(op::NOT_FOUND, i_tab, dest_if_false, r_lhs, n_vector as i32);
-        p.comment("end IN expr");
-        return;
-    }
-    let addr_truth_op = p
-        .vdbe()
-        .add_op4_int(op::FOUND, i_tab, 0, r_lhs, n_vector as i32);
+            .add_op4_int(op::FOUND, i_tab, 0, r_lhs, n_vector as i32)
+    };
     if r_rhs_has_null != 0 && n_vector == 1 {
         p.vdbe()
             .add_op2(op::NOT_NULL, r_rhs_has_null, dest_if_false);
     }
+    if dest_if_false == dest_if_null {
+        p.vdbe().goto(dest_if_false);
+    }
     if dest_step6 != 0 {
         p.resolve_label(dest_step6);
     }
-    let addr_top = p.vdbe().add_op2(op::REWIND, i_tab, dest_if_false);
+    let first = if e_type == in_index::INDEX_DESC {
+        op::LAST
+    } else {
+        op::REWIND
+    };
+    let addr_top = p.vdbe().add_op2(first, i_tab, dest_if_false);
     let dest_not_null = if n_vector > 1 {
         p.make_label()
     } else {
         dest_if_false
     };
-    for i in 0..n_vector {
+    for (i, &m) in ai_map.iter().enumerate() {
         let r3 = p.get_temp_reg();
         let lhs = vector_field(e.left.as_deref().expect("an operand"), i).clone();
         let coll = match e.select() {
@@ -2145,10 +2332,10 @@ fn expr_code_in(p: &mut Parse, e: &mut Expr, dest_if_false: i32, dest_if_null: i
             None => expr_coll(p, &lhs),
         };
         let v = p.vdbe();
-        v.add_op3(op::COLUMN, i_tab, i as i32, r3);
+        v.add_op3(op::COLUMN, i_tab, m, r3);
         v.add_op4(
             op::NE,
-            r_lhs + i as i32,
+            r_lhs + m,
             dest_not_null,
             r3,
             coll.map_or(P4::NotUsed, P4::CollSeq),

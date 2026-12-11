@@ -681,6 +681,9 @@ statements see the tables earlier ones made), run in order.  The steps:
    reduction, `propagateConstants` and `existsToJoin`.  6b ✅: aggregates
    with a FROM clause (the GROUP BY sorter, GROUP BY by index, `count(*)`
    of a table, the min/max optimization, DISTINCT aggregates by index).
+   6c ✅: IN with a table on the right (`isCandidateForInOpt`, the IN
+   operator by rowid or by index with `aiMap`) and vector IN on an index
+   (`removeUnindexableInClauseTerms`).
    Still to come: subqueries in FROM (and so views and CTEs), automatic
    indexes, Bloom filters, the OR-of-indexes loop,
    indexes on expressions, generated columns, RIGHT JOIN, and IN with a
@@ -807,14 +810,11 @@ Checks for step 3a:
 
 Checks for step 6:
 
-* `golden_code` (as for step 5): 6,588 SELECT statements compared (5,382
-  programs, 1,206 errors), all matching.  Skipped (3,149): IN with a
-  table on the right (1,993), subqueries in FROM (596), window functions
-  (332), RIGHT JOIN (44), automatic indexes (29), indexes on expressions
-  (23), generated columns (17), the OR-of-indexes loop (12), vector IN on
-  an index (9), a Bloom filter (1), and the step-4 skips.  (After 6a,
-  2,828 aggregates with a FROM clause were skipped before anything else
-  was looked at; many of them use IN with a table on the right.)  The harness now records the planner's
+* `golden_code` (as for step 5): 8,590 SELECT statements compared (7,383
+  programs, 1,207 errors), all matching.  Skipped (1,147): subqueries in
+  FROM (596), window functions (332), RIGHT JOIN (44), automatic indexes
+  (29), indexes on expressions (23), generated columns (17), the
+  OR-of-indexes loop (12), a Bloom filter (1), and the step-4 skips.  The harness now records the planner's
   connection flags (automatic indexes, `reverse_unordered_selects`), the
   text encoding, which b-trees are in shared-cache mode (for
   `OP_TableLock`), and the schema cookie and generation each program
