@@ -159,6 +159,23 @@ impl Parse<'_> {
             return;
         }
         self.vdbe();
+        let ret = self
+            .ret
+            .as_deref()
+            .filter(|_| self.b_returning)
+            .map(|r| (r.n_ret_col, r.i_ret_cur, r.i_ret_reg));
+        if let Some((n, cur, reg)) = ret {
+            if n > 0 {
+                self.vdbe().add_op0(op::FK_CHECK);
+                let addr_rewind = self.vdbe().add_op1(op::REWIND, cur);
+                for i in 0..n {
+                    self.vdbe().add_op3(op::COLUMN, cur, i, reg + i);
+                }
+                self.vdbe().add_op2(op::RESULT_ROW, reg, n);
+                self.vdbe().add_op2(op::NEXT, cur, addr_rewind + 1);
+                self.vdbe().jump_here(addr_rewind);
+            }
+        }
         self.vdbe().add_op0(op::HALT);
         self.vdbe().jump_here(0);
         for i_db in 0..self.db.dbs.len() {
@@ -204,6 +221,11 @@ impl Parse<'_> {
                 super::exprcode::expr_code(self, e, *reg);
             }
             self.const_expr = list;
+        }
+        if let Some((n, cur, _)) = ret {
+            if n > 0 {
+                self.vdbe().add_op2(op::OPEN_EPHEMERAL, cur, n);
+            }
         }
         self.vdbe().goto(1);
         if self.n_err == 0 {

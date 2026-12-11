@@ -152,6 +152,10 @@ pub struct Parse<'a> {
     /// table locks, `pAinc`, `pTriggerPrg`) moves into a trigger's parse
     /// while it is coded, and back.
     pub sub_depth: u32,
+    /// `u1.d.pReturning`: the statement's RETURNING clause and its
+    /// trigger (top-level state, moved into a trigger's parse like the
+    /// rest).
+    pub ret: Option<Box<super::trigger_code::Returning>>,
     /// `pTriggerPrg`: the trigger programs coded for the statement.
     pub trigger_prgs: Vec<super::trigger_code::TriggerPrg>,
     /// In a trigger's parse, the top-level parse's `nMem` (AUTOINCREMENT
@@ -251,6 +255,7 @@ impl<'a> Parse<'a> {
             newmask: 0,
             sub_depth: 0,
             trigger_prgs: Vec::new(),
+            ret: None,
             top_n_mem: 0,
             owner_tabs: Vec::new(),
             table_locks: Vec::new(),

@@ -278,6 +278,9 @@ fn programs_match_c() {
             n_skip += 1;
             continue;
         }
+        // (code_golden.c resets the schemas before each statement, which
+        // reads them again.)
+        db.schemas_read_by_statement = true;
         // The schema cookies and generations C's program saw.
         for (d, (cookie, gen)) in db.dbs.iter_mut().zip(&cookies) {
             d.schema_cookie = *cookie;

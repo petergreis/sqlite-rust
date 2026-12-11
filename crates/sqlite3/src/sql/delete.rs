@@ -170,10 +170,6 @@ pub fn delete_from(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<
     let Some(tab) = src_list_lookup(p, &mut src) else {
         return;
     };
-    if p.b_returning {
-        p.not_yet("RETURNING");
-        return;
-    }
     let (trig, _) = triggers_exist(p, &tab, tk::DELETE, None);
     let has_trigger = !trig.is_empty();
     let is_view = tab.is_view();
@@ -194,7 +190,7 @@ pub fn delete_from(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<
     let Some(tab) = super::exprinfo::with_tab(p.db, &tref, Table::clone) else {
         return;
     };
-    if is_read_only(p, &tab, has_trigger) {
+    if is_read_only(p, &tab, super::trigger_code::instead_of_possible(&trig)) {
         return;
     }
     let i_db = tab.i_db;

@@ -286,6 +286,12 @@ pub struct Connection {
     /// What prepares SQL again for `sqlite3Reprepare`: the compiler, from
     /// Phase 6 on.
     pub preparer: Option<PreparerHook>,
+    /// The schemas are read by the statement being compiled, after its
+    /// text is parsed, rather than before (as when C's schemas were reset
+    /// first).  What the parse sees of them meanwhile can differ: a
+    /// RETURNING clause's trigger takes its place among the TEMP
+    /// triggers (`sqlite3AddReturning`) before they are read.
+    pub schemas_read_by_statement: bool,
 }
 
 /// Compiles SQL into a program (`sqlite3LockAndPrepare`).  An error is
@@ -368,6 +374,7 @@ impl Connection {
             expire_gen: 0,
             expire_code: 0,
             preparer: None,
+            schemas_read_by_statement: false,
         }
     }
 

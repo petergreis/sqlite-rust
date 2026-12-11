@@ -87,6 +87,9 @@ pub struct NameCtx {
     /// into and the register of its first new column (`regData`), for
     /// `excluded.*`.
     pub upsert: Option<(Box<Table>, i32)>,
+    /// `uNC.iBaseReg` (with `NC_UBaseReg`): the registers of the row a
+    /// RETURNING clause reads (OLD.* then NEW.*).
+    pub base_reg: i32,
 }
 
 /// The resolver: the parse context and the name contexts in scope.
@@ -567,6 +570,44 @@ impl Resolver<'_, '_> {
                 }
             }
             // Triggers' new.* and old.*, and upserts' excluded.*.
+            if cnt == 0 && z_db.is_none() && self.p.b_returning {
+                if let Some(tt) = self.p.trigger_tab.as_deref() {
+                    let ok = self.stack[k].nc_flags & ncf::U_BASE_REG != 0
+                        && z_tab.as_deref().map_or(true, |zt| {
+                            str_icmp(zt, &tt.name) == 0
+                                || is_valid_schema_table_name(zt, &tt.name, false)
+                        });
+                    if ok {
+                        let w = i32::from(self.p.e_trigger_op != tk::DELETE);
+                        e.i_table = w;
+                        cnt_tab += 1;
+                        let n_col = tt.cols.len() as i32;
+                        let mut i_col = match tt.column_index(z_col) {
+                            Some(j) => j as i32,
+                            None if is_rowid(z_col) && tt.visible_rowid() => -1,
+                            None => n_col,
+                        };
+                        if i_col >= 0 && i_col == i32::from(tt.i_pkey) {
+                            i_col = -1;
+                        }
+                        if i_col < n_col {
+                            cnt += 1;
+                            m = None;
+                            e.y = ExprY::Tab(TabRef::Schema {
+                                i_db: tt.i_db,
+                                name: tt.name.clone(),
+                            });
+                            e_new_op = tk::REGISTER;
+                            e.op2 = tk::COLUMN;
+                            e.i_column = i_col as i16;
+                            e.i_table = self.stack[k].base_reg
+                                + (n_col + 1) * w
+                                + i32::from(tt.column_to_storage(i_col as i16))
+                                + 1;
+                        }
+                    }
+                }
+            }
             if cnt == 0 && z_db.is_none() && self.stack[k].nc_flags & ncf::U_UPSERT != 0 {
                 if let (Some((ut, reg_data)), Some(t)) =
                     (self.stack[k].upsert.as_ref(), z_tab.as_deref())

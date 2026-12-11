@@ -762,6 +762,20 @@ statements see the tables earlier ones made), run in order.  The steps:
    C keeps the clauses as a list whose nodes also carry the INSERT's
    cursors and registers; here they are a vector with that state beside
    it (`UpsertCtx`).
+   7f ✅: RETURNING (`sqlite3AddReturning`, the RETURNING trigger in
+   `sqlite3TriggerList` and `TriggersExist`, `codeReturningTrigger` with
+   `sqlite3ExpandReturning` and `ProcessReturningSubqueries`, the
+   resolver's `NC_UBaseReg` references, the result loop and the table of
+   `sqlite3FinishCoding`).  C puts the RETURNING trigger in the TEMP
+   schema's trigger hash while the statement compiles; here it is the
+   parse's (`Parse::ret`, moved into trigger parses like the other
+   top-level state), and its place among the TEMP triggers comes from
+   how many were in the hash when the clause was parsed.  When the
+   statement itself reads the schemas, that is none
+   (`Connection::schemas_read_by_statement`, which the golden test sets,
+   as `code_golden.c` resets the schemas before each statement).
+   `sqlite3GenerateColumnNames` is not ported yet, so a RETURNING
+   statement's column names are not set.
 8. DDL and the rest: `build.c`, `alter.c`, `attach.c`, `analyze.c`,
    `vacuum.c`, `auth.c`, window functions (`window.c`), `pragma.c`.
 
@@ -920,6 +934,15 @@ Checks for step 7:
   rowid, expression-index, partial-index and WITHOUT ROWID cases and the
   errors).  Skipped: foreign keys (77), RETURNING (54), window functions
   (363).
+* After 7f: 14,677 statements compared (11,718 programs, 2,959 errors),
+  all matching, RETURNING among them.  Skipped: foreign keys (78) and
+  window functions (363).
+* Planted bugs for 7f: 15; 12 caught (one once `code_extra.sql` gained a
+  RETURNING on a view without triggers).  Three cannot be: the
+  top-level test before `codeReturningTrigger` is repeated inside it,
+  the golden harness always reads the schemas in the statement (so the
+  RETURNING trigger's place depends on nothing it varies), and hidden
+  columns need virtual tables (Phase 8).
 * Planted bugs for 7e: 15, all caught once `code_extra.sql` gained an
   expression target with a COLLATE the index lacks, a deferred
   INTEGER PRIMARY KEY REPLACE with a later ON CONFLICT target, and an

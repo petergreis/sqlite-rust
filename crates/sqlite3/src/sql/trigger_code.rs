@@ -4,7 +4,7 @@
 //!
 //! RETURNING (which C builds as a trigger) comes later in step 7.
 
-use super::ast::oe;
+use super::ast::{oe, Expr, ExprList, ExprListItem, SrcItem, SrcList, TabRef};
 use super::delete::delete_from;
 use super::exprcode::if_false;
 use super::insert::insert;
@@ -34,12 +34,74 @@ pub struct TriggerPrg {
     pub colmask: [u32; 2],
 }
 
+/// A statement's RETURNING clause and its trigger (C's `Returning`, whose
+/// `retTrig` lives in the TEMP schema's trigger hash while the statement
+/// is compiled).
+#[derive(Debug, Clone)]
+pub struct Returning {
+    /// `pReturnEL`
+    pub list: Box<ExprList>,
+    /// `retTrig.op`: `TK_RETURNING` until a statement claims it.
+    pub op: u8,
+    /// `retTrig.tr_tm`
+    pub tr_tm: u8,
+    /// `retTrig.table` and its database, once claimed.
+    pub table: Option<(usize, Vec<u8>)>,
+    /// How many TEMP triggers there were when the clause was parsed (the
+    /// trigger's place in the hash).
+    pub n_temp_before: usize,
+    /// `nRetCol`
+    pub n_ret_col: i32,
+    /// `iRetCur`
+    pub i_ret_cur: i32,
+    /// `iRetReg`
+    pub i_ret_reg: i32,
+}
+
+/// The name of the RETURNING trigger (C's is `sqlite_returning_%p`).
+const RETURNING_NAME: &[u8] = b"sqlite_returning";
+
+impl Returning {
+    /// `retTrig`
+    fn trigger(&self, tab: &Table) -> Trigger {
+        Trigger {
+            name: RETURNING_NAME.to_vec(),
+            table: self
+                .table
+                .as_ref()
+                .map_or_else(|| tab.name.clone(), |t| t.1.clone()),
+            op: self.op,
+            tr_tm: self.tr_tm,
+            b_returning: true,
+            i_db: 1,
+            i_tab_db: self.table.as_ref().map_or(1, |t| t.0),
+            ..Default::default()
+        }
+    }
+}
+
 /// `sqlite3TriggerList`: the triggers of `tab`, TEMP triggers on it
 /// first.
 pub fn trigger_list(p: &Parse, tab: &Table) -> Vec<Trigger> {
     let mut list: Vec<Trigger> = Vec::new();
     if let Some(tmp) = p.db.dbs.get(1) {
-        for (_, t) in tmp.schema.trig_hash.iter() {
+        let n = tmp.schema.trig_hash.len();
+        let ret_at = p.ret.as_ref().map(|r| n.saturating_sub(r.n_temp_before));
+        let mut k = 0;
+        let mut it = tmp.schema.trig_hash.iter().map(|(_, t)| t);
+        loop {
+            if ret_at == Some(k) {
+                let r = p.ret.as_ref().expect("RETURNING");
+                let mine = match &r.table {
+                    None => true,
+                    Some((d, name)) => *d == tab.i_db && str_icmp(name, &tab.name) == 0,
+                };
+                if mine {
+                    list.insert(0, r.trigger(tab));
+                }
+            }
+            let Some(t) = it.next() else { break };
+            k += 1;
             if t.i_tab_db == tab.i_db
                 && !t.table.is_empty()
                 && str_icmp(&t.table, &tab.name) == 0
@@ -81,7 +143,7 @@ fn check_column_overlap(t: &Trigger, changes: Option<&super::ast::ExprList>) -> 
 /// (with `changes`, an UPDATE's SET list), and the mask of
 /// `TRIGGER_BEFORE`/`TRIGGER_AFTER` of those that do.
 pub fn triggers_exist(
-    p: &Parse,
+    p: &mut Parse,
     tab: &Table,
     op: u8,
     changes: Option<&super::ast::ExprList>,
@@ -89,10 +151,23 @@ pub fn triggers_exist(
     if p.disable_triggers {
         return (Vec::new(), 0);
     }
-    let list = trigger_list(p, tab);
+    let mut list = trigger_list(p, tab);
     let mut mask = 0;
-    for t in &list {
+    for t in &mut list {
         if t.op == op && check_column_overlap(t, changes) {
+            mask |= t.tr_tm;
+        } else if t.op == tk::RETURNING {
+            // The first statement to look claims the RETURNING trigger.
+            t.op = op;
+            t.tr_tm = TRIGGER_AFTER;
+            t.i_tab_db = tab.i_db;
+            if let Some(r) = p.ret.as_deref_mut() {
+                r.op = op;
+                r.tr_tm = TRIGGER_AFTER;
+                r.table = Some((tab.i_db, tab.name.clone()));
+            }
+            mask |= t.tr_tm;
+        } else if t.b_returning && t.op == tk::INSERT && op == tk::UPDATE && p.sub_depth == 0 {
             mask |= t.tr_tm;
         }
     }
@@ -203,6 +278,7 @@ fn code_row_trigger_prg(p: &mut Parse, t: &Trigger, tab: &Table, orconf: u8) -> 
     sub.table_locks = std::mem::take(&mut p.table_locks);
     sub.ainc = std::mem::take(&mut p.ainc);
     sub.trigger_prgs = std::mem::take(&mut p.trigger_prgs);
+    sub.ret = p.ret.take();
     sub.unsupported = p.unsupported;
     sub.top_n_mem = if p.sub_depth == 0 {
         p.n_mem
@@ -277,6 +353,7 @@ fn code_row_trigger_prg(p: &mut Parse, t: &Trigger, tab: &Table, orconf: u8) -> 
     let table_locks = std::mem::take(&mut sub.table_locks);
     let ainc = std::mem::take(&mut sub.ainc);
     let prgs = std::mem::take(&mut sub.trigger_prgs);
+    let ret = sub.ret.take();
     let unsupported = sub.unsupported;
     let top_n_mem = sub.top_n_mem;
     drop(sub);
@@ -287,6 +364,7 @@ fn code_row_trigger_prg(p: &mut Parse, t: &Trigger, tab: &Table, orconf: u8) -> 
     p.table_locks = table_locks;
     p.ainc = ainc;
     p.trigger_prgs = prgs;
+    p.ret = ret;
     p.unsupported = unsupported;
     if p.sub_depth == 0 {
         p.n_mem = top_n_mem;
@@ -375,8 +453,15 @@ pub fn code_row_trigger(
     ignore_jump: i32,
 ) {
     for t in list {
-        if t.op == op && t.tr_tm == tr_tm && check_column_overlap(t, changes) && !t.b_returning {
-            code_row_trigger_direct(p, t, tab, reg, orconf, ignore_jump);
+        if (t.op == op || (t.b_returning && t.op == tk::INSERT && op == tk::UPDATE))
+            && t.tr_tm == tr_tm
+            && check_column_overlap(t, changes)
+        {
+            if !t.b_returning {
+                code_row_trigger_direct(p, t, tab, reg, orconf, ignore_jump);
+            } else if p.sub_depth == 0 {
+                code_returning_trigger(p, tab, reg);
+            }
         }
     }
 }
@@ -415,3 +500,184 @@ pub fn trigger_colmask(
 
 /// Both trigger times.
 pub const TRIGGER_BOTH: u8 = TRIGGER_BEFORE | TRIGGER_AFTER;
+
+/// `isAsteriskTerm`
+fn is_asterisk_term(p: &mut Parse, e: &Expr) -> bool {
+    if e.op == tk::ASTERISK {
+        return true;
+    }
+    if e.op != tk::DOT {
+        return false;
+    }
+    if e.right.as_deref().map_or(true, |r| r.op != tk::ASTERISK) {
+        return false;
+    }
+    p.error_msg("RETURNING may not use \"TABLE.*\" wildcards");
+    true
+}
+
+/// `sqlite3ExpandReturning`: the RETURNING list with `*` expanded.
+fn expand_returning(p: &mut Parse, list: &ExprList, tab: &Table) -> ExprList {
+    let mut out = ExprList::default();
+    for it in &list.a {
+        let Some(e) = it.expr.as_deref() else {
+            continue;
+        };
+        if is_asterisk_term(p, e) {
+            for c in &tab.cols {
+                if c.col_flags & super::schema::colflag::HIDDEN != 0 {
+                    continue;
+                }
+                let mut x = Expr::new(tk::ID);
+                x.token = Some(c.name.clone());
+                let mut n = ExprListItem {
+                    expr: Some(Box::new(x)),
+                    ..Default::default()
+                };
+                n.z_ename = Some(c.name.clone());
+                n.e_ename = super::ast::ename::NAME;
+                out.a.push(n);
+            }
+        } else {
+            out.a.push(ExprListItem {
+                expr: Some(Box::new(e.clone())),
+                z_ename: it.z_ename.clone(),
+                e_ename: it.e_ename,
+                ..Default::default()
+            });
+        }
+    }
+    out
+}
+
+/// `sqlite3ProcessReturningSubqueries`: subqueries that read `tab` are
+/// correlated (their values change from row to row).
+fn process_returning_subqueries(l: &mut ExprList, tab: &Table) {
+    use super::walker::{walk_expr_list, Walker, Wrc};
+    struct Mark<'t> {
+        tab: &'t Table,
+        hit: bool,
+    }
+    impl Walker for Mark<'_> {
+        fn expr(&mut self, _e: &mut Expr) -> Wrc {
+            Wrc::Continue
+        }
+        fn select(&mut self, s: &mut super::ast::Select) -> Option<Wrc> {
+            if let Some(src) = s.src.as_deref() {
+                let me = TabRef::Schema {
+                    i_db: self.tab.i_db,
+                    name: self.tab.name.clone(),
+                };
+                if src.a.iter().any(|it| it.tab.as_ref() == Some(&me)) {
+                    s.sel_flags |= super::ast::sf::CORRELATED;
+                    self.hit = true;
+                }
+            }
+            Some(Wrc::Continue)
+        }
+    }
+    struct VarSel;
+    impl Walker for VarSel {
+        fn expr(&mut self, e: &mut Expr) -> Wrc {
+            if let super::ast::ExprX::Select(s) = &e.x {
+                if s.sel_flags & super::ast::sf::CORRELATED != 0 {
+                    e.flags |= super::ast::ep::VAR_SELECT;
+                }
+            }
+            Wrc::Continue
+        }
+    }
+    let mut m = Mark { tab, hit: false };
+    walk_expr_list(&mut m, Some(l));
+    if m.hit {
+        walk_expr_list(&mut VarSel, Some(l));
+    }
+}
+
+/// `codeReturningTrigger`: puts the RETURNING values of the row in the
+/// registers from `reg_in` (OLD.* then NEW.*) into the RETURNING table.
+fn code_returning_trigger(p: &mut Parse, tab: &Table, reg_in: i32) {
+    if !p.b_returning {
+        return;
+    }
+    let Some(ret) = p.ret.as_deref() else { return };
+    let ret_list = ret.list.clone();
+    let op = ret.op;
+    // The column names (C's sqlite3GenerateColumnNames, which the port
+    // does not do yet) come from a SELECT prepared for the purpose; its
+    // FROM term takes a cursor number.
+    let mut from = SrcList {
+        a: vec![SrcItem {
+            z_name: Some(tab.name.clone()),
+            tab: Some(TabRef::Schema {
+                i_db: tab.i_db,
+                name: tab.name.clone(),
+            }),
+            i_cursor: -1,
+            ..Default::default()
+        }],
+        n_alloc: 1,
+    };
+    from.a[0].fg.not_cte = true;
+    let mut sel = super::ast::Select {
+        e_list: Some(ret_list.clone()),
+        src: Some(Box::new(from)),
+        ..Default::default()
+    };
+    super::select_prep::select_prep(p, &mut sel, &mut Vec::new());
+    drop(sel);
+    let mut new = expand_returning(p, &ret_list, tab);
+    if p.n_err > 0 {
+        return;
+    }
+    {
+        let r = p.ret.as_deref_mut().expect("RETURNING");
+        if r.n_ret_col == 0 {
+            r.n_ret_col = new.a.len() as i32;
+            r.i_ret_cur = p.n_tab;
+            p.n_tab += 1;
+        }
+    }
+    p.e_trigger_op = op;
+    p.trigger_tab = Some(Box::new(tab.clone()));
+    let mut r = Resolver {
+        p,
+        stack: vec![NameCtx {
+            nc_flags: super::resolve::ncf::U_BASE_REG,
+            base_reg: reg_in,
+            ..Default::default()
+        }],
+    };
+    let failed = r.resolve_expr_list_names(Some(&mut new));
+    let p = r.p;
+    if !failed {
+        let n_col = new.a.len() as i32;
+        let reg = p.n_mem + 1;
+        process_returning_subqueries(&mut new, tab);
+        p.n_mem += n_col + 2;
+        let i_ret_cur = {
+            let r = p.ret.as_deref_mut().expect("RETURNING");
+            r.i_ret_reg = reg;
+            r.i_ret_cur
+        };
+        for (i, it) in new.a.iter_mut().enumerate() {
+            let e = it.expr.as_deref_mut().expect("an expression");
+            super::exprcode::expr_code_factorable(p, e, reg + i as i32);
+            if super::exprinfo::expr_affinity(p.db, e) == crate::vdbe::mem::aff::REAL {
+                p.vdbe().add_op1(op::REAL_AFFINITY, reg + i as i32);
+            }
+        }
+        p.vdbe().add_op3(op::MAKE_RECORD, reg, n_col, reg + n_col);
+        p.vdbe().add_op2(op::NEW_ROWID, i_ret_cur, reg + n_col + 1);
+        p.vdbe()
+            .add_op3(op::INSERT, i_ret_cur, reg + n_col, reg + n_col + 1);
+    }
+    p.e_trigger_op = 0;
+    p.trigger_tab = None;
+}
+
+/// Whether `list` has a trigger that could do a change to a view
+/// (`sqlite3IsReadOnly`: not just the RETURNING trigger on its own).
+pub fn instead_of_possible(list: &[Trigger]) -> bool {
+    !(list.is_empty() || (list.len() == 1 && list[0].b_returning))
+}

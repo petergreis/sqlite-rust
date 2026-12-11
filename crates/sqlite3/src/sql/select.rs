@@ -367,6 +367,25 @@ pub fn add_returning(p: &mut Parse, list: Option<Box<ExprList>>) {
         p.error_msg("cannot use RETURNING in a trigger");
     }
     p.b_returning = true;
+    // (C puts the RETURNING trigger in the TEMP schema's trigger hash; its
+    // place among the TEMP triggers depends on how many were there.)
+    let n_temp_before = if p.db.schemas_read_by_statement {
+        0
+    } else {
+        p.db.dbs.get(1).map_or(0, |d| d.schema.trig_hash.len())
+    };
+    if let Some(l) = list.as_deref() {
+        p.ret = Some(Box::new(super::trigger_code::Returning {
+            list: Box::new(l.clone()),
+            op: super::tk::RETURNING,
+            tr_tm: super::schema::TRIGGER_AFTER,
+            table: None,
+            n_temp_before,
+            n_ret_col: 0,
+            i_ret_cur: 0,
+            i_ret_reg: 0,
+        }));
+    }
     p.returning = list;
 }
 

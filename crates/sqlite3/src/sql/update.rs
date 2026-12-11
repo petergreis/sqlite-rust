@@ -152,10 +152,6 @@ pub fn update(
         return;
     };
     let i_db = tab.i_db;
-    if p.b_returning {
-        p.not_yet("RETURNING");
-        return;
-    }
     let (trig, tmask) = triggers_exist(p, &tab, tk::UPDATE, Some(&changes));
     let is_view = tab.is_view();
     let n_change_from = if src.a.len() > 1 { changes.a.len() } else { 0 };
@@ -171,7 +167,7 @@ pub fn update(
     let Some(tab) = super::exprinfo::with_tab(p.db, &tref, Table::clone) else {
         return;
     };
-    if is_read_only(p, &tab, !trig.is_empty()) {
+    if is_read_only(p, &tab, super::trigger_code::instead_of_possible(&trig)) {
         return;
     }
     let n_col = tab.cols.len();

@@ -1599,10 +1599,6 @@ pub fn insert(
     };
     let i_db = tab.i_db;
     let without_rowid = !tab.has_rowid();
-    if p.b_returning {
-        p.not_yet("RETURNING");
-        return;
-    }
     let (trig, tmask) = triggers_exist(p, &tab, tk::INSERT, None);
     let is_view = tab.is_view();
     if tab.is_virtual() {
@@ -1620,7 +1616,7 @@ pub fn insert(
     let Some(tab) = super::exprinfo::with_tab(p.db, &tref, Table::clone) else {
         return;
     };
-    if is_read_only(p, &tab, !trig.is_empty()) {
+    if is_read_only(p, &tab, super::trigger_code::instead_of_possible(&trig)) {
         return;
     }
     p.vdbe();
