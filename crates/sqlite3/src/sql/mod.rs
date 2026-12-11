@@ -18,6 +18,7 @@ pub mod delete;
 pub mod expr;
 pub mod exprcode;
 pub mod exprinfo;
+pub mod fkey;
 pub mod grammar;
 pub mod insert;
 pub mod parse;

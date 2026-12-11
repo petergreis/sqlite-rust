@@ -551,6 +551,9 @@ pub struct Trigger {
     pub i_tab_db: usize,
     /// `step_list`
     pub steps: Vec<TriggerStep>,
+    /// For the action of a foreign key (C's unnamed trigger on the `FKey`,
+    /// `apTrigger`): its identity.
+    pub fk_key: Option<Vec<u8>>,
 }
 
 /// The objects of one database's schema (`Schema`, less the scalars that

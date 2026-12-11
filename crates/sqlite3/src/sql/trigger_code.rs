@@ -178,6 +178,14 @@ pub fn triggers_exist(
     }
 }
 
+/// The identity of a trigger, for the programs coded for it.
+fn trigger_key(t: &Trigger) -> (usize, Vec<u8>) {
+    match &t.fk_key {
+        Some(k) => (usize::MAX, k.clone()),
+        None => (t.i_db, t.name.clone()),
+    }
+}
+
 /// `onErrorText`
 fn on_error_text(on_error: u8) -> &'static str {
     match on_error {
@@ -260,7 +268,7 @@ fn code_row_trigger_prg(p: &mut Parse, t: &Trigger, tab: &Table, orconf: u8) -> 
         p.error_msg("triggers nested too deep");
         return None;
     }
-    let key = (t.i_db, t.name.clone());
+    let key = trigger_key(t);
     let program = Arc::new(SubProgram::new(trigger_token(&key)));
     p.trigger_prgs.push(TriggerPrg {
         key: key.clone(),
@@ -394,7 +402,7 @@ fn code_row_trigger_prg(p: &mut Parse, t: &Trigger, tab: &Table, orconf: u8) -> 
 /// `getRowTrigger`: the program of trigger `t` with conflict rule
 /// `orconf`, coded now unless it was already.
 fn get_row_trigger(p: &mut Parse, t: &Trigger, tab: &Table, orconf: u8) -> Option<usize> {
-    let key = (t.i_db, t.name.clone());
+    let key = trigger_key(t);
     if let Some(i) = p
         .trigger_prgs
         .iter()

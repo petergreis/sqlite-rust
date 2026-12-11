@@ -9,8 +9,8 @@
 use super::ast::{ep, oe, sf, Expr, IdList, Select, SrcItem, SrcList, TabRef, Upsert};
 use super::codegen::JUMPIFNULL;
 use super::delete::{
-    begin_write_operation, code_change_count, fk_required_for_delete, generate_row_delete,
-    generate_row_index_delete, is_read_only, multi_write, open_table_and_indices, src_list_lookup,
+    begin_write_operation, code_change_count, generate_row_delete, generate_row_index_delete,
+    is_read_only, multi_write, open_table_and_indices, src_list_lookup,
 };
 use super::exprcode::{
     code_generated_column, expr_code, expr_code_copy, expr_code_factorable, expr_code_target,
@@ -785,11 +785,7 @@ pub fn generate_constraint_checks(p: &mut Parse, tab: &Table, c: &ConstraintChec
         if p.db.flags & cflags::REC_TRIGGERS != 0 {
             del_trig = triggers_exist(p, tab, tk::DELETE, None).0;
         }
-        let mut trig = !del_trig.is_empty() || fk_required_for_delete(p, tab);
-        if fk_required_for_delete(p, tab) {
-            p.not_yet("a foreign key");
-            return false;
-        }
+        let mut trig = !del_trig.is_empty() || super::fkey::fk_required(p, tab, None, false) > 0;
         if trig
             && override_error != oe::REPLACE
             && (override_error != oe::DEFAULT
@@ -1769,11 +1765,6 @@ pub fn insert(
             return;
         }
     }
-    if p.db.flags & cflags::FOREIGN_KEYS != 0 && (!tab.fkeys().is_empty() || fk_references(p, &tab))
-    {
-        p.not_yet("a foreign key");
-        return;
-    }
     let mut reg_row_count = 0;
     if p.db.flags & cflags::COUNT_ROWS != 0
         && p.nested == 0
@@ -2009,6 +2000,9 @@ pub fn insert(
         );
         if p.unsupported.is_some() {
             return;
+        }
+        if p.db.flags & cflags::FOREIGN_KEYS != 0 {
+            super::fkey::fk_check(p, &tab, 0, reg_ins, None, false);
         }
         // (bUseSeek: no REPLACE, or no trigger programs in this program.)
         let use_seek = !is_replace || !(p.sub_depth == 0 && !p.trigger_prgs.is_empty());

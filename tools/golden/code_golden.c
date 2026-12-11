@@ -12,7 +12,8 @@
 ** that reached one of those rules it prints
 **
 **   s HEXSQL
-**   F FLAGS LIKE              as resolve_golden.c
+**   F FLAGS LIKE ENC AUTOCOMMIT  as resolve_golden.c, and whether the
+**                             connection is in autocommit mode
 **   B ... / r ID / a ID       as resolve_golden.c
 **   > RC NOP ERRMSGHEX        NOP: the number of instructions (0 on error)
 **   p HASH                    a hash of the listing, if there is a program
@@ -239,14 +240,15 @@ static void doStatement(sqlite3 *db, const char *zSql, int nSql){
   zSnap = snapshot(db);
   {
     FuncDef *pLike = sqlite3FindFunction(db, "like", 2, SQLITE_UTF8, 0);
-    char *zF = sqlite3_mprintf("F %llx %d %d\n",
+    char *zF = sqlite3_mprintf("F %llx %d %d %d\n",
         (unsigned long long)(db->flags & (SQLITE_FullColNames|SQLITE_ShortColNames
                                           |SQLITE_AutoIndex|SQLITE_ReverseOrder
                                           |SQLITE_WriteSchema|SQLITE_Defensive
                                           |SQLITE_CountRows|SQLITE_ForeignKeys
                                           |SQLITE_DeferFKs|SQLITE_RecTriggers
                                           |SQLITE_EnableTrigger|SQLITE_TrustedSchema)),
-        pLike ? (pLike->funcFlags & SQLITE_FUNC_CONSTANT)!=0 : 1, ENC(db));
+        pLike ? (pLike->funcFlags & SQLITE_FUNC_CONSTANT)!=0 : 1, ENC(db),
+        db->autoCommit);
     char *zNew = sqlite3_mprintf("%s%s", zF, zSnap);
     sqlite3_free(zF);
     free(zSnap);

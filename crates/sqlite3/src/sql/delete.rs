@@ -173,11 +173,7 @@ pub fn delete_from(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<
     let (trig, _) = triggers_exist(p, &tab, tk::DELETE, None);
     let has_trigger = !trig.is_empty();
     let is_view = tab.is_view();
-    if fk_required_for_delete(p, &tab) {
-        p.not_yet("a foreign key");
-        return;
-    }
-    let mut b_complex = has_trigger;
+    let mut b_complex = has_trigger || super::fkey::fk_required(p, &tab, None, false) > 0;
     if tab.is_virtual() {
         p.not_yet("a virtual table");
         return;
@@ -480,8 +476,9 @@ pub fn generate_row_delete(
             .add_op4_int(op_seek, i_data_cur, i_label, i_pk, n_pk);
     }
     let mut i_old = 0;
-    if !trig.is_empty() {
-        let mask = trigger_colmask(p, trig, None, false, TRIGGER_BOTH, tab, onconf);
+    if super::fkey::fk_required(p, tab, None, false) > 0 || !trig.is_empty() {
+        let mut mask = trigger_colmask(p, trig, None, false, TRIGGER_BOTH, tab, onconf);
+        mask |= super::fkey::fk_oldmask(p, tab);
         i_old = p.n_mem + 1;
         p.n_mem += 1 + tab.cols.len() as i32;
         p.vdbe().add_op2(op::COPY, i_pk, i_old);
@@ -508,6 +505,7 @@ pub fn generate_row_delete(
                 .add_op4_int(op_seek, i_data_cur, i_label, i_pk, n_pk);
             i_idx_no_seek = -1;
         }
+        super::fkey::fk_check(p, tab, i_old, 0, None, false);
     }
     if !tab.is_view() {
         let mut p5 = 0;
@@ -534,6 +532,7 @@ pub fn generate_row_delete(
         }
         p.vdbe().change_p5(p5);
     }
+    super::fkey::fk_actions(p, tab, None, i_old, None, false);
     if !trig.is_empty() {
         code_row_trigger(
             p,

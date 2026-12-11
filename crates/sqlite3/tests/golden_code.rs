@@ -185,6 +185,7 @@ fn programs_match_c() {
         let mut sharable: Vec<bool> = Vec::new();
         let (mut col_flags, mut like_builtin) = (0u64, true);
         let mut db_enc = Encoding::Utf8;
+        let mut auto_commit = true;
         while i < lines.len()
             && matches!(lines[i].as_bytes().first(), Some(b'F' | b'B' | b'r' | b'a'))
         {
@@ -198,6 +199,7 @@ fn programs_match_c() {
                         Some("3") => Encoding::Utf16be,
                         _ => Encoding::Utf8,
                     };
+                    auto_commit = g.get(4).copied() != Some("0");
                 }
                 "B" => {
                     let src = (g[3] == "1").then(|| SchemaRows {
@@ -279,8 +281,12 @@ fn programs_match_c() {
             continue;
         }
         // (code_golden.c resets the schemas before each statement, which
-        // reads them again.)
+        // reads them again.  The statement C runs to read them commits, in
+        // autocommit mode, and so clears PRAGMA defer_foreign_keys.)
         db.schemas_read_by_statement = true;
+        if auto_commit {
+            db.flags &= !flags::DEFER_FKS;
+        }
         // The schema cookies and generations C's program saw.
         for (d, (cookie, gen)) in db.dbs.iter_mut().zip(&cookies) {
             d.schema_cookie = *cookie;

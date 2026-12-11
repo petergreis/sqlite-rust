@@ -776,6 +776,15 @@ statements see the tables earlier ones made), run in order.  The steps:
    as `code_golden.c` resets the schemas before each statement).
    `sqlite3GenerateColumnNames` is not ported yet, so a RETURNING
    statement's column names are not set.
+   7g ✅: foreign keys (`sql/fkey.rs`: `sqlite3FkLocateIndex`,
+   `fkLookupParent`, `fkScanChildren`, `sqlite3FkCheck`, `FkOldmask`,
+   `FkRequired`, `fkActionTrigger` and `FkActions`, and their calls in
+   DELETE, INSERT, UPDATE and the constraint checks).  C links a table's
+   foreign keys newest first and keeps each action's trigger on its
+   `FKey`; here the keys are a vector walked backwards, and an action's
+   trigger is made when needed, with an identity for the trigger-program
+   cache (`Trigger::fk_key`).  `sqlite3FkDropTable` comes with DROP TABLE
+   (step 8).  Step 7 is done.
 8. DDL and the rest: `build.c`, `alter.c`, `attach.c`, `analyze.c`,
    `vacuum.c`, `auth.c`, window functions (`window.c`), `pragma.c`.
 
@@ -803,6 +812,7 @@ statements see the tables earlier ones made), run in order.  The steps:
 | `expr.c` (the code generator), `select.c` (`sqlite3Select` and what it calls, for SELECTs without a FROM clause) | `sql/exprcode.rs`, `sql/selectcode.rs` | 5 ✅ | `sqlite3ExprCodeTarget` (every expression kind: columns of the aggregate context, vectors, `CASE`, `BETWEEN`, `IN` with its subroutine and Bloom filter, `EXISTS` and scalar subqueries with reuse of subroutines by signature, inline functions, `likely()`, the comparison short-cuts, `RAISE` is step 7), `ExprCodeTemp`, `ExprCodeFactorable` and the constant factoring of `sqlite3ExprCodeRunJustOnce`, `ExprCodeExprList`, `ExprIfTrue`/`IfFalse` (with the AND/OR simplification), `FindInIndex` for SELECTs without a FROM clause.  `sqlite3Select`: `selectInnerLoop` (every destination; the queue ones came with recursive CTEs in 6d), DISTINCT (ordered, unordered, unique and the DISTINCT-to-GROUP-BY rewrite), the sorter (`pushOntoSorter`, `generateSortTail`), LIMIT and OFFSET, `multiSelect` (UNION ALL, VALUES lists, and `multiSelectByMerge`, which C 3.54 uses for every other compound), aggregates (`analyzeAggregate`, `havingToWhere`, `resetAccumulator`, `updateAccumulator` with DISTINCT and ORDER BY arguments, `finalizeAggFunctions`, GROUP BY with the sorter or by index, `isSimpleCount`, `minMaxQuery` (6b)). |
 | `whereInt.h`, `whereexpr.c` | `sql/whereint.rs`, `sql/whereexpr.rs` | 6a ✅ | `WhereTerm`, `WhereClause`, `WhereMaskSet`; `sqlite3WhereSplit`, `exprAnalyze` (commuted copies, BETWEEN, OR terms with their AND sub-clauses and the OR-to-IN rewrite, `whereCombineDisjuncts`, LIKE and GLOB prefixes, `IS NOT NULL`, row values and vector IN slices), the usage masks.  A term owns its expression; the terms of a sub-clause record where they came from, and are copied back into the OR term once analyzed (C changes them in place). |
 | `delete.c` | `sql/delete.rs` | 7a ✅ | See step 7 above.  `sqlite3MaterializeView` and the trigger and foreign-key calls come with those. |
+| `fkey.c` | `sql/fkey.rs` | 7g ✅ | See step 7 above. |
 | `upsert.c` | `sql/upsert.rs` | 7e ✅ | See step 7 above. |
 | `trigger.c` (coding) | `sql/trigger_code.rs` | 7d ✅ | See step 7 above.  RETURNING (`codeReturningTrigger` and friends) comes later in step 7. |
 | `update.c` | `sql/update.rs` | 7c ✅ | See step 7 above.  `sqlite3LimitWhere` (ORDER BY and LIMIT on UPDATE and DELETE) needs `SQLITE_ENABLE_UPDATE_DELETE_LIMIT`, which the default build does not set; `updateVirtualTable` comes with Phase 8. |
@@ -937,6 +947,17 @@ Checks for step 7:
 * After 7f: 14,677 statements compared (11,718 programs, 2,959 errors),
   all matching, RETURNING among them.  Skipped: foreign keys (78) and
   window functions (363).
+* After 7g: 14,783 statements compared (11,800 programs, 2,983 errors),
+  all matching: every INSERT, UPDATE and DELETE of the corpus.  Skipped:
+  window functions (363, step 8).  The F line now records whether the
+  connection is in autocommit mode: when C reads the schemas for a
+  statement, the statement that reads them commits and so clears
+  `PRAGMA defer_foreign_keys`, and the test does the same.
+* Planted bugs for 7g: 15; 14 caught (three once `code_extra.sql` gained
+  an ON DELETE SET NULL child on its own and a parent index whose
+  collation differs from its column's).  The one that cannot be: the
+  top-level test of an immediate constraint, as every statement that
+  codes a trigger program is already a multi-row write.
 * Planted bugs for 7f: 15; 12 caught (one once `code_extra.sql` gained a
   RETURNING on a view without triggers).  Three cannot be: the
   top-level test before `codeReturningTrigger` is repeated inside it,

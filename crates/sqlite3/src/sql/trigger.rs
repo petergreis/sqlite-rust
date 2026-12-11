@@ -162,6 +162,7 @@ pub fn begin_trigger(
         i_db,
         i_tab_db,
         steps: Vec::new(),
+        fk_key: None,
     }));
 }
 

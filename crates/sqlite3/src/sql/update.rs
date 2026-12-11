@@ -121,17 +121,6 @@ fn select_column_subquery(e: &Expr) -> Option<u32> {
     }
 }
 
-/// Whether foreign keys are on and `tab` takes part in any.
-fn fk_involved(p: &Parse, tab: &Table) -> bool {
-    p.db.flags & cflags::FOREIGN_KEYS != 0
-        && (!tab.fkeys().is_empty()
-            || p.db.dbs[tab.i_db]
-                .schema
-                .fkey_hash
-                .find(&tab.name)
-                .is_some_and(|v| !v.is_empty()))
-}
-
 /// `sqlite3Update` (without FROM, triggers, foreign keys or UPSERT).
 #[allow(clippy::too_many_lines)]
 pub fn update(
@@ -298,14 +287,12 @@ pub fn update(
             }
         }
     }
-    if fk_involved(p, &tab) {
-        p.not_yet("a foreign key");
-        return;
-    }
+    let has_fk = super::fkey::fk_required(p, &tab, Some(&xref), chng_key);
     let mut b_replace = on_error == oe::REPLACE;
     for (k, ix) in tab.indexes.iter().enumerate() {
         let mut reg = 0;
         if chng_key
+            || has_fk > 1
             || (ix.is_primary_key() && pk.is_some())
             || index_where_clause_might_change(ix, &xref, chng_rowid)
         {
@@ -340,17 +327,17 @@ pub fn update(
     if p.nested == 0 {
         p.vdbe().change_cnt_on = true;
     }
-    begin_write_operation(p, !trig.is_empty(), i_db);
+    begin_write_operation(p, !trig.is_empty() || has_fk > 0, i_db);
     let reg_row_set = reg_idx[n_idx];
     p.n_mem += 1;
     let reg_old_rowid = p.n_mem;
     let mut reg_new_rowid = reg_old_rowid;
     let mut reg_old = 0;
-    if chng_pk || !trig.is_empty() {
+    if chng_pk || !trig.is_empty() || has_fk > 0 {
         reg_old = p.n_mem + 1;
         p.n_mem += n_col as i32;
     }
-    if chng_key || !trig.is_empty() {
+    if chng_key || !trig.is_empty() || has_fk > 0 {
         p.n_mem += 1;
         reg_new_rowid = p.n_mem;
     }
@@ -458,6 +445,7 @@ pub fn update(
             let mut flags = wf2::ONEPASS_DESIRED;
             if p.nested == 0
                 && trig.is_empty()
+                && has_fk == 0
                 && !chng_key
                 && !b_replace
                 && where_.as_deref().map_or(true, |w| !w.has(ep::SUBQUERY))
@@ -610,16 +598,22 @@ pub fn update(
         p.may_abort();
     }
     // The old row, as far as needed.
-    if chng_pk || !trig.is_empty() {
-        let oldmask = trigger_colmask(
-            p,
-            &trig,
-            Some(&changes),
-            false,
-            TRIGGER_BOTH,
-            &tab,
-            on_error,
-        );
+    if chng_pk || !trig.is_empty() || has_fk > 0 {
+        let fk_mask = if has_fk > 0 {
+            super::fkey::fk_oldmask(p, &tab)
+        } else {
+            0
+        };
+        let oldmask = fk_mask
+            | trigger_colmask(
+                p,
+                &trig,
+                Some(&changes),
+                false,
+                TRIGGER_BOTH,
+                &tab,
+                on_error,
+            );
         for i in 0..n_col {
             let k = i32::from(tab.column_to_storage(i as i16)) + reg_old;
             if oldmask == 0xffff_ffff
@@ -747,12 +741,18 @@ pub fn update(
                     .add_op3(op::NOT_EXISTS, i_data_cur, label_continue, reg_old_rowid);
             }
         }
+        if has_fk > 0 {
+            super::fkey::fk_check(p, &tab, reg_old_rowid, 0, Some(&xref), chng_key);
+        }
         generate_row_index_delete(p, &tab, i_data_cur, i_idx_cur, Some(&reg_idx), -1);
         if b_finish_seek {
             p.vdbe().add_op1(op::FINISH_SEEK, i_data_cur);
         }
-        if chng_key {
+        if has_fk > 1 || chng_key {
             p.vdbe().add_op2(op::DELETE, i_data_cur, 0);
+        }
+        if has_fk > 0 {
+            super::fkey::fk_check(p, &tab, 0, reg_new_rowid, Some(&xref), chng_key);
         }
         let flags = OPFLAG_ISUPDATE
             | if e_one_pass == ONEPASS_MULTI {
@@ -771,6 +771,16 @@ pub fn update(
             false,
             false,
         );
+        if has_fk > 0 {
+            super::fkey::fk_actions(
+                p,
+                &tab,
+                Some(&changes),
+                reg_old_rowid,
+                Some(&xref),
+                chng_key,
+            );
+        }
     }
     if reg_row_count != 0 {
         p.vdbe().add_op2(op::ADD_IMM, reg_row_count, 1);
