@@ -41,6 +41,7 @@ pub mod wherecode;
 pub mod whereexpr;
 pub mod whereint;
 pub mod window;
+pub mod window_code;
 
 pub use grammar::run_parser;
 pub use parse::Parse;

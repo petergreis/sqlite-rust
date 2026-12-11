@@ -1006,8 +1006,10 @@ pub fn vector_error_msg(p: &mut Parse, e: &Expr) {
 /// The `TK_FUNCTION` case of `sqlite3ExprCodeTarget`.
 fn code_function(p: &mut Parse, e: &mut Expr, target: i32) -> i32 {
     if e.has(ep::WIN_FUNC) {
-        p.not_yet("a window function");
-        return target;
+        return match &e.y {
+            ExprY::Win(w) => w.reg_result,
+            _ => target,
+        };
     }
     if const_factor_ok(p) && is_constant_not_join(p, e) {
         return run_just_once(p, e, -1);

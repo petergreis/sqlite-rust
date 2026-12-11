@@ -281,6 +281,12 @@ pub fn analyze_agg_func_args(p: &mut Parse, ai: usize) {
                     walk_expr(&mut w, it.expr.as_deref_mut());
                 }
             }
+            if fe.has(ep::WIN_FUNC) {
+                if let super::ast::ExprY::Win(win) = &mut fe.y {
+                    w.depth = 0;
+                    walk_expr(&mut w, win.filter.as_deref_mut());
+                }
+            }
         }
         p.agg_infos[ai].funcs[i].f_expr = fe;
     }

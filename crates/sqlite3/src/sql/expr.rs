@@ -391,6 +391,7 @@ pub fn window_dup(w: &Window) -> Box<Window> {
         end: expr_dup_flags(w.end.as_deref(), false),
         b_implicit_frame: w.b_implicit_frame,
         w_func: w.w_func.clone(),
+        reg_result: w.reg_result,
         ..Default::default()
     })
 }

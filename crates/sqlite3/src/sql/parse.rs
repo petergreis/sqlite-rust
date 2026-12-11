@@ -161,6 +161,13 @@ pub struct Parse<'a> {
     /// In a trigger's parse, the top-level parse's `nMem` (AUTOINCREMENT
     /// registers live in the top-level program).
     pub top_n_mem: i32,
+    /// The windows of the SELECTs being coded (C keeps these on the
+    /// `Window` objects).
+    pub win_stack: Vec<super::window_code::MWin>,
+    /// ORDER BY clauses a SELECT dropped while their windows are still
+    /// the SELECT's (C frees such a clause only when the statement is
+    /// done).
+    pub win_orphans: Vec<Box<super::ast::ExprList>>,
     /// The tables whose own expressions (generated columns, index
     /// expressions) are being coded: `TabRef::Owner` columns refer to the
     /// last.
@@ -257,6 +264,8 @@ impl<'a> Parse<'a> {
             trigger_prgs: Vec::new(),
             ret: None,
             top_n_mem: 0,
+            win_stack: Vec::new(),
+            win_orphans: Vec::new(),
             owner_tabs: Vec::new(),
             table_locks: Vec::new(),
             agg_infos: Vec::new(),

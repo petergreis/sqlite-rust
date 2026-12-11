@@ -3650,7 +3650,8 @@ pub fn where_begin(
     wi.i_top = p.current_addr();
     for ii in 0..n_levels {
         if p.n_err > 0 {
-            break;
+            p.n_query_loop = wi.saved_n_query_loop;
+            return Err(std::mem::take(&mut wi.ctx.src));
         }
         let i_from = wi.levels[ii].i_from;
         let ws_flags = wi.levels[ii].wloop.flags();

@@ -224,13 +224,17 @@ fn code_trigger_program(p: &mut Parse, steps: &[TriggerStep], orconf: u8) {
             p.vdbe().add_op4(op::TRACE, 0x7fff_ffff, 1, 0, P4::Str(z));
         }
         let e_orconf = p.e_orconf;
+        // (The step's expressions are copied full size, as C's
+        // sqlite3ExprDup(..., 0) copies them.)
+        use super::expr::{expr_dup_flags, list_dup_flags, select_dup, src_list_dup};
+        let src = st.src.as_deref().map(|s| src_list_dup(s, false));
         match st.op {
             tk::UPDATE => {
                 update(
                     p,
-                    st.src.clone(),
-                    st.expr_list.clone(),
-                    st.where_.clone(),
+                    src,
+                    st.expr_list.as_deref().map(|l| list_dup_flags(l, false)),
+                    expr_dup_flags(st.where_.as_deref(), false),
                     e_orconf,
                     None,
                 );
@@ -239,20 +243,20 @@ fn code_trigger_program(p: &mut Parse, steps: &[TriggerStep], orconf: u8) {
             tk::INSERT => {
                 insert(
                     p,
-                    st.src.clone(),
-                    st.select.clone(),
+                    src,
+                    st.select.as_deref().map(|s| select_dup(s, false)),
                     st.id_list.clone(),
                     e_orconf,
-                    st.upsert.clone(),
+                    st.upsert.as_deref().map(upsert_dup),
                 );
                 p.vdbe().add_op0(op::RESET_COUNT);
             }
             tk::DELETE => {
-                delete_from(p, st.src.clone(), st.where_.clone());
+                delete_from(p, src, expr_dup_flags(st.where_.as_deref(), false));
                 p.vdbe().add_op0(op::RESET_COUNT);
             }
             _ => {
-                if let Some(mut s) = st.select.clone() {
+                if let Some(mut s) = st.select.as_deref().map(|s| select_dup(s, false)) {
                     let mut dest = SelectDest::new(srt::DISCARD, 0);
                     select_code(p, &mut s, &mut dest);
                 }
@@ -688,4 +692,18 @@ fn code_returning_trigger(p: &mut Parse, tab: &Table, reg_in: i32) {
 /// (`sqlite3IsReadOnly`: not just the RETURNING trigger on its own).
 pub fn instead_of_possible(list: &[Trigger]) -> bool {
     !(list.is_empty() || (list.len() == 1 && list[0].b_returning))
+}
+
+/// `sqlite3UpsertDup`
+fn upsert_dup(u: &super::ast::Upsert) -> Box<super::ast::Upsert> {
+    use super::expr::{expr_dup_flags, list_dup_flags};
+    Box::new(super::ast::Upsert {
+        target: u.target.as_deref().map(|l| list_dup_flags(l, false)),
+        target_where: expr_dup_flags(u.target_where.as_deref(), false),
+        set: u.set.as_deref().map(|l| list_dup_flags(l, false)),
+        where_: expr_dup_flags(u.where_.as_deref(), false),
+        next: u.next.as_deref().map(upsert_dup),
+        is_do_update: u.is_do_update,
+        is_dup: false,
+    })
 }

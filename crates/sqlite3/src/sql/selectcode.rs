@@ -117,14 +117,23 @@ struct DistinctCtx {
 
 use super::tk;
 
+/// The cursor and the number of columns of the subquery a SELECT with
+/// window functions reads (`csrInput` and `nInput` of
+/// `sqlite3WindowCodeStep`).
+fn window_input(s: &Select) -> (i32, i32) {
+    let it = &s.src.as_deref().expect("a FROM clause").a[0];
+    let n = match &it.tab {
+        Some(TabRef::Eph(t)) => t.lock().cols.len() as i32,
+        _ => 0,
+    };
+    (it.i_cursor, n)
+}
+
 /// Whether `s` (or a SELECT inside it) has a FROM clause or something
 /// else the code generator cannot code yet.
 pub fn needs_planner(s: &Select) -> Option<&'static str> {
     fn ex(e: Option<&Expr>) -> Option<&'static str> {
         let e = e?;
-        if e.has(ep::WIN_FUNC) {
-            return Some("a window function");
-        }
         if let ExprX::Select(s) = &e.x {
             if let Some(w) = needs_planner(s) {
                 return Some(w);
@@ -156,9 +165,6 @@ pub fn needs_planner(s: &Select) -> Option<&'static str> {
                     return Some("a table-valued function");
                 }
             }
-        }
-        if x.win_defn.is_some() || !x.win.is_empty() {
-            return Some("a window function");
         }
         if let Some(w) = li(x.e_list.as_deref())
             .or_else(|| ex(x.where_.as_deref()))
@@ -940,7 +946,11 @@ fn select_code_inner(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_n
 
 fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_next: bool) -> bool {
     if dest.e_dest <= srt::DIST_QUEUE {
-        s.order_by = None;
+        if let Some(ob) = s.order_by.take() {
+            if !s.win.is_empty() {
+                p.win_orphans.push(ob);
+            }
+        }
         s.sel_flags &= !sf::DISTINCT;
     }
     super::select_prep::select_prep(p, s, &mut Vec::new());
@@ -965,6 +975,10 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
             return true;
         }
         s.sel_flags &= !sf::UF_SRC_CHECK;
+    }
+    if super::window_code::window_rewrite(p, s) {
+        p.explain_pop();
+        return true;
     }
     if subquery_prep(p, s, dest) {
         p.explain_pop();
@@ -1094,6 +1108,16 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
         } else {
             0
         }) | (s.sel_flags & sf::FIXED_LIMIT) as u16;
+        let win = s.win.first().copied();
+        let mut win_input = (0, 0);
+        if let Some(id) = win {
+            win_input = window_input(s);
+            let n_eph = match s.src.as_deref().map(|l| &l.a[0].u4) {
+                Some(SrcU4::Subq(q)) => q.select.e_list.as_ref().map_or(0, |l| l.a.len()) as i32,
+                _ => 0,
+            };
+            super::window_code::code_init(p, id, n_eph);
+        }
         let src = s.src.take().map(|b| *b).unwrap_or_default();
         let n_select_row = i32::from(s.n_select_row);
         let r = super::where_::where_begin(
@@ -1136,19 +1160,49 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
             p.vdbe().change_to_noop(sort.addr_sort_index);
         }
         let mut ob = order_by.take();
-        let (i_cont, i_brk) = (wi.i_continue, wi.i_break);
-        select_inner_loop(
-            p,
-            s,
-            if ob.is_some() { Some(&mut sort) } else { None },
-            ob.as_deref_mut(),
-            Some(&dist),
-            dest,
-            i_cont,
-            i_brk,
-        );
-        let src = super::where_::where_end(p, wi);
-        s.src = Some(Box::new(src));
+        if let Some(id) = win {
+            let addr_gosub = p.make_label();
+            let i_cont = p.make_label();
+            let i_break = p.make_label();
+            p.n_mem += 1;
+            let reg_gosub = p.n_mem;
+            let (csr, n_input) = win_input;
+            let src = super::window_code::code_step(p, id, csr, n_input, wi, reg_gosub, addr_gosub);
+            s.src = Some(Box::new(src));
+            p.vdbe().add_op2(op::GOTO, 0, i_break);
+            p.resolve_label(addr_gosub);
+            p.noop_comment("inner-loop subroutine");
+            sort.label_ob_lopt = 0;
+            select_inner_loop(
+                p,
+                s,
+                if ob.is_some() { Some(&mut sort) } else { None },
+                ob.as_deref_mut(),
+                Some(&dist),
+                dest,
+                i_cont,
+                i_break,
+            );
+            p.resolve_label(i_cont);
+            p.vdbe().add_op1(op::RETURN, reg_gosub);
+            p.comment("end inner-loop subroutine");
+            p.resolve_label(i_break);
+            super::window_code::code_done(p, id);
+        } else {
+            let (i_cont, i_brk) = (wi.i_continue, wi.i_break);
+            select_inner_loop(
+                p,
+                s,
+                if ob.is_some() { Some(&mut sort) } else { None },
+                ob.as_deref_mut(),
+                Some(&dist),
+                dest,
+                i_cont,
+                i_brk,
+            );
+            let src = super::where_::where_end(p, wi);
+            s.src = Some(Box::new(src));
+        }
         order_by = ob;
     } else {
         code_aggregate(p, s, &mut sort, &mut order_by, &dist, dest);
@@ -1873,6 +1927,24 @@ fn update_accumulator(p: &mut Parse, reg_acc: i32, ai: usize, e_distinct_type: u
         let reg_agg;
         let mut reg_agg_sz = 0;
         let mut reg_distinct = 0;
+        if fe.has(ep::WIN_FUNC) {
+            if p.agg_infos[ai].n_accumulator != 0
+                && f.func.func_flags & super::codegen::funcflag::NEEDCOLL != 0
+                && reg_acc != 0
+            {
+                if reg_hit == 0 {
+                    p.n_mem += 1;
+                    reg_hit = p.n_mem;
+                }
+                p.vdbe().add_op2(op::COPY, reg_acc, reg_hit);
+            }
+            addr_next = p.make_label();
+            if let ExprY::Win(w) = &mut fe.y {
+                if let Some(fl) = w.filter.as_deref_mut() {
+                    if_false(p, fl, addr_next, JUMPIFNULL);
+                }
+            }
+        }
         if f.i_ob_tab >= 0 {
             n_arg = agg_args(&fe).map_or(0, |l| l.a.len()) as i32;
             let n_ob = agg_order_by(&fe).expect("an ORDER BY").a.len() as i32;
@@ -2179,6 +2251,8 @@ fn code_aggregate(
                 0
             });
         let src = s.src.take().map(|b| *b).unwrap_or_default();
+        // (whereIsCoveringIndex looks at the GROUP BY too.)
+        s.group_by = Some(Box::new(gb.clone()));
         let r = super::where_::where_begin(
             p,
             src,
@@ -2190,6 +2264,7 @@ fn code_aggregate(
             wctrl,
             0,
         );
+        s.group_by = None;
         let mut wi = match r {
             Ok(wi) => Some(wi),
             Err(src) => {
@@ -3278,6 +3353,13 @@ fn subst_expr(p: &mut Parse, x: &mut Subst, e: &mut Option<Box<Expr>>) {
         ExprX::List(l) => subst_expr_list(p, x, Some(l)),
         ExprX::None => {}
     }
+    if ex.has(ep::WIN_FUNC) {
+        if let ExprY::Win(w) = &mut ex.y {
+            subst_expr(p, x, &mut w.filter);
+            subst_expr_list(p, x, w.partition.as_deref_mut());
+            subst_expr_list(p, x, w.order_by.as_deref_mut());
+        }
+    }
 }
 
 /// `substExprList`
@@ -3331,7 +3413,7 @@ fn flatten_subquery(p: &mut Parse, s: &mut Select, i_from: usize, is_agg: bool) 
         let Some(sub) = subq_select(item) else {
             return false;
         };
-        if !s.win.is_empty() || s.win_defn.is_some() || !sub.win.is_empty() {
+        if !s.win.is_empty() || !sub.win.is_empty() {
             return false;
         }
         let sub_src = sub.src.as_deref();
@@ -3656,7 +3738,7 @@ fn disable_unused_subquery_result_columns(it: &mut SrcItem) -> usize {
         if y.prior.is_some() && y.op != tk::ALL {
             return 0;
         }
-        if y.win_defn.is_some() || !y.win.is_empty() {
+        if !y.win.is_empty() {
             return 0;
         }
         x = y.prior.as_deref();
@@ -3926,7 +4008,9 @@ fn push_down_where_terms(p: &mut Parse, s: &mut Select, i_src: usize) -> usize {
                     x = y.prior.as_deref();
                 }
             }
-        } else if !sub.win.is_empty() {
+        } else if !sub.win.is_empty()
+            && super::window_code::main_window(sub).map_or(true, |w| w.partition.is_none())
+        {
             return 0;
         }
         if sub.limit.is_some() {
@@ -4004,6 +4088,19 @@ fn push_down_where_terms(p: &mut Parse, s: &mut Select, i_src: usize) -> usize {
                 subst_expr(p, &mut x, &mut new);
             }
             sq.e_list = Some(e_list);
+            if !sq.win.is_empty() {
+                // pushDownWindowCheck: restriction (6c)
+                let part = super::window_code::main_window(sq)
+                    .and_then(|w| w.partition.clone())
+                    .expect("a PARTITION BY");
+                let ok = new
+                    .as_deref_mut()
+                    .is_some_and(|n| super::agg::is_constant_or_group_by(p, n, &part));
+                if !ok {
+                    n_chng -= 1;
+                    break;
+                }
+            }
             if p.n_err == 0 {
                 if let Some(n) = new.as_deref_mut() {
                     if n.op == tk::IN {

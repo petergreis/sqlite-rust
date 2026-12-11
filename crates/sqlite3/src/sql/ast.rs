@@ -269,6 +269,7 @@ impl Default for Window {
             filter: None,
             b_expr_args: false,
             id: new_window_id(),
+            reg_result: 0,
             w_func: None,
         }
     }
@@ -703,6 +704,9 @@ pub struct Window {
     pub b_expr_args: bool,
     /// The window's identity (C's pointer), for [`Select::win`].
     pub id: u32,
+    /// `regResult`: where the function's value is, once the SELECT that
+    /// has it is rewritten for coding (copies keep it, as in C).
+    pub reg_result: i32,
     /// `pWFunc`: the window function, once resolved: its name, argument
     /// count and flags.
     pub w_func: Option<(Vec<u8>, i16, u32)>,
