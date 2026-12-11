@@ -395,6 +395,7 @@ impl Expander<'_, '_> {
                 Shared::new(CteUse {
                     n_use: 0,
                     e_m10d: c.e_m10d,
+                    ..Default::default()
                 })
             })
             .clone()

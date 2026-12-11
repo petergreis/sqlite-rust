@@ -71,6 +71,8 @@ pub struct SelectDest {
     pub i_sdst: i32,
     /// `nSdst`
     pub n_sdst: i32,
+    /// `pOrderBy`: the key of a queue (`SRT_Queue`, `SRT_DistQueue`).
+    pub order_by: Option<Box<ExprList>>,
 }
 
 impl SelectDest {
@@ -145,8 +147,10 @@ pub fn needs_planner(s: &Select) -> Option<&'static str> {
     while let Some(x) = cur {
         if let Some(src) = x.src.as_deref() {
             for it in &src.a {
-                if it.fg.is_subquery {
-                    return Some("a subquery in FROM");
+                if let SrcU4::Subq(q) = &it.u4 {
+                    if let Some(w) = needs_planner(&q.select) {
+                        return Some(w);
+                    }
                 }
                 if it.fg.is_tab_func {
                     return Some("a table-valued function");
@@ -448,11 +452,28 @@ fn push_onto_sorter(
     }
 }
 
-/// `selectInnerLoop` (`srcTab` is always -1 here).
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+/// `selectInnerLoop` with `srcTab` -1.
+#[allow(clippy::too_many_arguments)]
 fn select_inner_loop(
     p: &mut Parse,
     s: &mut Select,
+    sort: Option<&mut SortCtx>,
+    order_by: Option<&mut ExprList>,
+    dist: Option<&DistinctCtx>,
+    dest: &mut SelectDest,
+    i_continue: i32,
+    i_break: i32,
+) {
+    select_inner_loop_src(p, s, -1, sort, order_by, dist, dest, i_continue, i_break);
+}
+
+/// `selectInnerLoop`: the row of `s` (or of the table `src_tab`, if not
+/// negative) goes to `dest`.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+fn select_inner_loop_src(
+    p: &mut Parse,
+    s: &mut Select,
+    src_tab: i32,
     sort: Option<&mut SortCtx>,
     order_by: Option<&mut ExprList>,
     dist: Option<&DistinctCtx>,
@@ -488,7 +509,16 @@ fn select_inner_loop(
     dest.n_sdst = n_result_col;
     let reg_result = dest.i_sdst;
     let mut reg_orig = reg_result;
-    if e_dest != srt::EXISTS {
+    if src_tab >= 0 {
+        for i in 0..n_result_col {
+            p.vdbe().add_op3(op::COLUMN, src_tab, i, reg_result + i);
+            let name = s.e_list.as_ref().expect("a result set").a[i as usize]
+                .z_ename
+                .clone()
+                .unwrap_or_default();
+            p.comment(crate::util::bstr::bstr(&name).to_string());
+        }
+    } else if e_dest != srt::EXISTS {
         let mut ecel_flags =
             if e_dest == srt::MEM || e_dest == srt::OUTPUT || e_dest == srt::COROUTINE {
                 ecel::DUP
@@ -622,6 +652,41 @@ fn select_inner_loop(
             } else {
                 p.vdbe().add_op2(op::RESULT_ROW, reg_result, n_result_col);
             }
+        }
+        srt::QUEUE | srt::DIST_QUEUE => {
+            let so = dest.order_by.clone().expect("a queue key");
+            let n_key = so.a.len() as i32;
+            let r1 = p.get_temp_reg();
+            let r2 = p.get_temp_range(n_key + 2);
+            let r3 = r2 + n_key + 1;
+            let mut addr_test = 0;
+            if e_dest == srt::DIST_QUEUE {
+                addr_test =
+                    p.vdbe()
+                        .add_op4_int(op::FOUND, i_parm + 1, 0, reg_result, n_result_col);
+            }
+            p.vdbe()
+                .add_op3(op::MAKE_RECORD, reg_result, n_result_col, r3);
+            if e_dest == srt::DIST_QUEUE {
+                p.vdbe().add_op2(op::IDX_INSERT, i_parm + 1, r3);
+                p.vdbe().change_p5(OPFLAG_USESEEKRESULT);
+            }
+            for (i, it) in so.a.iter().enumerate() {
+                p.vdbe().add_op2(
+                    op::S_COPY,
+                    reg_result + i32::from(it.i_order_by_col) - 1,
+                    r2 + i as i32,
+                );
+            }
+            p.vdbe().add_op2(op::SEQUENCE, i_parm, r2 + n_key);
+            p.vdbe().add_op3(op::MAKE_RECORD, r2, n_key + 2, r1);
+            p.vdbe()
+                .add_op4_int(op::IDX_INSERT, i_parm, r1, r2, n_key + 2);
+            if addr_test != 0 {
+                p.vdbe().jump_here(addr_test);
+            }
+            p.release_temp_reg(r1);
+            p.release_temp_range(r2, n_key + 2);
         }
         _ => p.not_yet("a queue destination"),
     }
@@ -812,7 +877,10 @@ fn select_code_inner(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_n
     }
     let saved_ob = s.order_by.clone();
     let rc = select_code_body(p, s, dest, has_next);
-    s.order_by = saved_ob;
+    // (A compound keeps the ORDER BY that multiSelect gave it, as in C.)
+    if s.order_by.is_none() || saved_ob.is_some() {
+        s.order_by = saved_ob;
+    }
     rc
 }
 
@@ -826,7 +894,10 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
         p.explain_pop();
         return true;
     }
-    simplify_joins(p, s);
+    if subquery_prep(p, s, dest) {
+        p.explain_pop();
+        return true;
+    }
     if let Some(w) = needs_planner(s) {
         p.not_yet(w);
         return true;
@@ -843,6 +914,11 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
     }
     if s.where_.as_deref().is_some_and(|w| w.op == tk::AND) {
         propagate_constants(p, s);
+    }
+    count_of_view_optimization(p, s);
+    if code_from_subqueries(p, s) {
+        p.explain_pop();
+        return true;
     }
     let mut order_by = if dest.e_dest <= srt::FIFO {
         None
@@ -1032,7 +1108,10 @@ fn multi_select(p: &mut Parse, s: &mut Select, out: &mut SelectDest, has_next: b
         }
     }
     if !done {
-        if s.order_by.is_some() {
+        if s.sel_flags & sf::RECURSIVE != 0 && has_anchor(s) {
+            generate_with_recursive_query(p, s, &mut dest);
+            rc = p.n_err > 0;
+        } else if s.order_by.is_some() {
             return multi_select_by_merge(p, s, out, has_next);
         } else if s.op != tk::ALL && !union_with_limit_one(s) {
             let mut one = super::expr::expr_int32(1);
@@ -1068,7 +1147,18 @@ fn multi_select(p: &mut Parse, s: &mut Select, out: &mut SelectDest, has_next: b
                 }
                 p.explain_qp(true, "UNION ALL");
                 rc = select_code_inner(p, s, &mut dest, has_next);
+                s.n_select_row =
+                    crate::util::logest::log_est_add(s.n_select_row, prior.n_select_row);
                 s.prior = Some(prior);
+                if let Some(n) = s
+                    .limit
+                    .as_deref()
+                    .and_then(|l| expr_is_integer(l.left.as_deref().expect("a limit")))
+                {
+                    if n > 0 && s.n_select_row > log_est(n as u64) {
+                        s.n_select_row = log_est(n as u64);
+                    }
+                }
                 if addr != 0 {
                     p.vdbe().jump_here(addr);
                 }
@@ -1120,6 +1210,8 @@ fn multi_select_values(p: &mut Parse, s: &mut Select, dest: &mut SelectDest) -> 
         if !show_all {
             break;
         }
+        // (C stores the count of rows itself here, not its LogEst.)
+        part.n_select_row = n_row as i16;
     }
     Some(false)
 }
@@ -1464,10 +1556,16 @@ fn multi_select_by_merge(
         addr_eof_a_no_b = p.vdbe().add_op2(op::YIELD, reg_addr_b, label_end);
         p.comment("next-B");
         p.vdbe().goto(addr_eof_a);
+        let pr = prior.n_select_row;
+        s.n_select_row = crate::util::logest::log_est_add(s.n_select_row, pr);
     }
     let addr_eof_b;
     if o == tk::INTERSECT {
         addr_eof_b = addr_eof_a;
+        let pr = prior.n_select_row;
+        if s.n_select_row > pr {
+            s.n_select_row = pr;
+        }
     } else {
         p.noop_comment("SUBR: eof-B");
         addr_eof_b = p.vdbe().add_op2(op::GOSUB, reg_out_a, addr_out_a);
@@ -2665,16 +2763,13 @@ fn unset_join_expr(e: Option<&mut Expr>, i_table: i32, nullable: bool) {
     }
 }
 
-/// The outer-join strength reduction at the start of `sqlite3Select`:
-/// a LEFT JOIN whose right table the WHERE clause needs to be non-NULL is
-/// an inner join.
-fn simplify_joins(p: &mut Parse, s: &mut Select) {
+/// tag-select-0220, the outer-join strength reduction, for the `i`-th
+/// FROM term: a LEFT JOIN whose right table the WHERE clause needs to be
+/// non-NULL is an inner join.
+fn simplify_join_at(p: &mut Parse, s: &mut Select, i: usize) {
     use super::ast::jt;
-    if s.prior.is_some() {
-        return;
-    }
     let n = s.src.as_ref().map_or(0, |x| x.a.len());
-    for i in 0..n {
+    {
         let (jointype, i_cursor) = {
             let it = &s.src.as_ref().expect("a FROM clause").a[i];
             (it.fg.jointype, it.i_cursor)
@@ -2914,4 +3009,1152 @@ fn exists_to_join(
         let n = s.src.as_ref().expect("a FROM clause").a.len();
         recompute_columns_used(p, s, n - 1);
     }
+}
+
+/// tag-select-0200: the checks and optimizations of `sqlite3Select` on
+/// each subquery in FROM (the query flattener comes here).  True on
+/// error.
+fn subquery_prep(p: &mut Parse, s: &mut Select, _dest: &SelectDest) -> bool {
+    if s.prior.is_some() {
+        return false;
+    }
+    let mut i = 0;
+    while s.prior.is_none() && i < s.src.as_ref().map_or(0, |x| x.a.len()) {
+        simplify_join_at(p, s, i);
+        let outer_ob = s.order_by.is_some();
+        let outer_flags = s.sel_flags;
+        let src = s.src.as_deref_mut().expect("a FROM clause");
+        let n_src = src.a.len();
+        let it = &mut src.a[i];
+        let n_col = it
+            .tab
+            .as_ref()
+            .and_then(|t| super::exprinfo::with_tab(p.db, t, |t| t.cols.len()))
+            .unwrap_or(0);
+        let is_m10d_yes = it.fg.is_cte
+            && it
+                .cte_use
+                .as_ref()
+                .is_some_and(|c| c.lock().e_m10d == m10d::YES);
+        let tab_name = it
+            .tab
+            .as_ref()
+            .and_then(|t| super::exprinfo::with_tab(p.db, t, |t| t.name.clone()))
+            .unwrap_or_default();
+        let SrcU4::Subq(q) = &mut it.u4 else {
+            i += 1;
+            continue;
+        };
+        let sub = &mut q.select;
+        let n_expr = sub.e_list.as_ref().map_or(0, |l| l.a.len());
+        if n_col != n_expr {
+            p.error_msg(format!(
+                "expected {n_col} columns for '{}' but got {n_expr}",
+                crate::util::bstr::bstr(&tab_name)
+            ));
+            return true;
+        }
+        if is_m10d_yes || sub.sel_flags & sf::AGGREGATE != 0 {
+            i += 1;
+            continue;
+        }
+        if sub.order_by.is_some()
+            && (outer_ob || n_src > 1)
+            && sub.limit.is_none()
+            && sub.sel_flags & (sf::ORDER_BY_REQD | sf::RECURSIVE) == 0
+            && outer_flags & sf::ORDER_BY_REQD == 0
+        {
+            sub.order_by = None;
+        }
+        if sub.order_by.is_some()
+            && i == 0
+            && outer_flags & sf::COMPLEX_RESULT != 0
+            && (n_src == 1 || src.a[1].fg.jointype & (jt::OUTER | jt::CROSS) != 0)
+        {
+            i += 1;
+            continue;
+        }
+        let is_agg = outer_flags & sf::AGGREGATE != 0;
+        if flatten_subquery(p, s, i, is_agg) {
+            if p.n_err > 0 {
+                return true;
+            }
+            i = 0;
+            continue;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `compoundHasDifferentAffinities`
+fn compound_has_different_affinities(p: &Parse, s: &Select) -> bool {
+    let l = s.e_list.as_deref().expect("a result set");
+    for (ii, it) in l.a.iter().enumerate() {
+        let aff = super::exprinfo::expr_affinity(p.db, it.expr.as_deref().expect("a column"));
+        let mut x = s.prior.as_deref();
+        while let Some(y) = x {
+            let e = y.e_list.as_deref().expect("a result set").a[ii]
+                .expr
+                .as_deref()
+                .expect("a column");
+            if super::exprinfo::expr_affinity(p.db, e) != aff {
+                return true;
+            }
+            x = y.prior.as_deref();
+        }
+    }
+    false
+}
+
+/// `SubstContext`
+struct Subst<'l> {
+    i_table: i32,
+    i_new_table: i32,
+    is_outer_join: bool,
+    n_sel_depth: u8,
+    e_list: &'l ExprList,
+    c_list: &'l ExprList,
+}
+
+/// `substExpr`
+fn subst_expr(p: &mut Parse, x: &mut Subst, e: &mut Option<Box<Expr>>) {
+    let Some(ex) = e.as_deref_mut() else { return };
+    if ex.has(ep::OUTER_ON | ep::INNER_ON) && ex.w == x.i_table {
+        ex.w = x.i_new_table;
+    }
+    if ex.op == tk::COLUMN && ex.i_table == x.i_table && !ex.has(ep::FIXED_COL) {
+        let i_column = ex.i_column as usize;
+        let copy = x.e_list.a[i_column].expr.as_deref().expect("a column");
+        if super::exprcode::is_vector(copy) {
+            super::exprcode::vector_error_msg(p, copy);
+            return;
+        }
+        let mut new = if x.is_outer_join && (copy.op != tk::COLUMN || copy.i_table != x.i_new_table)
+        {
+            let mut inr = Expr::new(tk::IF_NULL_ROW);
+            inr.left = Some(super::expr::expr_dup(copy));
+            inr.i_table = x.i_new_table;
+            inr.i_column = -99;
+            inr.flags = ep::IF_NULL_ROW;
+            Box::new(inr)
+        } else {
+            super::expr::expr_dup(copy)
+        };
+        if x.is_outer_join {
+            new.flags |= ep::CAN_BE_NULL;
+        }
+        if new.op == tk::TRUEFALSE {
+            new.i_value = i32::from(super::expr::truth_value(&new));
+            new.op = tk::INTEGER;
+            new.flags |= ep::INT_VALUE;
+        }
+        let nat = super::codegen::expr_coll(p, &new);
+        let coll =
+            super::codegen::expr_coll(p, x.c_list.a[i_column].expr.as_deref().expect("a column"));
+        let same = match (&nat, &coll) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b) || a.name.eq_ignore_ascii_case(&b.name),
+            _ => false,
+        };
+        if !same || (new.op != tk::COLUMN && new.op != tk::COLLATE) {
+            let name = coll
+                .as_ref()
+                .map_or_else(|| b"BINARY".to_vec(), |c| c.name.as_bytes().to_vec());
+            new = super::resolve::add_collate_string(p, new, &name);
+        }
+        new.flags &= !ep::COLLATE;
+        if ex.has(ep::OUTER_ON | ep::INNER_ON) {
+            let (w, fl) = (ex.w, ex.flags & (ep::OUTER_ON | ep::INNER_ON));
+            super::select_prep::set_join_expr(Some(&mut new), w, fl);
+        }
+        *e = Some(new);
+        return;
+    }
+    if ex.op == tk::IF_NULL_ROW && ex.i_table == x.i_table {
+        ex.i_table = x.i_new_table;
+    }
+    if ex.op == tk::AGG_FUNCTION && ex.op2 >= x.n_sel_depth {
+        ex.op2 -= 1;
+    }
+    subst_expr(p, x, &mut ex.left);
+    subst_expr(p, x, &mut ex.right);
+    match &mut ex.x {
+        ExprX::Select(sub) => subst_select(p, x, sub, true),
+        ExprX::List(l) => subst_expr_list(p, x, Some(l)),
+        ExprX::None => {}
+    }
+}
+
+/// `substExprList`
+fn subst_expr_list(p: &mut Parse, x: &mut Subst, l: Option<&mut ExprList>) {
+    let Some(l) = l else { return };
+    for it in &mut l.a {
+        subst_expr(p, x, &mut it.expr);
+    }
+}
+
+/// `substSelect`
+fn subst_select(p: &mut Parse, x: &mut Subst, s: &mut Select, do_prior: bool) {
+    x.n_sel_depth += 1;
+    let mut cur = Some(s);
+    while let Some(y) = cur {
+        subst_expr_list(p, x, y.e_list.as_deref_mut());
+        subst_expr_list(p, x, y.group_by.as_deref_mut());
+        subst_expr_list(p, x, y.order_by.as_deref_mut());
+        subst_expr(p, x, &mut y.having);
+        subst_expr(p, x, &mut y.where_);
+        if let Some(src) = y.src.as_deref_mut() {
+            for it in &mut src.a {
+                if let SrcU4::Subq(q) = &mut it.u4 {
+                    subst_select(p, x, &mut q.select, true);
+                }
+                if it.fg.is_tab_func {
+                    if let SrcU1::FuncArg(a) = &mut it.u1 {
+                        subst_expr_list(p, x, a.as_deref_mut());
+                    }
+                }
+            }
+        }
+        if !do_prior {
+            break;
+        }
+        cur = y.prior.as_deref_mut();
+    }
+    x.n_sel_depth -= 1;
+}
+
+/// `flattenSubquery`: merges the subquery in `s.src.a[i_from]` into `s`.
+/// True if it did.
+#[allow(clippy::too_many_lines)]
+fn flatten_subquery(p: &mut Parse, s: &mut Select, i_from: usize, is_agg: bool) -> bool {
+    let n_src = s.src.as_ref().map_or(0, |x| x.a.len());
+    let n_select = p.n_select;
+    let mut use_map = false;
+    {
+        let src = s.src.as_deref().expect("a FROM clause");
+        let item = &src.a[i_from];
+        let Some(sub) = subq_select(item) else {
+            return false;
+        };
+        if !s.win.is_empty() || s.win_defn.is_some() || !sub.win.is_empty() {
+            return false;
+        }
+        let sub_src = sub.src.as_deref();
+        let sub_n = sub_src.map_or(0, |x| x.a.len());
+        let sl = sub.limit.as_deref();
+        if sl.is_some() && s.limit.is_some() {
+            return false;
+        }
+        if sl.is_some_and(|l| l.right.is_some()) {
+            return false;
+        }
+        if s.sel_flags & sf::COMPOUND != 0 && sl.is_some() {
+            return false;
+        }
+        if sub_n == 0 || sub.sel_flags & sf::DISTINCT != 0 {
+            return false;
+        }
+        if sl.is_some() && (n_src > 1 || is_agg) {
+            return false;
+        }
+        if s.order_by.is_some() && sub.order_by.is_some() {
+            return false;
+        }
+        if is_agg && sub.order_by.is_some() {
+            return false;
+        }
+        if sl.is_some() && s.where_.is_some() {
+            return false;
+        }
+        if sl.is_some() && s.sel_flags & sf::DISTINCT != 0 {
+            return false;
+        }
+        if sub.sel_flags & sf::RECURSIVE != 0 {
+            return false;
+        }
+        let mut is_outer = false;
+        if item.fg.jointype & (jt::OUTER | jt::LTORJ) != 0 {
+            if sub_n > 1 || s.sel_flags & sf::DISTINCT != 0 || item.fg.jointype & jt::RIGHT != 0 {
+                return false;
+            }
+            is_outer = true;
+        }
+        if i_from > 0 && sub_src.expect("a FROM clause").a[0].fg.jointype & jt::LTORJ != 0 {
+            return false;
+        }
+        if sub.prior.is_some() {
+            if sub.order_by.is_some() {
+                return false;
+            }
+            if is_agg || s.sel_flags & sf::DISTINCT != 0 || is_outer {
+                return false;
+            }
+            let mut x = Some(sub);
+            while let Some(y) = x {
+                let n = y.src.as_ref().map_or(0, |z| z.a.len());
+                if y.sel_flags & (sf::DISTINCT | sf::AGGREGATE) != 0
+                    || (y.prior.is_some() && y.op != tk::ALL)
+                    || n < 1
+                    || !y.win.is_empty()
+                {
+                    return false;
+                }
+                if i_from > 0
+                    && y.src.as_ref().expect("a FROM clause").a[0].fg.jointype & jt::LTORJ != 0
+                {
+                    return false;
+                }
+                x = y.prior.as_deref();
+            }
+            if let Some(ob) = &s.order_by {
+                if ob.a.iter().any(|it| it.i_order_by_col == 0) {
+                    return false;
+                }
+            }
+            if s.sel_flags & sf::RECURSIVE != 0 {
+                return false;
+            }
+            if compound_has_different_affinities(p, sub) {
+                return false;
+            }
+            if n_src > 1 {
+                if n_select > 500 {
+                    return false;
+                }
+                use_map = true;
+            }
+        }
+    }
+    let mut map = if use_map {
+        let mut m = vec![0i32; p.n_tab as usize + 1];
+        m[0] = p.n_tab;
+        Some(m)
+    } else {
+        None
+    };
+    // Detach the subquery.
+    let (i_parent, jointype0, sub1) = {
+        let it = &mut s.src.as_deref_mut().expect("a FROM clause").a[i_from];
+        let SrcU4::Subq(q) = std::mem::take(&mut it.u4) else {
+            unreachable!()
+        };
+        it.fg.is_subquery = false;
+        it.z_name = None;
+        it.z_alias = None;
+        (it.i_cursor, it.fg.jointype, q.select)
+    };
+    let is_outer_join = jointype0 & (jt::OUTER | jt::LTORJ) != 0;
+    let mut sub1 = sub1;
+    // Compound subquery: copies of the outer query joined by UNION ALL.
+    {
+        let mut n_prior = 0;
+        let mut x = sub1.prior.as_deref();
+        while let Some(y) = x {
+            n_prior += 1;
+            x = y.prior.as_deref();
+        }
+        for _ in 0..n_prior {
+            let ob = s.order_by.take();
+            let limit = s.limit.take();
+            let prior = s.prior.take();
+            let tab = s.src.as_deref_mut().expect("a FROM clause").a[i_from]
+                .tab
+                .take();
+            let mut new = super::expr::select_dup(s, false);
+            s.limit = limit;
+            s.order_by = ob;
+            s.op = tk::ALL;
+            s.src.as_deref_mut().expect("a FROM clause").a[i_from].tab = tab;
+            p.n_select += 1;
+            new.sel_id = p.n_select;
+            if let Some(m) = map.as_deref_mut() {
+                renumber_cursors(p, &mut new, i_from as i32, m);
+            }
+            new.prior = prior;
+            s.prior = Some(new);
+        }
+    }
+    s.src.as_deref_mut().expect("a FROM clause").a[i_from].tab = None;
+    // Merge each term of the subquery into the matching term of the
+    // outer query.
+    let mut parent: Option<&mut Select> = Some(s);
+    let mut sub: Option<&mut Select> = Some(&mut sub1);
+    while let (Some(par), Some(sb)) = (parent, sub) {
+        let jointype = par.src.as_deref().expect("a FROM clause").a[i_from]
+            .fg
+            .jointype;
+        let mut sub_src = sb.src.take().expect("a FROM clause");
+        let n_sub = sub_src.a.len();
+        {
+            let src = par.src.as_deref_mut().expect("a FROM clause");
+            if n_sub > 1 && !super::select::src_list_enlarge(p, src, n_sub - 1, i_from + 1) {
+                break;
+            }
+        }
+        let i_new_parent = sub_src.a[0].i_cursor;
+        {
+            let src = par.src.as_deref_mut().expect("a FROM clause");
+            for (k, it) in sub_src.a.drain(..).enumerate() {
+                let mut it = it;
+                it.fg.jointype |= jointype & jt::LTORJ;
+                src.a[k + i_from] = it;
+            }
+            src.a[i_from].fg.jointype |= jointype;
+        }
+        if let Some(mut ob) = sb.order_by.take() {
+            for it in &mut ob.a {
+                it.i_order_by_col = 0;
+            }
+            par.order_by = Some(ob);
+        }
+        let mut wh = sb.where_.take();
+        if is_outer_join {
+            super::select_prep::set_join_expr(wh.as_deref_mut(), i_new_parent, ep::OUTER_ON);
+        }
+        if let Some(w) = wh {
+            par.where_ = Some(match par.where_.take() {
+                Some(pw) => super::expr::p_expr(p, tk::AND, Some(w), Some(pw)),
+                None => w,
+            });
+        }
+        {
+            let e_list = sb.e_list.take().expect("a result set");
+            let c_list = {
+                let mut l = &*sb;
+                while let Some(pr) = l.prior.as_deref() {
+                    l = pr;
+                }
+                if l.prior.is_none() && std::ptr::eq(l, &*sb) {
+                    None
+                } else {
+                    Some(l.e_list.clone().expect("a result set"))
+                }
+            };
+            let c_list_ref: &ExprList = c_list.as_deref().unwrap_or(&e_list);
+            let mut x = Subst {
+                i_table: i_parent,
+                i_new_table: i_new_parent,
+                is_outer_join,
+                n_sel_depth: 0,
+                e_list: &e_list,
+                c_list: c_list_ref,
+            };
+            subst_select(p, &mut x, par, false);
+            sb.e_list = Some(e_list);
+        }
+        par.sel_flags |= sb.sel_flags & sf::COMPOUND;
+        if let Some(l) = sb.limit.take() {
+            par.limit = Some(l);
+        }
+        for k in 0..n_sub {
+            recompute_columns_used(p, par, k + i_from);
+        }
+        parent = par.prior.as_deref_mut();
+        sub = sb.prior.as_deref_mut();
+    }
+    true
+}
+
+/// `fromClauseTermCanBeCoroutine`
+fn from_clause_term_can_be_coroutine(src: &SrcList, i: usize, sel_flags: u32) -> bool {
+    let it = &src.a[i];
+    if it.fg.is_cte {
+        if let Some(c) = &it.cte_use {
+            let c = c.lock();
+            if c.e_m10d == m10d::YES || (c.n_use >= 2 && c.e_m10d != m10d::NO) {
+                return false;
+            }
+        }
+    }
+    if src.a[0].fg.jointype & jt::LTORJ != 0 {
+        return false;
+    }
+    if is_self_join_view(src, i, i + 1, src.a.len()).is_some() {
+        return false;
+    }
+    if i == 0 {
+        if src.a.len() == 1 || src.a[1].fg.jointype & jt::CROSS != 0 {
+            return true;
+        }
+        return sel_flags & sf::UPDATE_FROM == 0;
+    }
+    if sel_flags & sf::UPDATE_FROM != 0 {
+        return false;
+    }
+    let mut k = i;
+    loop {
+        if src.a[k].fg.jointype & (jt::OUTER | jt::CROSS) != 0 {
+            return false;
+        }
+        if k == 0 {
+            break;
+        }
+        k -= 1;
+        if src.a[k].fg.is_subquery {
+            return false;
+        }
+    }
+    true
+}
+
+fn subq_select(it: &SrcItem) -> Option<&Select> {
+    match &it.u4 {
+        SrcU4::Subq(q) => Some(&q.select),
+        _ => None,
+    }
+}
+
+/// `isSelfJoinView`: an earlier materialization of the same view among
+/// `src.a[first..end]`.
+fn is_self_join_view(src: &SrcList, this: usize, first: usize, end: usize) -> Option<usize> {
+    let me = &src.a[this];
+    let sel = subq_select(me)?;
+    if sel.sel_flags & sf::PUSH_DOWN != 0 {
+        return None;
+    }
+    let schema_of = |it: &SrcItem| -> Option<usize> {
+        match it.tab.as_ref()? {
+            TabRef::Eph(_) => None,
+            TabRef::Schema { i_db, .. } => Some(*i_db),
+            TabRef::Owner => None,
+        }
+    };
+    for k in first..end {
+        let it = &src.a[k];
+        let Some(s1) = subq_select(it) else { continue };
+        if it.fg.via_coroutine {
+            continue;
+        }
+        let (Some(n1), Some(n2)) = (&it.z_name, &me.z_name) else {
+            continue;
+        };
+        if schema_of(it) != schema_of(me) {
+            continue;
+        }
+        if crate::util::strings::str_icmp(n1, n2) != 0 {
+            continue;
+        }
+        if schema_of(it).is_none() && sel.sel_id != s1.sel_id {
+            continue;
+        }
+        if s1.sel_flags & sf::PUSH_DOWN != 0 {
+            continue;
+        }
+        return Some(k);
+    }
+    None
+}
+
+/// `disableUnusedSubqueryResultColumns`
+fn disable_unused_subquery_result_columns(it: &mut SrcItem) -> usize {
+    if it.fg.is_correlated || it.fg.is_cte {
+        return 0;
+    }
+    let col_used0 = it.col_used;
+    let SrcU4::Subq(q) = &mut it.u4 else { return 0 };
+    let sub = &mut q.select;
+    let mut x = Some(&**sub);
+    while let Some(y) = x {
+        if y.sel_flags & (sf::DISTINCT | sf::AGGREGATE) != 0 {
+            return 0;
+        }
+        if y.prior.is_some() && y.op != tk::ALL {
+            return 0;
+        }
+        if y.win_defn.is_some() || !y.win.is_empty() {
+            return 0;
+        }
+        x = y.prior.as_deref();
+    }
+    let mut col_used = col_used0;
+    if let Some(ob) = &sub.order_by {
+        for it in &ob.a {
+            if it.i_order_by_col > 0 {
+                let c = u32::from(it.i_order_by_col - 1).min(63);
+                col_used |= 1u64 << c;
+            }
+        }
+    }
+    let n_col = sub.e_list.as_ref().map_or(0, |l| l.a.len());
+    let mut n_chng = 0;
+    for j in 0..n_col {
+        let m = if j < 63 { 1u64 << j } else { 1u64 << 63 };
+        if m & col_used != 0 {
+            continue;
+        }
+        let mut x: Option<&mut Select> = Some(&mut **sub);
+        while let Some(y) = x {
+            let e = y.e_list.as_deref_mut().expect("a result set").a[j]
+                .expr
+                .as_deref_mut()
+                .expect("a column");
+            if e.op != tk::NULL {
+                e.op = tk::NULL;
+                e.flags &= !(ep::SKIP | ep::UNLIKELY);
+                y.sel_flags |= sf::PUSH_DOWN;
+                n_chng += 1;
+            }
+            x = y.prior.as_deref_mut();
+        }
+    }
+    n_chng
+}
+
+/// tag-select-0400: the code for each subquery in FROM.  True on error.
+fn code_from_subqueries(p: &mut Parse, s: &mut Select) -> bool {
+    let n_src = s.src.as_ref().map_or(0, |x| x.a.len());
+    for i in 0..n_src {
+        let sel_flags = s.sel_flags;
+        {
+            let src = s.src.as_deref().expect("a FROM clause");
+            match &src.a[i].u4 {
+                SrcU4::Subq(q) if q.addr_fill_sub == 0 => {}
+                _ => continue,
+            }
+        }
+        {
+            let src = s.src.as_deref().expect("a FROM clause");
+            let it = &src.a[i];
+            let ok = !it.fg.is_cte
+                || it.cte_use.as_ref().map_or(true, |c| {
+                    let c = c.lock();
+                    c.e_m10d != m10d::YES && c.n_use < 2
+                });
+            if ok && s.where_.is_some() {
+                push_down_where_terms(p, s, i);
+            }
+        }
+        disable_unused_subquery_result_columns(
+            &mut s.src.as_deref_mut().expect("a FROM clause").a[i],
+        );
+        let src = s.src.as_deref_mut().expect("a FROM clause");
+        let coroutine = from_clause_term_can_be_coroutine(src, i, sel_flags);
+        let name = super::select::src_item_name(&src.a[i]);
+        let name = crate::util::bstr::bstr(&name).to_string();
+        let cte = if src.a[i].fg.is_cte {
+            src.a[i].cte_use.clone()
+        } else {
+            None
+        };
+        let self_join = if coroutine {
+            None
+        } else {
+            is_self_join_view(src, i, 0, i)
+        };
+        let it = &mut src.a[i];
+        let i_cursor = it.i_cursor;
+        let correlated = it.fg.is_correlated;
+        let tref = it.tab.clone();
+        let SrcU4::Subq(q) = &mut it.u4 else {
+            unreachable!()
+        };
+        if coroutine {
+            let addr_top = p.current_addr() + 1;
+            p.n_mem += 1;
+            q.reg_return = p.n_mem;
+            p.vdbe()
+                .add_op3(op::INIT_COROUTINE, q.reg_return, 0, addr_top);
+            p.comment(name.clone());
+            q.addr_fill_sub = addr_top;
+            let mut dest = SelectDest::new(srt::COROUTINE, q.reg_return);
+            p.explain_qp(true, format!("CO-ROUTINE {name}"));
+            let mut sub = std::mem::take(&mut q.select);
+            let reg_return = q.reg_return;
+            select_code(p, &mut sub, &mut dest);
+            let src = s.src.as_deref_mut().expect("a FROM clause");
+            let it = &mut src.a[i];
+            if let Some(t) = &tref {
+                let n = sub.n_select_row;
+                super::exprinfo::with_tab_mut(p.db, t, |t| t.n_row_log_est = n);
+            }
+            it.fg.via_coroutine = true;
+            let SrcU4::Subq(q) = &mut it.u4 else {
+                unreachable!()
+            };
+            q.select = sub;
+            q.reg_result = dest.i_sdst;
+            p.vdbe().end_coroutine(reg_return);
+            p.comment(format!("end {name}"));
+            p.vdbe().jump_here(addr_top - 1);
+            p.clear_temp_reg_cache();
+        } else if let Some(c) = cte.as_ref().filter(|c| c.lock().addr_m9e > 0) {
+            let (rtn, addr, cur, n_row) = {
+                let c = c.lock();
+                (c.reg_rtn, c.addr_m9e, c.i_cur, c.n_row_est)
+            };
+            p.vdbe().add_op2(op::GOSUB, rtn, addr);
+            if i_cursor != cur {
+                p.vdbe().add_op2(op::OPEN_DUP, i_cursor, cur);
+                p.comment(name.clone());
+            }
+            q.select.n_select_row = n_row;
+        } else if let Some(k) = self_join {
+            let src = s.src.as_deref_mut().expect("a FROM clause");
+            let (prior_cursor, ret, fill, n_row) = {
+                let pr = &src.a[k];
+                let SrcU4::Subq(pq) = &pr.u4 else {
+                    unreachable!()
+                };
+                (
+                    pr.i_cursor,
+                    pq.reg_return,
+                    pq.addr_fill_sub,
+                    pq.select.n_select_row,
+                )
+            };
+            if fill != 0 {
+                p.vdbe().add_op2(op::GOSUB, ret, fill);
+            }
+            p.vdbe().add_op2(op::OPEN_DUP, i_cursor, prior_cursor);
+            let SrcU4::Subq(q) = &mut src.a[i].u4 else {
+                unreachable!()
+            };
+            q.select.n_select_row = n_row;
+        } else {
+            p.n_mem += 1;
+            q.reg_return = p.n_mem;
+            let reg_return = q.reg_return;
+            let top_addr = p.vdbe().add_op0(op::GOTO);
+            q.addr_fill_sub = top_addr + 1;
+            it.fg.is_materialized = true;
+            let mut once_addr = 0;
+            if !correlated {
+                once_addr = p.vdbe().add_op0(op::ONCE);
+                p.comment(format!("materialize {name}"));
+            } else {
+                p.vdbe().noop_comment(format!("materialize {name}"));
+            }
+            let SrcU4::Subq(q) = &mut s.src.as_deref_mut().expect("a FROM clause").a[i].u4 else {
+                unreachable!()
+            };
+            let mut dest = SelectDest::new(srt::EPHEM_TAB, i_cursor);
+            p.explain_qp(true, format!("MATERIALIZE {name}"));
+            let mut sub = std::mem::take(&mut q.select);
+            select_code(p, &mut sub, &mut dest);
+            if let Some(t) = &tref {
+                let n = sub.n_select_row;
+                super::exprinfo::with_tab_mut(p.db, t, |t| t.n_row_log_est = n);
+            }
+            let n_row = sub.n_select_row;
+            let SrcU4::Subq(q) = &mut s.src.as_deref_mut().expect("a FROM clause").a[i].u4 else {
+                unreachable!()
+            };
+            q.select = sub;
+            if once_addr != 0 {
+                p.vdbe().jump_here(once_addr);
+            }
+            p.vdbe().add_op2(op::RETURN, reg_return, top_addr + 1);
+            p.comment(format!("end {name}"));
+            p.vdbe().jump_here(top_addr);
+            p.clear_temp_reg_cache();
+            if let Some(c) = &cte {
+                if !correlated {
+                    let mut c = c.lock();
+                    c.addr_m9e = top_addr + 1;
+                    c.reg_rtn = reg_return;
+                    c.i_cur = i_cursor;
+                    c.n_row_est = n_row;
+                }
+            }
+        }
+        if p.n_err > 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// `sqlite3ExprIsSingleTableConstraint`
+fn is_single_table_constraint(e: &Expr, src: &SrcList, i_src: usize, allow_subq: bool) -> bool {
+    let it = &src.a[i_src];
+    if it.fg.jointype & jt::LTORJ != 0 {
+        return false;
+    }
+    if it.fg.jointype & jt::LEFT != 0 {
+        if !e.has(ep::OUTER_ON) || e.w != it.i_cursor {
+            return false;
+        }
+    } else if e.has(ep::OUTER_ON) {
+        return false;
+    }
+    if e.has(ep::OUTER_ON | ep::INNER_ON) && src.a[0].fg.jointype & jt::LTORJ != 0 {
+        for jj in 0..i_src {
+            if e.w == src.a[jj].i_cursor {
+                if src.a[jj].fg.jointype & jt::LTORJ != 0 {
+                    return false;
+                }
+                break;
+            }
+        }
+    }
+    let mut c = e.clone();
+    super::expr::is_table_constant(&mut c, it.i_cursor, allow_subq)
+}
+
+/// `pushDownWhereTerms`: copies the terms of the outer WHERE clause that
+/// constrain only the subquery `s.src.a[i_src]` into it.
+fn push_down_where_terms(p: &mut Parse, s: &mut Select, i_src: usize) -> usize {
+    {
+        let src = s.src.as_deref().expect("a FROM clause");
+        let it = &src.a[i_src];
+        let Some(sub) = subq_select(it) else { return 0 };
+        if sub.sel_flags & (sf::RECURSIVE | sf::MULTI_PART) != 0 {
+            return 0;
+        }
+        if it.fg.jointype & (jt::LTORJ | jt::RIGHT) != 0 {
+            return 0;
+        }
+        if sub.prior.is_some() {
+            let mut not_union_all = false;
+            let mut x = Some(sub);
+            while let Some(y) = x {
+                if y.op != tk::ALL && y.op != tk::SELECT {
+                    not_union_all = true;
+                }
+                if !y.win.is_empty() {
+                    return 0;
+                }
+                x = y.prior.as_deref();
+            }
+            if not_union_all {
+                let mut x = Some(sub);
+                while let Some(y) = x {
+                    for it in &y.e_list.as_deref().expect("a result set").a {
+                        let c = super::codegen::expr_coll(p, it.expr.as_deref().expect("a column"));
+                        if !c
+                            .as_ref()
+                            .map_or(true, |c| c.name.eq_ignore_ascii_case("BINARY"))
+                        {
+                            return 0;
+                        }
+                    }
+                    x = y.prior.as_deref();
+                }
+            }
+        } else if !sub.win.is_empty() {
+            return 0;
+        }
+        if sub.limit.is_some() {
+            return 0;
+        }
+    }
+    // The conjuncts, in C's order (right subtrees first).
+    let mut paths: Vec<Vec<bool>> = Vec::new();
+    {
+        fn collect(e: &Expr, path: &mut Vec<bool>, out: &mut Vec<Vec<bool>>) {
+            if e.op == tk::AND {
+                path.push(true);
+                collect(e.right.as_deref().expect("an operand"), path, out);
+                path.pop();
+                path.push(false);
+                collect(e.left.as_deref().expect("an operand"), path, out);
+                path.pop();
+            } else {
+                out.push(path.clone());
+            }
+        }
+        collect(
+            s.where_.as_deref().expect("a WHERE clause"),
+            &mut Vec::new(),
+            &mut paths,
+        );
+    }
+    fn at<'e>(mut e: &'e mut Expr, path: &[bool]) -> &'e mut Expr {
+        for &r in path {
+            e = if r {
+                e.right.as_deref_mut()
+            } else {
+                e.left.as_deref_mut()
+            }
+            .expect("an operand");
+        }
+        e
+    }
+    let mut n_chng = 0;
+    for path in paths {
+        let w = at(s.where_.as_deref_mut().expect("a WHERE clause"), &path).clone();
+        let src = s.src.as_deref().expect("a FROM clause");
+        if !is_single_table_constraint(&w, src, i_src, true) {
+            continue;
+        }
+        n_chng += 1;
+        let i_cursor = src.a[i_src].i_cursor;
+        let mut cloned_in = false;
+        let src = s.src.as_deref_mut().expect("a FROM clause");
+        let SrcU4::Subq(q) = &mut src.a[i_src].u4 else {
+            unreachable!()
+        };
+        q.select.sel_flags |= sf::PUSH_DOWN;
+        let c_list = {
+            let mut l: &Select = &q.select;
+            while let Some(pr) = l.prior.as_deref() {
+                l = pr;
+            }
+            l.e_list.clone().expect("a result set")
+        };
+        let mut cur: Option<&mut Select> = Some(&mut q.select);
+        while let Some(sq) = cur {
+            let mut new = Some(super::expr::expr_dup(&w));
+            unset_join_expr(new.as_deref_mut(), -1, true);
+            let e_list = sq.e_list.take().expect("a result set");
+            {
+                let mut x = Subst {
+                    i_table: i_cursor,
+                    i_new_table: i_cursor,
+                    is_outer_join: false,
+                    n_sel_depth: 0,
+                    e_list: &e_list,
+                    c_list: &c_list,
+                };
+                subst_expr(p, &mut x, &mut new);
+            }
+            sq.e_list = Some(e_list);
+            if p.n_err == 0 {
+                if let Some(n) = new.as_deref_mut() {
+                    if n.op == tk::IN {
+                        if let ExprX::Select(ns) = &mut n.x {
+                            ns.sel_flags |= sf::CLONED_RHS_IN;
+                            cloned_in = true;
+                        }
+                    }
+                }
+            }
+            if sq.sel_flags & sf::AGGREGATE != 0 {
+                sq.having = super::expr::expr_and(p, sq.having.take(), new);
+            } else {
+                sq.where_ = super::expr::expr_and(p, sq.where_.take(), new);
+            }
+            cur = sq.prior.as_deref_mut();
+        }
+        if cloned_in {
+            let w = at(s.where_.as_deref_mut().expect("a WHERE clause"), &path);
+            if let ExprX::Select(ws) = &mut w.x {
+                ws.sel_flags |= sf::CLONED_RHS_IN;
+            }
+        }
+    }
+    n_chng
+}
+
+/// `hasAnchor`
+fn has_anchor(s: &Select) -> bool {
+    let mut x = Some(s);
+    while let Some(y) = x {
+        if y.sel_flags & sf::RECURSIVE == 0 {
+            return true;
+        }
+        x = y.prior.as_deref();
+    }
+    false
+}
+
+/// `generateWithRecursiveQuery`
+#[allow(clippy::too_many_lines)]
+fn generate_with_recursive_query(p: &mut Parse, s: &mut Select, dest: &mut SelectDest) {
+    if !s.win.is_empty() {
+        p.error_msg("cannot use window functions in recursive queries");
+        return;
+    }
+    let mut n_col = s.e_list.as_ref().map_or(0, |l| l.a.len()) as i32;
+    let addr_break = p.make_label();
+    s.n_select_row = 320;
+    compute_limit_registers(p, s, addr_break);
+    let limit = s.limit.take();
+    let reg_limit = s.i_limit;
+    let reg_offset = s.i_offset;
+    s.i_limit = 0;
+    s.i_offset = 0;
+    let mut order_by = s.order_by.clone();
+    let i_current = s
+        .src
+        .as_ref()
+        .and_then(|x| x.a.iter().find(|it| it.fg.is_recursive))
+        .map_or(0, |it| it.i_cursor);
+    let i_queue = p.n_tab;
+    p.n_tab += 1;
+    let mut i_distinct = 0;
+    let e_dest = if s.op == tk::UNION {
+        i_distinct = p.n_tab;
+        p.n_tab += 1;
+        if order_by.is_some() {
+            srt::DIST_QUEUE
+        } else {
+            srt::DIST_FIFO
+        }
+    } else if order_by.is_some() {
+        srt::QUEUE
+    } else {
+        srt::FIFO
+    };
+    let mut dest_queue = SelectDest::new(e_dest, i_queue);
+    p.n_mem += 1;
+    let reg_current = p.n_mem;
+    p.vdbe()
+        .add_op3(op::OPEN_PSEUDO, i_current, reg_current, n_col);
+    if let Some(ob) = &order_by {
+        let k = merge_key_info(p, s, 1);
+        let n = ob.a.len() as i32 + 2;
+        p.vdbe()
+            .add_op4(op::OPEN_EPHEMERAL, i_queue, n, 0, P4::KeyInfo(Arc::new(k)));
+        dest_queue.order_by = s.order_by.clone();
+        order_by = s.order_by.clone();
+    } else {
+        p.vdbe().add_op2(op::OPEN_EPHEMERAL, i_queue, n_col);
+    }
+    p.comment("Queue table");
+    if i_distinct != 0 {
+        n_col = s.e_list.as_ref().map_or(0, |l| l.a.len()) as i32;
+        let mut k = super::codegen::key_info_alloc(p, n_col as usize, 1);
+        let enc = p.db.enc;
+        for i in 0..n_col as usize {
+            let c = multi_select_coll(p, s, i)
+                .unwrap_or_else(|| super::codegen::coll_seq(b"BINARY", enc));
+            k.coll[i] = Some(c);
+        }
+        p.vdbe().add_op4(
+            op::OPEN_EPHEMERAL,
+            i_distinct,
+            n_col,
+            0,
+            P4::KeyInfo(Arc::new(k)),
+        );
+    }
+    let saved_ob = s.order_by.take();
+    // How many terms of the compound are recursive.
+    let mut d = 0;
+    let mut failed = false;
+    loop {
+        let fr = nth_prior(s, d);
+        if fr.sel_flags & sf::AGGREGATE != 0 {
+            p.error_msg("recursive aggregate queries not supported");
+            failed = true;
+            break;
+        }
+        fr.op = tk::ALL;
+        if fr.prior.as_ref().expect("a prior").sel_flags & sf::RECURSIVE == 0 {
+            break;
+        }
+        d += 1;
+    }
+    if !failed {
+        let mut setup = nth_prior(s, d).prior.take().expect("the setup query");
+        p.explain_qp(true, "SETUP");
+        let rc = select_code_inner(p, &mut setup, &mut dest_queue, false);
+        if rc {
+            nth_prior(s, d).prior = Some(setup);
+        } else {
+            let addr_top = p.vdbe().add_op2(op::REWIND, i_queue, addr_break);
+            p.vdbe().add_op1(op::NULL_ROW, i_current);
+            if let Some(ob) = &order_by {
+                p.vdbe()
+                    .add_op3(op::COLUMN, i_queue, ob.a.len() as i32 + 1, reg_current);
+            } else {
+                p.vdbe().add_op2(op::ROW_DATA, i_queue, reg_current);
+            }
+            p.vdbe().add_op1(op::DELETE, i_queue);
+            let addr_cont = p.make_label();
+            code_offset(p, reg_offset, addr_cont);
+            select_inner_loop_src(
+                p, s, i_current, None, None, None, dest, addr_cont, addr_break,
+            );
+            if reg_limit != 0 {
+                p.vdbe().add_op2(op::DECR_JUMP_ZERO, reg_limit, addr_break);
+            }
+            p.resolve_label(addr_cont);
+            p.explain_qp(true, "RECURSIVE STEP");
+            select_code_inner(p, s, &mut dest_queue, false);
+            nth_prior(s, d).prior = Some(setup);
+            p.vdbe().goto(addr_top);
+            p.resolve_label(addr_break);
+        }
+    }
+    let _ = saved_ob;
+    s.order_by = order_by;
+    s.limit = limit;
+}
+
+/// `countOfViewOptimization`: `SELECT count(*) FROM (a UNION ALL b ...)`
+/// becomes `SELECT (SELECT count(*) FROM a) + (SELECT count(*) FROM b)`.
+fn count_of_view_optimization(p: &mut Parse, s: &mut Select) -> bool {
+    if s.sel_flags & sf::AGGREGATE == 0
+        || s.e_list.as_ref().map_or(0, |l| l.a.len()) != 1
+        || s.where_.is_some()
+        || s.having.is_some()
+        || s.group_by.is_some()
+        || s.order_by.is_some()
+    {
+        return false;
+    }
+    {
+        let e = s.e_list.as_ref().expect("a result set").a[0]
+            .expr
+            .as_deref()
+            .expect("a column");
+        if e.op != tk::AGG_FUNCTION
+            || !e
+                .token
+                .as_deref()
+                .is_some_and(|t| crate::util::strings::str_icmp(t, b"count") == 0)
+            || e.list().is_some()
+            || e.has(ep::WIN_FUNC)
+        {
+            return false;
+        }
+        let Some(src) = s.src.as_deref() else {
+            return false;
+        };
+        if src.a.len() != 1 || s.sel_flags & sf::CORRELATED != 0 {
+            return false;
+        }
+        let Some(sub) = subq_select(&src.a[0]) else {
+            return false;
+        };
+        if sub.prior.is_none() || sub.sel_flags & sf::COPY_CTE != 0 {
+            return false;
+        }
+        let mut x = Some(sub);
+        while let Some(y) = x {
+            if (y.op != tk::ALL && y.prior.is_some())
+                || y.where_.is_some()
+                || y.limit.is_some()
+                || y.sel_flags & (sf::AGGREGATE | sf::DISTINCT) != 0
+            {
+                return false;
+            }
+            x = y.prior.as_deref();
+        }
+    }
+    let count = s.e_list.as_deref_mut().expect("a result set").a[0]
+        .expr
+        .take()
+        .expect("a column");
+    let it = &mut s.src.as_deref_mut().expect("a FROM clause").a[0];
+    let SrcU4::Subq(q) = std::mem::take(&mut it.u4) else {
+        unreachable!()
+    };
+    s.src = Some(Box::new(SrcList {
+        a: Vec::new(),
+        n_alloc: 1,
+    }));
+    let mut sub = Some(q.select);
+    let mut acc: Option<Box<Expr>> = None;
+    while let Some(mut y) = sub {
+        let prior = y.prior.take();
+        y.sel_flags |= sf::AGGREGATE;
+        y.sel_flags &= !sf::COMPOUND;
+        y.n_select_row = 0;
+        let term = super::expr::expr_dup(&count);
+        y.e_list = Some(super::expr::list_append(None, Some(term)));
+        let mut t = super::expr::p_expr(p, tk::SELECT, None, None);
+        super::expr::add_select(p, &mut t, y);
+        acc = Some(match acc {
+            None => t,
+            Some(a) => super::expr::p_expr(p, tk::PLUS, Some(t), Some(a)),
+        });
+        sub = prior;
+    }
+    s.e_list.as_deref_mut().expect("a result set").a[0].expr = acc;
+    s.sel_flags &= !sf::AGGREGATE;
+    true
 }

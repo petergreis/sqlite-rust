@@ -241,6 +241,14 @@ pub struct CteUse {
     pub n_use: i32,
     /// `eM10d`
     pub e_m10d: u8,
+    /// `addrM9e`: the start of the subroutine that materializes the CTE.
+    pub addr_m9e: i32,
+    /// `regRtn`: the return address register of that subroutine.
+    pub reg_rtn: i32,
+    /// `iCur`: the ephemeral table that holds the materialization.
+    pub i_cur: i32,
+    /// `nRowEst`: the estimated number of rows.
+    pub n_row_est: i16,
 }
 
 impl Default for Window {
@@ -591,7 +599,7 @@ pub struct SrcList {
 }
 
 /// A SELECT (`Select`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Select {
     /// `op`: `TK_SELECT`, `TK_UNION`, `TK_ALL`, `TK_INTERSECT`, `TK_EXCEPT`.
     pub op: u8,
