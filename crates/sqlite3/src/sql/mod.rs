@@ -19,6 +19,7 @@ pub mod expr;
 pub mod exprcode;
 pub mod exprinfo;
 pub mod grammar;
+pub mod insert;
 pub mod parse;
 pub mod prepare;
 pub mod resolve;

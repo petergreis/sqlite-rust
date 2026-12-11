@@ -711,6 +711,20 @@ statements see the tables earlier ones made), run in order.  The steps:
    `sqlite3WhereBegin`.  Triggers, foreign keys, RETURNING and virtual
    tables are skipped for now; there is no authorizer callback yet, so
    `sqlite3AuthCheck` allows everything.
+   7b ✅: INSERT (`sql/insert.rs`: `sqlite3Insert` with VALUES, DEFAULT
+   VALUES, a SELECT as a co-routine or through a temporary table when it
+   reads the target, column lists, the INTEGER PRIMARY KEY and generated
+   columns; `sqlite3GenerateConstraintChecks` for NOT NULL (both passes),
+   CHECK, the rowid and UNIQUE/PRIMARY KEY indexes with every conflict
+   rule, the deferred IPK REPLACE, partial and expression indexes;
+   `sqlite3CompleteInsertion`, `TableAffinity` with `OP_TypeCheck` for
+   STRICT tables, `ComputeGeneratedColumns`, AUTOINCREMENT
+   (`autoIncBegin`, `sqlite3AutoincrementBegin`/`End`), `readsTable` and
+   the transfer optimization).  Columns of the row being written
+   (`iSelfTab < 0`) are now coded, with C's `COLFLAG_NOTAVAIL` kept on the
+   parse (`gen_notavail`).  UPSERT, triggers, foreign keys, RETURNING and
+   virtual tables are still skipped; so are the replace-trigger rechecks
+   of the constraint checks, which only triggers and foreign keys reach.
 8. DDL and the rest: `build.c`, `alter.c`, `attach.c`, `analyze.c`,
    `vacuum.c`, `auth.c`, window functions (`window.c`), `pragma.c`.
 
@@ -738,6 +752,7 @@ statements see the tables earlier ones made), run in order.  The steps:
 | `expr.c` (the code generator), `select.c` (`sqlite3Select` and what it calls, for SELECTs without a FROM clause) | `sql/exprcode.rs`, `sql/selectcode.rs` | 5 ✅ | `sqlite3ExprCodeTarget` (every expression kind: columns of the aggregate context, vectors, `CASE`, `BETWEEN`, `IN` with its subroutine and Bloom filter, `EXISTS` and scalar subqueries with reuse of subroutines by signature, inline functions, `likely()`, the comparison short-cuts, `RAISE` is step 7), `ExprCodeTemp`, `ExprCodeFactorable` and the constant factoring of `sqlite3ExprCodeRunJustOnce`, `ExprCodeExprList`, `ExprIfTrue`/`IfFalse` (with the AND/OR simplification), `FindInIndex` for SELECTs without a FROM clause.  `sqlite3Select`: `selectInnerLoop` (every destination; the queue ones came with recursive CTEs in 6d), DISTINCT (ordered, unordered, unique and the DISTINCT-to-GROUP-BY rewrite), the sorter (`pushOntoSorter`, `generateSortTail`), LIMIT and OFFSET, `multiSelect` (UNION ALL, VALUES lists, and `multiSelectByMerge`, which C 3.54 uses for every other compound), aggregates (`analyzeAggregate`, `havingToWhere`, `resetAccumulator`, `updateAccumulator` with DISTINCT and ORDER BY arguments, `finalizeAggFunctions`, GROUP BY with the sorter or by index, `isSimpleCount`, `minMaxQuery` (6b)). |
 | `whereInt.h`, `whereexpr.c` | `sql/whereint.rs`, `sql/whereexpr.rs` | 6a ✅ | `WhereTerm`, `WhereClause`, `WhereMaskSet`; `sqlite3WhereSplit`, `exprAnalyze` (commuted copies, BETWEEN, OR terms with their AND sub-clauses and the OR-to-IN rewrite, `whereCombineDisjuncts`, LIKE and GLOB prefixes, `IS NOT NULL`, row values and vector IN slices), the usage masks.  A term owns its expression; the terms of a sub-clause record where they came from, and are copied back into the OR term once analyzed (C changes them in place). |
 | `delete.c` | `sql/delete.rs` | 7a ✅ | See step 7 above.  `sqlite3MaterializeView` and the trigger and foreign-key calls come with those. |
+| `insert.c`, `build.c` (`sqlite3HaltConstraint`, `UniqueConstraint`, `RowidConstraint`) | `sql/insert.rs` | 7b ✅ | See step 7 above.  `SQLITE_ENABLE_NULL_TRIM` and the pre-update hook are off in the default build, so `sqlite3SetMakeRecordP5` and `codeWithoutRowidPreupdate` are left out.  `sqlite3VdbeVerifyAbortable`'s `OP_Abortable` is coded, as the SQLITE_DEBUG build the golden listings come from does. |
 | `where.c` | `sql/where_.rs` | 6a ✅ | `WhereScan` (with the equivalence classes), `sqlite3WhereFindTerm`, `isDistinctRedundant`, the loop builders (`whereLoopAddBtree`, `whereLoopAddBtreeIndex`, `whereLoopAddOr`, `whereLoopAddAll`, `whereLoopInsert` with its subset tests), the estimates without STAT4, `wherePathSatisfiesOrderBy`, `whereSortingCost`, `computeMxChoice` (the star-query heuristic), `wherePathSolver`, `whereInterstageHeuristic`, `whereShortCut`, `whereOmitNoopJoin`, the Bloom-filter usefulness test, `sqlite3WhereBegin` and `sqlite3WhereEnd` (the index-cursor rewrite, skip-ahead DISTINCT, IN loops, LEFT JOIN null rows). The FROM clause moves into the `WhereInfo` until `WhereEnd` gives it back. |
 | `wherecode.c` | `sql/wherecode.rs` | 6a ✅ | `sqlite3WhereCodeOneLoopStart` for rowid lookups and ranges, index seeks and ranges (with NULL-skipping, BIGNULL, the LIKE retry counter, `OP_SeekScan`, deferred seeks), full scans and co-routines; `disableTerm`, `codeEqualityTerm`, `codeINTerm`, `codeAllEqualityTerms`, the transitive constraints, the plan text of `EXPLAIN QUERY PLAN`. |
 | `sqliteInt.h` (`AggInfo`) | `sql/agg.rs` | 5 ✅ | `AggInfo`, `AggInfo_col`, `AggInfo_func`; the analysis (`sqlite3ExprAnalyzeAggregates`, `AnalyzeAggList`, `analyzeAggFuncArgs`) and `sqlite3ExprIsConstantOrGroupBy`.  An expression names its aggregate context by index into the parse's list (`Expr::agg`), not by pointer; the context keeps its own copy of each function's expression. |
@@ -839,7 +854,19 @@ Checks for step 7:
   `defensive`).  After 7a: 9,646 statements compared (8,323 programs,
   1,323 errors), all matching, the DELETEs among them.  Skipped: INSERT
   (4,510) and UPDATE (398), which come next, and DELETEs with triggers
-  (35), RETURNING (10) or foreign keys (11).
+  (35), RETURNING (10) or foreign keys (11).  After 7b: 13,917 statements compared (11,161 programs, 2,756 errors),
+  all matching (4,271 more than after 7a, nearly all INSERTs).  Skipped: UPDATE (398), triggers
+  (225), foreign keys (66), RETURNING (33), UPSERT (14) and window
+  functions (361).  `code_extra.sql` has INSERT statements for what the
+  test scripts have few of (CHECK, conflict rules, the deferred IPK
+  REPLACE, WITHOUT ROWID, AUTOINCREMENT, STRICT, generated columns,
+  partial and expression indexes, the transfer optimization and its
+  refusals, `count_changes`).
+* Planted bugs for 7b: 15, all caught once `code_extra.sql` gained the
+  statements three of them asked for (a WITHOUT ROWID table whose
+  PRIMARY KEY is its first index, a STRICT table with a stored generated
+  column, a transfer between attached databases whose tables share a
+  root page).
 
 Checks for step 6:
 

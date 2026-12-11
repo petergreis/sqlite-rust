@@ -131,6 +131,11 @@ pub struct Parse<'a> {
     /// The generated columns being coded (C's `COLFLAG_BUSY`): table name
     /// and column.
     pub gen_busy: Vec<(Vec<u8>, i32)>,
+    /// The generated columns not computed yet (C's `COLFLAG_NOTAVAIL`):
+    /// table name and column.
+    pub gen_notavail: Vec<(Vec<u8>, i32)>,
+    /// `pAinc`: the AUTOINCREMENT tables written (newest first).
+    pub ainc: Vec<super::insert::AutoincInfo>,
     /// The tables whose own expressions (generated columns, index
     /// expressions) are being coded: `TabRef::Owner` columns refer to the
     /// last.
@@ -216,6 +221,8 @@ impl<'a> Parse<'a> {
             idx_part_expr: Vec::new(),
             idx_epr: Vec::new(),
             gen_busy: Vec::new(),
+            gen_notavail: Vec::new(),
+            ainc: Vec::new(),
             owner_tabs: Vec::new(),
             table_locks: Vec::new(),
             agg_infos: Vec::new(),

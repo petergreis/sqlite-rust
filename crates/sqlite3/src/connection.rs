@@ -205,6 +205,7 @@ pub mod flags {
     pub const REVERSE_ORDER: u64 = 0x0000_1000;
     pub const REC_TRIGGERS: u64 = 0x0000_2000;
     pub const ENABLE_TRIGGER: u64 = 0x0004_0000;
+    pub const IGNORE_CHECKS: u64 = 0x0000_0200;
 }
 
 /// A database connection (the part of C's `sqlite3` ported so far).

@@ -27,6 +27,8 @@ pub mod ecel {
 
 /// `SQLITE_JUMPIFNULL`
 pub const JUMPIFNULL: i32 = 0x10;
+/// `SQLITE_NOTNULL`: a comparison's operands are known not to be NULL.
+pub const SQLITE_NOTNULL: u8 = 0x90;
 /// `SQLITE_NULLEQ`
 pub const NULLEQ: i32 = 0x80;
 /// `SQLITE_STOREP2`
@@ -186,6 +188,9 @@ impl Parse<'_> {
                 i32::from(w),
                 P4::Str(name),
             );
+        }
+        if !self.ainc.is_empty() {
+            super::insert::autoincrement_begin(self);
         }
         if !self.const_expr.is_empty() {
             self.ok_const_factor = false;

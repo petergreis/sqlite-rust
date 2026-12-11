@@ -2590,7 +2590,8 @@ pub fn code_generated_column(
     if col.col_flags & super::schema::colflag::VIRTUAL != 0
         && tab.tab_flags & super::schema::tf::STRICT != 0
     {
-        p.not_yet("a generated column of a STRICT table");
+        p.vdbe().add_op3(op::TYPE_CHECK, reg_out, 1, 0);
+        p.vdbe().append_p4(super::insert::p4_table(tab));
     } else if col.affinity >= aff::TEXT {
         p.vdbe()
             .add_op4(op::AFFINITY, reg_out, 1, 0, P4::Str(vec![col.affinity]));
@@ -2691,8 +2692,7 @@ fn code_column(p: &mut Parse, e: &mut Expr, target: i32) -> i32 {
     }
     if i_tab < 0 {
         if p.i_self_tab < 0 {
-            p.not_yet("a column of the row being written");
-            return target;
+            return code_self_column(p, tab.as_ref(), e, target);
         }
         i_tab = p.i_self_tab - 1;
     } else if !p.idx_part_expr.is_empty() {
@@ -2706,6 +2706,50 @@ fn code_column(p: &mut Parse, e: &mut Expr, target: i32) -> i32 {
         return target;
     };
     code_get_column(p, &tab, i32::from(e.i_column), i_tab, target, e.op2)
+}
+
+/// A column of the row being written, which is in the registers from
+/// `-iSelfTab` (the rowid just before), for CHECK constraints, generated
+/// columns and index keys.
+fn code_self_column(
+    p: &mut Parse,
+    tab: Option<&super::schema::Table>,
+    e: &Expr,
+    target: i32,
+) -> i32 {
+    let i_col = e.i_column;
+    if i_col < 0 {
+        return -1 - p.i_self_tab;
+    }
+    let Some(tab) = tab else {
+        p.not_yet("a column of the owner table");
+        return target;
+    };
+    let col = &tab.cols[i_col as usize];
+    let i_src = i32::from(tab.column_to_storage(i_col)) - p.i_self_tab;
+    if col.col_flags & super::schema::colflag::GENERATED != 0 {
+        let key = (tab.name.clone(), i32::from(i_col));
+        if p.gen_busy.contains(&key) {
+            p.error_msg(format!(
+                "generated column loop on \"{}\"",
+                crate::util::bstr::bstr(&col.name)
+            ));
+            return 0;
+        }
+        p.gen_busy.push(key.clone());
+        if p.gen_notavail.contains(&key) {
+            code_generated_column(p, tab, i_col as usize, i_src);
+        }
+        p.gen_busy.retain(|k| *k != key);
+        p.gen_notavail.retain(|k| *k != key);
+        return i_src;
+    }
+    if col.affinity == aff::REAL {
+        p.vdbe().add_op2(op::S_COPY, i_src, target);
+        p.vdbe().add_op1(op::REAL_AFFINITY, target);
+        return target;
+    }
+    i_src
 }
 
 /// `exprPartidxExprLookup`

@@ -1,16 +1,16 @@
-//! Code generation against C (Phase 6 step 5).
+//! Code generation against C (Phase 6 steps 5 to 7).
 //!
 //! `tools/golden/code_golden.c` runs statements from SQLite's own test
-//! scripts in order and, for each SELECT statement ("cmd ::= select"),
+//! scripts in order and, for each SELECT, INSERT, UPDATE and DELETE,
 //! records the rows each schema is read from, the result of
 //! `sqlite3_prepare`, and a hash of the program C compiled (every
 //! instruction: opcode, P1 to P3, P4 as `EXPLAIN` shows it, P5, comment).
 //! This test reads the same schemas, compiles the statement with the port,
 //! and compares the program, or the error message.
 //!
-//! Only statements the port can compile yet are compared: those without a
-//! FROM clause or window functions (the query planner comes with step 6).
-//! Also skipped: schemas with virtual tables (Phase 8) and statements after
+//! Only statements the port can compile yet are compared: the port names
+//! what it lacks (window functions, UPDATE, triggers, foreign keys,
+//! RETURNING, UPSERT) and the summary counts them.  Also skipped: schemas with virtual tables (Phase 8) and statements after
 //! `PRAGMA case_sensitive_like` (Phase 7).
 //!
 //! With `CODE_FULL_FILE` set to the output of `CODE_FULL=1 code_golden`, a
