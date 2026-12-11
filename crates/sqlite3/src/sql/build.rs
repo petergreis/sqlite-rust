@@ -176,7 +176,7 @@ pub fn two_part_name(p: &mut Parse, n1: &Token, n2: &Token) -> Option<(usize, To
 }
 
 /// `sqlite3WritableSchema`
-fn writable_schema(db: &Connection) -> bool {
+pub fn writable_schema(db: &Connection) -> bool {
     db.flags & (flags::WRITE_SCHEMA | flags::DEFENSIVE) == flags::WRITE_SCHEMA
 }
 

@@ -14,6 +14,7 @@ pub mod attach;
 pub mod build;
 pub mod builtins;
 pub mod codegen;
+pub mod delete;
 pub mod expr;
 pub mod exprcode;
 pub mod exprinfo;

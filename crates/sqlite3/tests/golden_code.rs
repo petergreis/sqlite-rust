@@ -229,7 +229,15 @@ fn programs_match_c() {
             & !(flags::FULL_COL_NAMES
                 | flags::SHORT_COL_NAMES
                 | flags::AUTO_INDEX
-                | flags::REVERSE_ORDER))
+                | flags::REVERSE_ORDER
+                | flags::WRITE_SCHEMA
+                | flags::DEFENSIVE
+                | flags::COUNT_ROWS
+                | flags::FOREIGN_KEYS
+                | flags::DEFER_FKS
+                | flags::REC_TRIGGERS
+                | flags::ENABLE_TRIGGER
+                | flags::TRUSTED_SCHEMA))
             | col_flags;
         db.dbs.clear();
         let mut srcs = Vec::new();

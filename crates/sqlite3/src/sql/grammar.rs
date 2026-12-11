@@ -905,6 +905,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 Minor::Expr(Some(p_expr(self.p, tk::LIMIT, b, a)))
             }
             152 /* cmd ::= with DELETE FROM xfullname indexed_opt where_opt_ret */ => {
+
                 let mut s = r[3].minor.src();
                 indexed_by(self.p, s.as_deref_mut(), &r[4].minor.tok());
                 let w = r[5].minor.expr();
@@ -912,6 +913,12 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     tv.delete(with_of(p), s.as_deref(), w.as_deref());
                     th_returning(p, tv);
                 });
+                if self.p.code_select && self.p.resolve_trace.is_none() {
+                    let fixed = self.p.db.m_db_flags & crate::connection::DBFLAG_ENCODING_FIXED != 0;
+                    if fixed || super::prepare::read_schema(self.p) == crate::error::ErrorCode::OK {
+                        super::delete::delete_from(self.p, s, w);
+                    }
+                }
                 Minor::None
             }
             157 /* where_opt_ret ::= RETURNING selcollist */ => {
@@ -924,6 +931,9 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             }
             159 /* cmd ::= with UPDATE orconf xfullname indexed_opt SET setlist from
                    where_opt_ret */ => {
+                if self.p.code_select {
+                    self.p.not_yet("an UPDATE");
+                }
                 let mut s = r[3].minor.src();
                 indexed_by(self.p, s.as_deref_mut(), &r[4].minor.tok());
                 let set = r[6].minor.list();
@@ -974,6 +984,9 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 Minor::List(append_vector(self.p, None, ids, e))
             }
             164 /* cmd ::= with insert_cmd INTO xfullname idlist_opt select upsert */ => {
+                if self.p.code_select {
+                    self.p.not_yet("an INSERT");
+                }
                 let on_error = r[1].minor.int() as u8;
                 let (s, cols, sel, up) =
                     (r[3].minor.src(), r[4].minor.ids(), r[5].minor.select(), r[6].minor.upsert());
@@ -992,6 +1005,9 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             }
             165 /* cmd ::= with insert_cmd INTO xfullname idlist_opt DEFAULT VALUES
                    returning */ => {
+                if self.p.code_select {
+                    self.p.not_yet("an INSERT");
+                }
                 let on_error = r[1].minor.int() as u8;
                 let (s, cols) = (r[3].minor.src(), r[4].minor.ids());
                 self.dump(rule, |p, tv| {

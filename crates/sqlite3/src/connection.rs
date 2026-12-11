@@ -203,6 +203,8 @@ pub mod flags {
     pub const ENABLE_VIEW: u64 = 0x8000_0000;
     pub const AUTO_INDEX: u64 = 0x0000_8000;
     pub const REVERSE_ORDER: u64 = 0x0000_1000;
+    pub const REC_TRIGGERS: u64 = 0x0000_2000;
+    pub const ENABLE_TRIGGER: u64 = 0x0004_0000;
 }
 
 /// A database connection (the part of C's `sqlite3` ported so far).

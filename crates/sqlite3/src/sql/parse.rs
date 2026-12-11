@@ -27,6 +27,12 @@ pub struct Parse<'a> {
     pub n_err: i32,
     /// `nested`: parsing SQL made by `sqlite3NestedParse`.
     pub nested: u8,
+    /// `isMultiWrite`: the statement may change more than one row.
+    pub is_multi_write: bool,
+    /// `mayAbort`: the statement may abort part way.
+    pub may_abort: bool,
+    /// `disableTriggers`
+    pub disable_triggers: bool,
     /// `explain`: 1 for EXPLAIN, 2 for EXPLAIN QUERY PLAN.
     pub explain: u8,
     /// `nSelect`: the last `selId` handed out.
@@ -163,6 +169,9 @@ impl<'a> Parse<'a> {
             rc: ErrorCode::OK,
             n_err: 0,
             nested: 0,
+            is_multi_write: false,
+            may_abort: false,
+            disable_triggers: false,
             explain: 0,
             n_select: 0,
             n_var: 0,

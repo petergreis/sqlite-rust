@@ -703,7 +703,14 @@ statements see the tables earlier ones made), run in order.  The steps:
    interior of the loop as a subroutine, `sqlite3WhereRightJoinLoop`).
    Step 6 is done; window functions are step 8.
 7. `INSERT`, `UPDATE`, `DELETE`, `UPSERT`, `RETURNING`; triggers and
-   foreign keys.
+   foreign keys.  7a ✅: DELETE (`sql/delete.rs`: `sqlite3DeleteFrom` with
+   the truncate optimization, ONEPASS single and multi-row, the RowSet
+   and the ephemeral key table, `sqlite3GenerateRowDelete`,
+   `GenerateRowIndexDelete`, `GenerateIndexKey`, `OpenTableAndIndices`,
+   `IsReadOnly`, `CodeChangeCount`) and the ONEPASS cursors of
+   `sqlite3WhereBegin`.  Triggers, foreign keys, RETURNING and virtual
+   tables are skipped for now; there is no authorizer callback yet, so
+   `sqlite3AuthCheck` allows everything.
 8. DDL and the rest: `build.c`, `alter.c`, `attach.c`, `analyze.c`,
    `vacuum.c`, `auth.c`, window functions (`window.c`), `pragma.c`.
 
@@ -730,6 +737,7 @@ statements see the tables earlier ones made), run in order.  The steps:
 | `treeview.c` | `sql/treeview.rs` | ✅ | `TreeView` with C's push/pop state (including the 100-level cap and the 999-byte line buffer), and the views of `Expr`, `ExprList`, `IdList`, `SrcList` (with `%!S`), `Select`, `With`, `Window`, `Upsert`, and the INSERT, UPDATE and DELETE summaries.  Pointers print as 0, as C's do with `sqlite3TreeTrace` bit `0x100000`.  Resolved trees too: FROM items with their tables (from a copy of the schema, `set_tables`), CTE use counts, the column lists of subqueries, a SELECT's window functions, WITH clauses pushed inside another.  The views of objects not ported yet (triggers) come with them. |
 | `expr.c` (the code generator), `select.c` (`sqlite3Select` and what it calls, for SELECTs without a FROM clause) | `sql/exprcode.rs`, `sql/selectcode.rs` | 5 ✅ | `sqlite3ExprCodeTarget` (every expression kind: columns of the aggregate context, vectors, `CASE`, `BETWEEN`, `IN` with its subroutine and Bloom filter, `EXISTS` and scalar subqueries with reuse of subroutines by signature, inline functions, `likely()`, the comparison short-cuts, `RAISE` is step 7), `ExprCodeTemp`, `ExprCodeFactorable` and the constant factoring of `sqlite3ExprCodeRunJustOnce`, `ExprCodeExprList`, `ExprIfTrue`/`IfFalse` (with the AND/OR simplification), `FindInIndex` for SELECTs without a FROM clause.  `sqlite3Select`: `selectInnerLoop` (every destination; the queue ones came with recursive CTEs in 6d), DISTINCT (ordered, unordered, unique and the DISTINCT-to-GROUP-BY rewrite), the sorter (`pushOntoSorter`, `generateSortTail`), LIMIT and OFFSET, `multiSelect` (UNION ALL, VALUES lists, and `multiSelectByMerge`, which C 3.54 uses for every other compound), aggregates (`analyzeAggregate`, `havingToWhere`, `resetAccumulator`, `updateAccumulator` with DISTINCT and ORDER BY arguments, `finalizeAggFunctions`, GROUP BY with the sorter or by index, `isSimpleCount`, `minMaxQuery` (6b)). |
 | `whereInt.h`, `whereexpr.c` | `sql/whereint.rs`, `sql/whereexpr.rs` | 6a ✅ | `WhereTerm`, `WhereClause`, `WhereMaskSet`; `sqlite3WhereSplit`, `exprAnalyze` (commuted copies, BETWEEN, OR terms with their AND sub-clauses and the OR-to-IN rewrite, `whereCombineDisjuncts`, LIKE and GLOB prefixes, `IS NOT NULL`, row values and vector IN slices), the usage masks.  A term owns its expression; the terms of a sub-clause record where they came from, and are copied back into the OR term once analyzed (C changes them in place). |
+| `delete.c` | `sql/delete.rs` | 7a ✅ | See step 7 above.  `sqlite3MaterializeView` and the trigger and foreign-key calls come with those. |
 | `where.c` | `sql/where_.rs` | 6a ✅ | `WhereScan` (with the equivalence classes), `sqlite3WhereFindTerm`, `isDistinctRedundant`, the loop builders (`whereLoopAddBtree`, `whereLoopAddBtreeIndex`, `whereLoopAddOr`, `whereLoopAddAll`, `whereLoopInsert` with its subset tests), the estimates without STAT4, `wherePathSatisfiesOrderBy`, `whereSortingCost`, `computeMxChoice` (the star-query heuristic), `wherePathSolver`, `whereInterstageHeuristic`, `whereShortCut`, `whereOmitNoopJoin`, the Bloom-filter usefulness test, `sqlite3WhereBegin` and `sqlite3WhereEnd` (the index-cursor rewrite, skip-ahead DISTINCT, IN loops, LEFT JOIN null rows). The FROM clause moves into the `WhereInfo` until `WhereEnd` gives it back. |
 | `wherecode.c` | `sql/wherecode.rs` | 6a ✅ | `sqlite3WhereCodeOneLoopStart` for rowid lookups and ranges, index seeks and ranges (with NULL-skipping, BIGNULL, the LIKE retry counter, `OP_SeekScan`, deferred seeks), full scans and co-routines; `disableTerm`, `codeEqualityTerm`, `codeINTerm`, `codeAllEqualityTerms`, the transitive constraints, the plan text of `EXPLAIN QUERY PLAN`. |
 | `sqliteInt.h` (`AggInfo`) | `sql/agg.rs` | 5 ✅ | `AggInfo`, `AggInfo_col`, `AggInfo_func`; the analysis (`sqlite3ExprAnalyzeAggregates`, `AnalyzeAggList`, `analyzeAggFuncArgs`) and `sqlite3ExprIsConstantOrGroupBy`.  An expression names its aggregate context by index into the parse's list (`Expr::agg`), not by pointer; the context keeps its own copy of each function's expression. |
@@ -821,6 +829,17 @@ Checks for step 3a:
   cannot be made any more (`PRAGMA legacy_file_format` is gone); and the
   "main" alias of `sqlite3FindDbName` is not reached while a schema is
   read.
+
+Checks for step 7:
+
+* `golden_code` now records INSERT, UPDATE and DELETE too (grammar rules
+  152, 159, 164 and 165), and the connection flags those read
+  (`writable_schema`, `count_changes`, `foreign_keys`, `defer_foreign_keys`,
+  `recursive_triggers`, the trigger switch, `trusted_schema`,
+  `defensive`).  After 7a: 9,646 statements compared (8,323 programs,
+  1,323 errors), all matching, the DELETEs among them.  Skipped: INSERT
+  (4,510) and UPDATE (398), which come next, and DELETEs with triggers
+  (35), RETURNING (10) or foreign keys (11).
 
 Checks for step 6:
 

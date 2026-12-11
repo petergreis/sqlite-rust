@@ -1598,7 +1598,7 @@ fn code_indexed_loop(
 }
 
 /// `sqlite3ExprCodeLoadIndexColumn` for an index on table columns.
-fn load_index_column(
+pub fn load_index_column(
     p: &mut Parse,
     tab: &Table,
     idx: &Index,

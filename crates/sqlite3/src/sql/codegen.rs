@@ -137,6 +137,7 @@ impl Parse<'_> {
 
     /// `sqlite3MayAbort`
     pub fn may_abort(&mut self) {
+        self.may_abort = true;
         self.vdbe().may_abort = true;
     }
 
@@ -170,8 +171,11 @@ impl Parse<'_> {
             if busy == 0 {
                 v.change_p5(1);
             }
-            // (mayAbort && isMultiWrite: no statement here writes yet.)
-            v.comment("usesStmtJournal=0");
+            // (sqlite3VdbeAddFunctionCall's sqlite3MayAbort sets the flag on the
+            // Vdbe.)
+            let may_abort = self.may_abort || self.vdbe().may_abort;
+            let j = i32::from(may_abort && self.is_multi_write);
+            self.vdbe().comment(format!("usesStmtJournal={j}"));
         }
         // codeTableLocks
         for (i_db, i_tab, w, name) in std::mem::take(&mut self.table_locks) {

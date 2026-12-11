@@ -1524,6 +1524,18 @@ pub struct IdxPartExpr {
     pub aff: u8,
 }
 
+/// `ONEPASS_OFF`, `ONEPASS_SINGLE`, `ONEPASS_MULTI`: how an UPDATE or
+/// DELETE changes the rows its loop finds.
+pub const ONEPASS_OFF: u8 = 0;
+/// See [`ONEPASS_OFF`].
+pub const ONEPASS_SINGLE: u8 = 1;
+/// See [`ONEPASS_OFF`].
+pub const ONEPASS_MULTI: u8 = 2;
+/// `SQLITE_OnePass`
+const OPT_ONE_PASS: u32 = 0x0800_0000;
+/// `OPFLAG_FORDELETE`
+pub const OPFLAG_FORDELETE: u16 = 0x08;
+
 /// `IndexedExpr`: an expression of an index on expressions that a loop
 /// reads, so code can take its value from the index.
 #[derive(Debug, Clone)]
@@ -3464,7 +3476,31 @@ pub fn where_begin(
         check_if_bloom_filter_is_useful(&mut wi);
     }
     p.n_query_loop = p.n_query_loop.saturating_add(wi.n_row_out);
-    // (ONEPASS is for UPDATE and DELETE: step 7.)
+    // UPDATE and DELETE: can the rows be changed as the loop finds them?
+    let mut b_fordelete = 0u16;
+    if wctrl & wf2::ONEPASS_DESIRED != 0 {
+        let ws_flags = wi.levels[0].wloop.flags();
+        let b_onerow = ws_flags & ws::ONEROW != 0;
+        let tab0 = &wi.ctx.tabs[wi.levels[0].i_from];
+        if b_onerow
+            || (wctrl & wf2::ONEPASS_MULTIROW != 0
+                && !tab0.is_virtual()
+                && (ws_flags & ws::MULTI_OR == 0 || wctrl & wf2::DUPLICATES_OK != 0)
+                && p.db.db_opt_flags & OPT_ONE_PASS == 0)
+        {
+            wi.e_one_pass = if b_onerow {
+                ONEPASS_SINGLE
+            } else {
+                ONEPASS_MULTI
+            };
+            if tab0.has_rowid() && ws_flags & ws::IDX_ONLY != 0 {
+                if wctrl & wf2::ONEPASS_MULTIROW != 0 {
+                    b_fordelete = OPFLAG_FORDELETE;
+                }
+                wi.levels[0].wloop.set_flags(ws_flags & !ws::IDX_ONLY);
+            }
+        }
+    }
     let n_levels = wi.levels.len();
     for ii in 0..n_levels {
         let i_from = wi.levels[ii].i_from;
@@ -3490,8 +3526,15 @@ pub fn where_begin(
         } else if (flags & ws::IDX_ONLY == 0 && wctrl & wf2::OR_SUBCLAUSE == 0)
             || jointype & (jt::LTORJ | jt::RIGHT) != 0
         {
-            p.open_table(i_cursor, i_db, &tab, op::OPEN_READ);
-            if (tab.cols.len() as i32) < BMS
+            let opc = if wi.e_one_pass != ONEPASS_OFF {
+                wi.ai_cur_one_pass[0] = i_cursor;
+                op::OPEN_WRITE
+            } else {
+                op::OPEN_READ
+            };
+            p.open_table(i_cursor, i_db, &tab, opc);
+            if wi.e_one_pass == ONEPASS_OFF
+                && (tab.cols.len() as i32) < BMS
                 && tab.tab_flags
                     & (super::schema::tf::HAS_GENERATED | super::schema::tf::WITHOUT_ROWID)
                     == 0
@@ -3500,7 +3543,7 @@ pub fn where_begin(
                 let n = 64 - col_used.leading_zeros() as i32;
                 p.vdbe().change_p4(-1, P4::Int32(n));
             }
-            p.vdbe().change_p5(0);
+            p.vdbe().change_p5(b_fordelete);
             if ii >= 2
                 && jointype & (jt::LTORJ | jt::LEFT) == 0
                 && wi.levels[ii].addr_halt == wi.levels[0].addr_halt
@@ -3518,6 +3561,15 @@ pub fn where_begin(
             if !tab.has_rowid() && ix.is_primary_key() && wctrl & wf2::OR_SUBCLAUSE != 0 {
                 i_index_cur = wi.levels[ii].i_tab_cur;
                 opc = 0;
+            } else if wi.e_one_pass != ONEPASS_OFF {
+                let k = tab
+                    .indexes
+                    .iter()
+                    .position(|x| x.name == ix.name)
+                    .expect("the index");
+                i_index_cur = aux + k as i32;
+                opc = op::OPEN_WRITE;
+                wi.ai_cur_one_pass[1] = i_index_cur;
             } else if aux != 0 && wctrl & wf2::OR_SUBCLAUSE != 0 {
                 i_index_cur = aux;
                 opc = op::REOPEN_IDX;

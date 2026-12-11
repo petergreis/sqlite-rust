@@ -576,7 +576,7 @@ fn cannot_be_function(p: &mut Parse, it: &SrcItem) -> bool {
 
 /// `sqlite3IndexedByLookup`: true (with an error) if the index is not
 /// there.
-fn indexed_by_lookup(p: &mut Parse, it: &SrcItem) -> bool {
+pub fn indexed_by_lookup(p: &mut Parse, it: &SrcItem) -> bool {
     let z = match &it.u1 {
         SrcU1::IndexedBy(z) => z.clone(),
         _ => Vec::new(),
