@@ -1628,10 +1628,66 @@ coordinates, auxiliary columns, errors and corruption checks; every
 geopoly function and the geopoly table; then a geometry callback and a
 scoring query callback.
 
-#### Later
+#### 8d: FTS5 ✅
 
-* FTS5: `ext/fts5/*` (about 29,000 lines, about 149 test files).  Its
-  grammar `fts5parse.y` goes through Lemon the same way as `parse.y`.
+C compiles FTS5 in with `SQLITE_ENABLE_FTS5`; here it is opt-in like the
+R*Tree: `sqlite3::ext::fts5::init(&mut db)` (`sqlite3Fts5Init`) registers
+the `fts5` and `fts5vocab` modules, the tokenizers `unicode61`, `ascii`,
+`porter` and `trigram`, the auxiliary functions `bm25()`, `highlight()`,
+`snippet()` and `fts5_get_locale()`, and the SQL functions `fts5()`,
+`fts5_source_id()`, `fts5_locale()` and `fts5_insttoken()`.  It returns the
+connection's `Fts5Global`, which is C's `fts5_api`: `create_tokenizer`,
+`find_tokenizer` and `create_function` take Rust trait objects
+(`TokenizerModule`/`Tokenizer`, `AuxFunction`), and an auxiliary function
+gets an `Fts5Context` with the methods of `Fts5ExtensionApi`.
+
+| C | Rust | Status | Notes |
+|---|---|---|---|
+| `fts5_buffer.c`, `fts5_varint.c` | `src/ext/fts5/mod.rs` | ✅ | Buffers are `Vec<u8>`; varints, position-list readers and writers, `Termset`. |
+| `fts5_unicode2.c` | `src/ext/fts5/unicode.rs`, `unicode_tables.rs` | ✅ | The tables are generated from the C file by `tools/codegen/mkfts5unicode.py`. |
+| `fts5_tokenize.c` | `src/ext/fts5/tokenize.rs` | ✅ | All four tokenizers with their options; the Porter stemmer's rules are tables that keep C's switch order. |
+| `fts5_config.c` | `src/ext/fts5/config.rs` | ✅ | Options, `%_config` values, locale values. |
+| `fts5_hash.c` | `src/ext/fts5/hash.rs` | ✅ | A `HashMap` of pending doclists; the size it reports counts C's entry header, so flushes happen at the same points. |
+| `fts5_index.c` | `src/ext/fts5/index/` | ✅ | Segments, leaves, doclist indexes, the structure record, merges (auto, crisis, user, optimize), prefix indexes, tombstones and secure-delete, tokendata, the integrity check.  Pages are owned buffers; the structure is shared (`Arc`) between readers. |
+| `fts5_storage.c` | `src/ext/fts5/storage.rs` | ✅ | The content, docsize and config tables and their statements. |
+| `fts5_expr.c`, `fts5parse.y` | `src/ext/fts5/expr.rs` | ✅ | The parser is Lemon's tables for `fts5parse.y` (taken from the amalgamation) with a small driver; the expression tree lives in arenas (nodes and phrases linked by index).  The `fts5_expr()` test functions are left out, as in a release build. |
+| `fts5_main.c` | `src/ext/fts5/main.rs` | ✅ | The module, cursors (all six plans, including the sorter for `ORDER BY rank`), the extension API, transactions and savepoints, special `INSERT` commands. |
+| `fts5_aux.c` | `src/ext/fts5/aux.rs` | ✅ | |
+| `fts5_vocab.c` | `src/ext/fts5/vocab.rs` | ✅ | `row`, `col` and `instance` tables. |
+
+C links an FTS5 table's cursors into a list on the global object and
+finds a cursor by id when an auxiliary function is called (its first
+argument is the hidden column holding the id).  Here a cursor's state is
+an `Arc<Mutex<..>>` shared by the cursor the VDBE owns and that registry,
+and the table's configuration, index and storage are shared the same way
+by the table and its cursors.  Methods hold a lock only while working on
+those, never while running SQL that may come back to the table (the
+sorted query `SELECT rowid, rank FROM t ORDER BY bm25(t)` opens a second
+cursor on the same table while the first is filtering, as in C).
+Auxiliary functions are `FuncImpl::Connection` functions, since the API
+may run SQL on the content table.
+
+Small differences: `fts5()` returns NULL and nothing else (C uses it to
+hand out the `fts5_api` pointer; here `init` returns it); `fts5vocab`
+runs its `SELECT ... MATCH '*id'` in its first `xFilter` rather than in
+`xOpen`, which has no connection here; the cursor of `xQueryPhrase` takes
+an id but is not put in the registry.
+
+Found on the way: the port's planner ran the path solver after an error
+from a virtual table's `xBestIndex`, replacing its message (such as
+"recursively defined fts5 content table") with "no query solution"; it
+now stops there, as C's `whereBeginError` does.
+
+Tested by `tests/api_fts5.rs` against `tools/golden/api_fts5.c` (built
+with `SQLITE_ENABLE_FTS5`): seven SQL scripts in `tests/data/fts5` that
+compare the `%_data` blobs byte for byte (small page sizes, thousands of
+rows, deletes, updates, merges, optimize, secure-delete, contentless and
+contentless-delete tables, every detail mode, prefix indexes), queries of
+every kind with their errors, the tokenizers and their options, LIKE and
+GLOB with `trigram`, locales, tokendata, `fts5vocab`, `highlight()`,
+`snippet()` and `bm25()`, then an auxiliary function that calls every
+function of the extension API and a tokenizer with synonyms, in each
+detail mode.
 
 ### Tests
 

@@ -3449,19 +3449,23 @@ pub fn where_begin(
             m_unusable: 0,
         };
         if n_tab_list != 1 || !pl.short_cut(&mut sol) {
+            let n_err0 = pl.p.n_err;
             pl.add_all();
-            pl.path_solver(&mut sol, 0);
-            if wi.ctx.order_by.is_some() && pl.p.n_err == 0 {
-                pl.interstage_heuristic(&sol);
-                let est = if sol.n_row_out < 0 {
-                    1
-                } else {
-                    sol.n_row_out + 1
-                };
-                pl.path_solver(&mut sol, est);
-            }
-            if wi.ctx.wctrl & wf::WANT_DISTINCT != 0 {
-                sol.n_row_out -= 30;
+            // An error from whereLoopAddAll goes to whereBeginError.
+            if pl.p.n_err == n_err0 {
+                pl.path_solver(&mut sol, 0);
+                if wi.ctx.order_by.is_some() && pl.p.n_err == 0 {
+                    pl.interstage_heuristic(&sol);
+                    let est = if sol.n_row_out < 0 {
+                        1
+                    } else {
+                        sol.n_row_out + 1
+                    };
+                    pl.path_solver(&mut sol, est);
+                }
+                if wi.ctx.wctrl & wf::WANT_DISTINCT != 0 {
+                    sol.n_row_out -= 30;
+                }
             }
         }
         loops = std::mem::take(&mut pl.loops);
