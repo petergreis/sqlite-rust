@@ -8,6 +8,8 @@
 ** built-in part of it: every built-in function, its argument count, its
 ** flags (funcFlags), and which of xSFunc, xFinalize and xValue it has.
 **
+** It also gives the order of C's registry, for PRAGMA function_list.
+**
 ** Build against the amalgamation of the same version and default options:
 **   gcc -I$AMAL mkbuiltins.c -o mkbuiltins -lm -lpthread
 **   ./mkbuiltins > crates/sqlite3/src/sql/builtins.rs
@@ -15,7 +17,7 @@
 #include "sqlite3.c"
 #include <stdio.h>
 
-typedef struct Row { const char *z; int nArg; unsigned flags; int bFunc; int bFinal; int bValue; } Row;
+typedef struct Row { const char *z; int nArg; unsigned flags; int bFunc; int bFinal; int bValue; int iHash; } Row;
 static int cmp(const void *a, const void *b){
   const Row *x = a, *y = b;
   int c = strcmp(x->z, y->z);
@@ -38,6 +40,7 @@ int main(void){
         a[n].bFunc = q->xSFunc!=0;
         a[n].bFinal = q->xFinalize!=0;
         a[n].bValue = q->xValue!=0;
+        a[n].iHash = n;
         n++;
       }
     }
@@ -82,6 +85,18 @@ int main(void){
            a[i].z, a[i].nArg, a[i].flags,
            (a[i].bFunc ? 1 : 0) | (a[i].bFinal ? 2 : 0) | (a[i].bValue ? 4 : 0));
   }
-  printf("];\n");
+  printf("];\n\n");
+  {
+    static int order[2000];
+    for(i=0; i<n; i++) order[a[i].iHash] = i;
+    printf("/// [`BUILTINS`] in the order C's registry (`sqlite3BuiltinFunctions`)\n"
+           "/// lists them: bucket by bucket, and the overloads of a name together\n"
+           "/// (what `PRAGMA function_list` shows).\n"
+           "pub const REGISTRY_ORDER: &[u16] = &[\n");
+    for(i=0; i<n; i++){
+      printf("%s%d,%s", (i%16)==0 ? "    " : " ", order[i], (i%16)==15 || i==n-1 ? "\n" : "");
+    }
+    printf("];\n");
+  }
   return 0;
 }

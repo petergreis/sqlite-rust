@@ -39,9 +39,29 @@ fn hex(z: &[u8]) -> String {
     })
 }
 
+/// `exec_golden.c`'s `hexText`: [`hex`] with the working directory's path
+/// written "@W".
+fn hex_text(z: &[u8], work: &[u8]) -> String {
+    if work.is_empty() {
+        return hex(z);
+    }
+    let mut out = Vec::with_capacity(z.len());
+    let mut i = 0;
+    while i < z.len() {
+        if z[i..].starts_with(work) {
+            out.extend_from_slice(b"@W");
+            i += work.len();
+        } else {
+            out.push(z[i]);
+            i += 1;
+        }
+    }
+    hex(&out)
+}
+
 /// The lines the port gives for `sql`, as `exec_golden.c` prints them
 /// (after the "s" line).
-fn run(db: &mut Connection, sql: &[u8]) -> Vec<String> {
+fn run(db: &mut Connection, sql: &[u8], work: &[u8]) -> Vec<String> {
     sqlite3::os::set_prng_seed(1);
     sqlite3::random::randomness(&mut []);
     let mut out = Vec::new();
@@ -70,7 +90,7 @@ fn run(db: &mut Connection, sql: &[u8]) -> Vec<String> {
                         }
                         3 => {
                             let z = st.column_text(db, i).unwrap_or_default();
-                            let _ = write!(r, " t{}", hex(&z));
+                            let _ = write!(r, " t{}", hex_text(&z, work));
                         }
                         _ => {
                             let z = st.column_blob(db, i).unwrap_or_default();
@@ -83,7 +103,7 @@ fn run(db: &mut Connection, sql: &[u8]) -> Vec<String> {
             st.finalize(db).0
         }
     };
-    out.push(format!("> {rc} {}", hex(&db.errmsg())));
+    out.push(format!("> {rc} {}", hex_text(&db.errmsg(), work)));
     out
 }
 
@@ -128,6 +148,12 @@ fn results_match_c() {
     let work = std::env::temp_dir().join(format!("sqlite-rs-exec-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).unwrap();
+    // (Its real path, as getcwd() and so the database file names have it.)
+    let work = std::fs::canonicalize(&work).unwrap();
+    let work_bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        work.as_os_str().as_bytes().to_vec()
+    };
     let saved_dir = std::env::current_dir().unwrap();
     // As exec_golden.c: a fixed "now", and local time is UTC.
     sqlite3::os::set_test_current_time(212_635_240_496_789);
@@ -175,7 +201,7 @@ fn results_match_c() {
             n_skip_stmt += 1;
             continue;
         }
-        let got = run(db.as_mut().expect("a connection"), &sql);
+        let got = run(db.as_mut().expect("a connection"), &sql, &work_bytes);
         if let Some(why) = not_yet(&got) {
             *skipped.entry(why).or_insert(0) += 1;
             skipping = true;

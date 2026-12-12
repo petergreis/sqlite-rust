@@ -1086,13 +1086,17 @@ Checks for step 8:
   could not be yet: `bAscKeyBug` is only set on indexes C fills again
   with REINDEX (caught after 8d), and `DBFLAG_PreferBuiltin` only matters
   once applications can define functions (Phase 7).
-* Phase 7 steps 1 to 3: 18,604 statements run with the same results as
-  C (`golden_exec`; about 660 of them from `exec_extra.sql`: every
+* Phase 7 steps 1 to 3: 19,029 statements run with the same results as
+  C (`golden_exec`; about 690 of them from `exec_extra.sql`: every
   function of `func.c`, the 434 `datetest` cases of `date.test` and
-  `date3.test`, VACUUM in its forms, the JSON functions, and ALTER TABLE
-  renaming and dropping across tables, indexes, views and triggers),
-  3,716 skipped after something not supported yet: CREATE VIRTUAL TABLE
-  (61 scripts) and a few PRAGMAs.  The code test still matches all
+  `date3.test`, VACUUM in its forms, the JSON functions, ALTER TABLE
+  renaming and dropping across tables, indexes, views and triggers, and
+  the listing pragmas), 3,321 skipped after something not supported yet:
+  virtual tables, eponymous or not (Phase 8).  The code test skips the
+  five statements whose programs list what the build has
+  (`PRAGMA compile_options`, `function_list`) or the database files
+  (`database_list`), since its patched C build and its stand-in b-trees
+  differ there; the results test covers them.  The code test still matches all
   21,233 statements.
 * After 8h: 21,233 statements compared (17,029 programs, 4,204
   errors), all matching: the corpus's ALTER TABLE statements (182 of 184;
@@ -1359,6 +1363,19 @@ Steps:
    as C does ("error in table t after drop column: ...").  Still to
    come: `sqlite3_create_function_v2` and collations (`callback.c`) and
    `carray.c`.
+   The last pragmas: `database_list`, `table_list` (with C's way of
+   filling in view column counts, which stops at the first view that
+   cannot be), `collation_list`, `function_list` (C's registry order is
+   generated with the built-in table: `REGISTRY_ORDER` in
+   `sql/builtins.rs`), `module_list`, `compile_options`,
+   `temp_store_directory` and `optimize`; `data_store_directory`,
+   `lock_proxy_file` and `activate_extensions` are not in a Linux or
+   macOS default build, so the port does not know them either.  ANALYZE
+   run by `OP_SqlExec` no longer expires the statement running it
+   (`db->nSqlExec`), which made `PRAGMA optimize` fail with "abort due to
+   ROLLBACK" when it analyzed two tables.  The results test writes the
+   working directory as `@W` in values and messages, so file names can be
+   compared.
 3. ✅ A results golden test (`tools/golden/exec_golden.c`, built with the
    unpatched amalgamation of a default build; `tests/golden_exec.rs`):
    both run the corpus, a new in-memory database per script, and compare

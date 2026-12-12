@@ -352,6 +352,14 @@ pub fn set_temp_directory(dir: Option<Vec<u8>>) {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = dir;
 }
 
+/// `sqlite3_temp_directory` as set (`None`: not set).
+pub fn temp_directory() -> Option<Vec<u8>> {
+    TEMP_DIRECTORY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// `unixTempFileDir`
 fn temp_file_dir() -> Option<Vec<u8>> {
     let configured = TEMP_DIRECTORY

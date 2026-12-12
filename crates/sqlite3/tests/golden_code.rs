@@ -386,6 +386,24 @@ fn programs_match_c() {
             *skipped.entry(why).or_insert(0) += 1;
             continue;
         }
+        // The programs of these pragmas list what the build has (its
+        // compile-time options, its functions) or the files of the
+        // databases, which the patched C build of this test and the
+        // port's stand-in b-trees do not share; the results test
+        // (golden_exec) checks them against a default build.
+        {
+            let t = String::from_utf8_lossy(&sql).to_ascii_lowercase();
+            let t = t.trim_start();
+            if t.starts_with("pragma")
+                && ["database_list", "function_list", "compile_options"]
+                    .iter()
+                    .any(|w| t.contains(w))
+            {
+                n_skip += 1;
+                *skipped.entry("build-dependent PRAGMA").or_insert(0) += 1;
+                continue;
+            }
+        }
         n += 1;
         let p_msg = p.z_err_msg.clone();
         let out = p.v.as_deref().filter(|_| p.n_err == 0).map(listing);

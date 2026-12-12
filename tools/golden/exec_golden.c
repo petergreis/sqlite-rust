@@ -15,7 +15,8 @@
 **
 ** where a VALUE is "n" (NULL), "i" and the integer, "f" and the 16 hex
 ** digits of the double's bits, "t" and the hex of the UTF-8 text, or "b"
-** and the hex of the blob; a missing decltype is "-".  A statement that
+** and the hex of the blob; a missing decltype is "-".  In text and error
+** messages the working directory's path is "@W".  A statement that
 ** runs for more than 200,000 instructions is interrupted (RC 9), and a
 ** statement whose text failed to compile has no "h" line.  Each statement
 ** starts with the PRNG seeded with 1.  "now" is 2026-01-15 12:34:56.789
@@ -34,6 +35,28 @@ static void hex(const unsigned char *a, int n){
   int i;
   if( n==0 ){ printf("-"); return; }
   for(i=0; i<n; i++) printf("%02x", a[i]);
+}
+
+/* The working directory (its real path), which text values and error
+** messages show as "@W" so that the data does not depend on where it was
+** made. */
+static char zWorkPrefix[4096];
+
+/* hex() of text, with the working directory replaced. */
+static void hexText(const unsigned char *a, int n){
+  static unsigned char zOut[1<<20];
+  int nPre = (int)strlen(zWorkPrefix);
+  int i = 0, j = 0;
+  if( nPre==0 || n>=(int)sizeof(zOut)-4 ){ hex(a, n); return; }
+  while( i<n ){
+    if( i+nPre<=n && memcmp(&a[i], zWorkPrefix, nPre)==0 ){
+      zOut[j++] = '@'; zOut[j++] = 'W';
+      i += nPre;
+    }else{
+      zOut[j++] = a[i++];
+    }
+  }
+  hex(zOut, j);
 }
 
 static int unhex(const char *z, char *out){
@@ -110,7 +133,7 @@ static void doStatement(sqlite3 *db, const char *zSql, int nSql){
           case SQLITE_TEXT: {
             const unsigned char *z = sqlite3_column_text(pStmt, i);
             printf(" t");
-            hex(z, sqlite3_column_bytes(pStmt, i));
+            hexText(z, sqlite3_column_bytes(pStmt, i));
             break;
           }
           default: {
@@ -129,7 +152,7 @@ static void doStatement(sqlite3 *db, const char *zSql, int nSql){
   {
     const char *zMsg = sqlite3_errmsg(db);
     printf("> %d ", rc);
-    hex((const unsigned char*)zMsg, (int)strlen(zMsg));
+    hexText((const unsigned char*)zMsg, (int)strlen(zMsg));
     printf("\n");
   }
   sqlite3_free(zCopy);
@@ -143,6 +166,7 @@ int main(int argc, char **argv){
   char zWork[4096];
   if( argc!=3 ){ fprintf(stderr, "usage: %s CORPUS WORKDIR\n", argv[0]); return 1; }
   if( realpath(argv[2], zWork)==0 ){ perror(argv[2]); return 1; }
+  snprintf(zWorkPrefix, sizeof(zWorkPrefix), "%s", zWork);
   fixedVfs = *sqlite3_vfs_find(0);
   fixedVfs.xCurrentTimeInt64 = fixedTimeInt64;
   fixedVfs.xCurrentTime = fixedTime;

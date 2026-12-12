@@ -293,6 +293,8 @@ pub struct Connection {
     pub case_sensitive_like: bool,
     /// `nAnalysisLimit`: `PRAGMA analysis_limit`, 0 for none.
     pub n_analysis_limit: i32,
+    /// `nSqlExec`: how many `OP_SqlExec`s are running.
+    pub n_sql_exec: i32,
     /// `temp_store`: 1 for files, 2 for memory, 0 for the default.
     pub temp_store: u8,
     /// `dfltLockMode`: the locking mode of databases attached later.
@@ -437,6 +439,7 @@ impl Connection {
             db_opt_flags: 0,
             case_sensitive_like: false,
             n_analysis_limit: 0,
+            n_sql_exec: 0,
             temp_store: 0,
             dflt_lock_mode: 0,
             busy_timeout: 0,

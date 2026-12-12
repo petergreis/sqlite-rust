@@ -2842,7 +2842,9 @@ impl Vdbe {
                         if p1 & 0x0002 != 0 {
                             db.n_analysis_limit = p2;
                         }
+                        db.n_sql_exec += 1;
                         let r = db.exec(&sql, None);
+                        db.n_sql_exec -= 1;
                         db.n_analysis_limit = saved_limit;
                         if let Err((rc, msg)) = r {
                             self.set_error(msg);

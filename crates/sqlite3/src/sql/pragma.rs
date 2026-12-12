@@ -15,6 +15,8 @@ use super::schema::{colflag, column_type};
 use super::select::name_from_token;
 use crate::connection::{flags, limit, Db, DBFLAG_ENCODING_FIXED};
 use crate::error::ErrorCode;
+use crate::sql::ast::TabRef;
+use crate::sql::schema::{tf, Table};
 use crate::util::bstr::bstr;
 use crate::util::num::{atoi, dec_or_hex_to_i64, get_int32, AtoiStatus};
 use crate::util::strings::str_icmp;
@@ -132,6 +134,16 @@ fn action_name(action: u8) -> &'static str {
 
 /// The pragmas only `SQLITE_DEBUG` builds have (`lock_status` also
 /// comes with `SQLITE_TEST`).
+/// The pragmas of builds for other platforms or with extensions this
+/// port does not have (`data_store_directory`: Windows;
+/// `lock_proxy_file`: `SQLITE_ENABLE_LOCKING_STYLE`;
+/// `activate_extensions`: `SQLITE_ENABLE_CEROD`).
+const ABSENT: [&str; 3] = [
+    "activate_extensions",
+    "data_store_directory",
+    "lock_proxy_file",
+];
+
 const DEBUG_ONLY: [&str; 9] = [
     "lock_status",
     "parser_trace",
@@ -147,7 +159,7 @@ const DEBUG_ONLY: [&str; 9] = [
 /// Whether this build has the pragma: the debug-only ones only for the
 /// `SQLITE_DEBUG`-like setting the code tests use.
 fn pragma_present(pr: &PragmaName, debug: bool) -> bool {
-    debug || !DEBUG_ONLY.contains(&pr.name)
+    !ABSENT.contains(&pr.name) && (debug || !DEBUG_ONLY.contains(&pr.name))
 }
 
 /// `pragmaLocate`
@@ -1003,35 +1015,377 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
             }
             integrity_check(p, quick, i_db, mx_err, obj_tab.as_ref());
         }
-        // (TABLE_LIST and DATABASE_LIST need the b-trees' file names and
-        // view column counts compiled at prepare time, COLLATION_LIST,
-        // FUNCTION_LIST and MODULE_LIST the registries of Phase 7 and 8,
-        // COMPILE_OPTIONS the compile-time options, LOCK_STATUS the file
-        // locks, TEMP_STORE_DIRECTORY a writable directory; OPTIMIZE comes
-        // next.)
+        typ::DATABASE_LIST => {
+            p.n_mem = 3;
+            for i in 0..p.db.dbs.len() {
+                let Some(bt) = p.db.dbs[i].bt.as_ref() else {
+                    continue;
+                };
+                // (sqlite3BtreeGetFilename: "" for an in-memory database.)
+                let file = if bt.pager().is_memdb() {
+                    Vec::new()
+                } else {
+                    bt.pager().filename().path.clone()
+                };
+                let name = p.db.dbs[i].name.clone().into_bytes();
+                multi_load(
+                    p,
+                    1,
+                    vec![Ml::I(i as i32), Ml::S(Some(name)), Ml::S(Some(file))],
+                    false,
+                );
+            }
+        }
+        typ::TABLE_LIST => table_list(p, z_db.as_deref(), zr),
+        typ::COLLATION_LIST => {
+            // (The connection's collations: the built-in three until
+            // sqlite3_create_collation, in the order C's hash gives them.)
+            p.n_mem = 2;
+            for (i, n) in [&b"RTRIM"[..], b"NOCASE", b"BINARY"]
+                .into_iter()
+                .enumerate()
+            {
+                multi_load(p, 1, vec![Ml::I(i as i32), Ml::S(Some(n.to_vec()))], false);
+            }
+        }
+        typ::FUNCTION_LIST => function_list(p),
+        typ::MODULE_LIST => {
+            // (No modules until virtual tables, Phase 8.)
+            p.n_mem = 1;
+        }
+        typ::COMPILE_OPTIONS => {
+            if zr.is_none() {
+                p.n_mem = 1;
+                for o in super::func::COMPILE_OPTIONS {
+                    multi_load(p, 1, vec![Ml::S(Some(o.as_bytes().to_vec()))], false);
+                }
+            }
+        }
+        typ::TEMP_STORE_DIRECTORY => match zr {
+            None => {
+                let d = crate::os::unix::temp_directory();
+                return_single_text(p, d.as_deref());
+            }
+            Some(z) => {
+                if !z.is_empty() {
+                    let ok =
+                        p.db.vfs
+                            .access(z, crate::os::AccessCheck::ReadWrite)
+                            .unwrap_or(false);
+                    if !ok {
+                        p.error_msg("not a writable directory");
+                        return;
+                    }
+                }
+                // (SQLITE_TEMP_STORE is 1.)
+                if p.db.temp_store <= 1 {
+                    invalidate_temp_storage(p);
+                }
+                crate::os::unix::set_temp_directory((!z.is_empty()).then(|| z.to_vec()));
+            }
+        },
+        typ::OPTIMIZE => optimize(p, i_db, z_db.is_some(), zr),
         _ => {
             p.not_yet("PRAGMA");
         }
     }
 }
 
-/// `changeTempStorage` (and `invalidateTempStorage`).
+/// `changeTempStorage`.
 fn change_temp_storage(p: &mut Parse, z: &[u8]) {
     let ts = get_temp_store(z);
     if p.db.temp_store == ts {
         return;
     }
+    if !invalidate_temp_storage(p) {
+        return;
+    }
+    p.db.temp_store = ts;
+}
+
+/// `invalidateTempStorage`: close the TEMP database (false, with an
+/// error, inside a transaction).
+fn invalidate_temp_storage(p: &mut Parse) -> bool {
     if p.db.dbs.get(1).is_some_and(Db::has_bt) {
         if !p.db.auto_commit {
             p.error_msg("temporary storage cannot be changed from within a transaction");
-            return;
+            return false;
         }
         // (The TEMP database is closed and the schemas forgotten.)
         p.db.dbs[1].bt = None;
         p.db.dbs[1].bt_stand_in = false;
         p.db.reset_all_schemas();
     }
-    p.db.temp_store = ts;
+    true
+}
+
+/// PRAGMA table_list.
+fn table_list(p: &mut Parse, z_db: Option<&[u8]>, zr: Option<&[u8]>) {
+    p.n_mem = 6;
+    code_verify_named_schema(p, z_db);
+    for ii in 0..p.db.dbs.len() {
+        if z_db.is_some_and(|z| str_icmp(z, p.db.dbs[ii].name.as_bytes()) != 0) {
+            continue;
+        }
+        // The column counts of views: C prepares "SELECT*FROM" the first
+        // table without columns, in a parse of its own (so errors do not
+        // count), as many times as there are tables.  (A view that stays
+        // without columns is met again each time, and those after it are
+        // not reached.)
+        let mut init_n_col = p.db.dbs[ii].schema.tbl_hash.iter().count();
+        while init_n_col > 0 {
+            init_n_col -= 1;
+            let first = p.db.dbs[ii]
+                .schema
+                .tbl_hash
+                .iter()
+                .find(|(_, t)| t.cols.is_empty())
+                .map(|(n, _)| n.to_vec());
+            let Some(name) = first else { break };
+            let saved = (p.n_err, p.rc, p.z_err_msg.take());
+            let r = TabRef::Schema { i_db: ii, name };
+            super::select_prep::view_get_column_names(p, &r);
+            p.n_err = saved.0;
+            p.rc = saved.1;
+            p.z_err_msg = saved.2;
+        }
+        let rows: Vec<(Vec<u8>, &'static str, i32, bool, bool)> = p.db.dbs[ii]
+            .schema
+            .tbl_hash
+            .iter()
+            .filter(|(_, t)| zr.map_or(true, |z| str_icmp(z, &t.name) == 0))
+            .map(|(_, t)| {
+                let ty = if t.is_view() {
+                    "view"
+                } else if t.is_virtual() {
+                    "virtual"
+                } else if t.tab_flags & tf::SHADOW != 0 {
+                    "shadow"
+                } else {
+                    "table"
+                };
+                (
+                    preferred_table_name(&t.name).to_vec(),
+                    ty,
+                    t.cols.len() as i32,
+                    t.tab_flags & tf::WITHOUT_ROWID != 0,
+                    t.tab_flags & tf::STRICT != 0,
+                )
+            })
+            .collect();
+        let db_name = p.db.dbs[ii].name.clone().into_bytes();
+        for (name, ty, n_col, wr, strict) in rows {
+            multi_load(
+                p,
+                1,
+                vec![
+                    Ml::S(Some(db_name.clone())),
+                    Ml::S(Some(name)),
+                    Ml::S(Some(ty.as_bytes().to_vec())),
+                    Ml::I(n_col),
+                    Ml::I(i32::from(wr)),
+                    Ml::I(i32::from(strict)),
+                ],
+                false,
+            );
+        }
+    }
+}
+
+/// PRAGMA function_list: the built-in functions in the order of C's
+/// registry, then the connection's own.
+fn function_list(p: &mut Parse) {
+    const DETERMINISTIC: u32 = 0x0000_0800;
+    const DIRECTONLY: u32 = 0x0008_0000;
+    const SUBTYPE: u32 = 0x0010_0000;
+    const INNOCUOUS: u32 = 0x0020_0000;
+    const INTERNAL: u32 = 0x0004_0000;
+    let show_internal = p.db.m_db_flags & crate::connection::DBFLAG_INTERNAL_FUNC != 0;
+    let mask = if show_internal {
+        0xffff_ffff
+    } else {
+        DETERMINISTIC | DIRECTONLY | SUBTYPE | INNOCUOUS | INTERNAL
+    };
+    const ENC: [&str; 4] = ["", "utf8", "utf16le", "utf16be"];
+    p.n_mem = 6;
+    let mut rows: Vec<(String, i32, &str, &str, i32, u32)> = Vec::new();
+    for &k in super::builtins::REGISTRY_ORDER {
+        let b = &super::builtins::BUILTINS[usize::from(k)];
+        if !b.has_func || (b.flags & INTERNAL != 0 && !show_internal) {
+            continue;
+        }
+        let ty = if b.has_value {
+            "w"
+        } else if b.is_agg {
+            "a"
+        } else {
+            "s"
+        };
+        rows.push((
+            b.name.to_string(),
+            1,
+            ty,
+            ENC[(b.flags & 3) as usize],
+            i32::from(b.n_arg),
+            (b.flags & mask) ^ INNOCUOUS,
+        ));
+    }
+    for uf in &p.db.funcs {
+        let d = &uf.def;
+        if d.func_flags & INTERNAL != 0 && !show_internal {
+            continue;
+        }
+        let ty = match &d.imp {
+            crate::vdbe::func::FuncImpl::Aggregate(_) if uf.has_value => "w",
+            crate::vdbe::func::FuncImpl::Aggregate(_) => "a",
+            _ => "s",
+        };
+        rows.push((
+            d.name.clone(),
+            0,
+            ty,
+            ENC[(d.func_flags & 3) as usize],
+            i32::from(d.n_arg),
+            (d.func_flags & mask) ^ INNOCUOUS,
+        ));
+    }
+    for (name, builtin, ty, enc, n_arg, flags) in rows {
+        multi_load(
+            p,
+            1,
+            vec![
+                Ml::S(Some(name.into_bytes())),
+                Ml::I(builtin),
+                Ml::S(Some(ty.as_bytes().to_vec())),
+                Ml::S(Some(enc.as_bytes().to_vec())),
+                Ml::I(n_arg),
+                Ml::I(flags as i32),
+            ],
+            false,
+        );
+    }
+}
+
+/// `SQLITE_DEFAULT_OPTIMIZE_LIMIT`
+const DEFAULT_OPTIMIZE_LIMIT: i32 = 2000;
+
+/// PRAGMA optimize: ANALYZE the tables whose statistics are missing or
+/// may be out of date (or, with bit 0x01, list those ANALYZEs).
+fn optimize(p: &mut Parse, i_db0: usize, has_db: bool, zr: Option<&[u8]>) {
+    let op_mask: u32 = match zr {
+        Some(z) => {
+            let m = crate::util::num::atoi(z) as u32;
+            if m & 0x02 == 0 {
+                return;
+            }
+            m
+        }
+        None => 0xfffe,
+    };
+    let mut n_limit = if op_mask & 0x10 == 0
+        || (p.db.n_analysis_limit > 0 && p.db.n_analysis_limit < DEFAULT_OPTIMIZE_LIMIT)
+    {
+        0
+    } else {
+        DEFAULT_OPTIMIZE_LIMIT
+    };
+    let i_tab_cur = p.n_tab;
+    p.n_tab += 1;
+    let i_db_last = if has_db { i_db0 } else { p.db.dbs.len() - 1 };
+    let mut n_check = 0;
+    let mut n_btree = 0;
+    let mut i_db = i_db0;
+    while i_db <= i_db_last {
+        if i_db == 1 {
+            i_db += 1;
+            continue;
+        }
+        p.code_verify_schema(i_db);
+        let tabs: Vec<Table> = p.db.dbs[i_db]
+            .schema
+            .tbl_hash
+            .iter()
+            .map(|(_, t)| t.clone())
+            .collect();
+        for t in tabs {
+            if !t.is_ordinary()
+                || crate::util::strings::strnicmp(Some(&t.name), Some(b"sqlite_"), 7) == 0
+            {
+                continue;
+            }
+            let mut sz_threshold = t.n_row_log_est;
+            let n_index = t.indexes.len();
+            if t.indexes.iter().any(|x| !x.has_stat1) {
+                sz_threshold = -1;
+            }
+            if t.tab_flags & tf::MAYBE_REANALYZE != 0 || op_mask & 0x10000 != 0 {
+                // Check for a change of size.
+            } else if !t.indexes.is_empty() && sz_threshold < 0 {
+                // Analyze: there are indexes without statistics.
+            } else {
+                continue;
+            }
+            n_check += 1;
+            if n_check == 2 {
+                super::delete::begin_write_operation(p, false, i_db);
+            }
+            n_btree += n_index + 1;
+            p.open_table(i_tab_cur, i_db, &t, op::OPEN_READ);
+            let jump = p.vdbe().current_addr() + 2 + (op_mask & 1) as i32;
+            if sz_threshold >= 0 {
+                const RANGE: i16 = 33;
+                let lo = if sz_threshold >= RANGE {
+                    sz_threshold - RANGE
+                } else {
+                    -1
+                };
+                p.vdbe().add_op4_int(
+                    op::IF_SIZE_BETWEEN,
+                    i_tab_cur,
+                    jump,
+                    i32::from(lo),
+                    i32::from(sz_threshold + RANGE),
+                );
+            } else {
+                p.vdbe().add_op2(op::REWIND, i_tab_cur, jump);
+            }
+            let sub = crate::printf::mprintf_internal(
+                i64::MAX,
+                b"ANALYZE \"%w\".\"%w\"",
+                &[
+                    crate::printf::Arg::from(p.db.dbs[i_db].name.as_str()),
+                    crate::printf::Arg::from(&t.name[..]),
+                ],
+            )
+            .unwrap_or_default();
+            if op_mask & 0x01 != 0 {
+                let r1 = p.get_temp_reg();
+                let v = p.vdbe();
+                v.add_op4(op::STRING8, 0, r1, 0, P4::Str(sub));
+                v.add_op2(op::RESULT_ROW, r1, 1);
+            } else {
+                p.vdbe().add_op4(
+                    op::SQL_EXEC,
+                    if n_limit != 0 { 0x02 } else { 0 },
+                    n_limit,
+                    0,
+                    P4::Str(sub),
+                );
+            }
+        }
+        i_db += 1;
+    }
+    p.vdbe().add_op0(op::EXPIRE);
+    if n_limit > 0 && n_btree > 100 {
+        n_limit = (100 * n_limit / n_btree as i32).max(100);
+        let v = p.vdbe();
+        let end = v.current_addr();
+        for a in 0..end {
+            if v.ops[a as usize].opcode == op::SQL_EXEC {
+                v.ops[a as usize].p2 = n_limit;
+            }
+        }
+    }
 }
 
 /// PRAGMA table_info and table_xinfo.

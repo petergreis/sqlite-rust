@@ -483,6 +483,9 @@ pub fn analyze(p: &mut Parse, n1: Option<&Token>, n2: Option<&Token>) {
         }
         (Some(_), None) => unreachable!("a second name"),
     }
-    // (db->nSqlExec: no SQL is run by OP_SqlExec while this compiles.)
-    p.vdbe().add_op0(op::EXPIRE);
+    // (Not inside OP_SqlExec, as PRAGMA optimize runs it: that would
+    // expire the statement running it.)
+    if p.db.n_sql_exec == 0 {
+        p.vdbe().add_op0(op::EXPIRE);
+    }
 }
