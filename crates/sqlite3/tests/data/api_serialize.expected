@@ -1,0 +1,48 @@
+> PRAGMA page_size=1024; CREATE TABLE t(x,y); WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<50) INSERT INTO t SELECT i, printf('%0100d',i) FROM c
+ser main 8192 3424434851
+nocopy file 8192 NULL
+nosuch -1 NULL
+deser 0
+filename []
+> SELECT count(*), sum(x), length(group_concat(y)) FROM t; PRAGMA page_size; PRAGMA integrity_check
+50|1275|5049
+1024
+ok
+> INSERT INTO t VALUES(51, randomblob(5000))
+ERR 13 database or disk is full
+> UPDATE t SET y='z' WHERE x=1; SELECT y FROM t WHERE x=1
+z
+deser 0
+> INSERT INTO t VALUES(51, zeroblob(5000)); SELECT count(*) FROM t
+51
+ser memdb 13312 1414294886
+nocopy memdb 13312 ptr
+deser 0
+> SELECT count(*) FROM t
+50
+> DELETE FROM t
+ERR 8 attempt to write a readonly database
+deser temp 1
+deser nosuch 1
+> ATTACH ':memory:' AS aux
+deser aux 0
+> SELECT count(*) FROM aux.t; SELECT count(*) FROM main.t
+50
+50
+> BEGIN; SELECT count(*) FROM aux.t
+50
+deser busy 5
+> COMMIT
+empty 4096 ptr
+> CREATE TABLE s(v); INSERT INTO s VALUES('hello')
+> SELECT * FROM s
+hello
+> BEGIN; INSERT INTO s VALUES(2)
+> INSERT INTO s VALUES(3)
+ERR 5 database is locked
+> COMMIT
+> PRAGMA journal_mode=WAL
+memory
+nocopy shared 8192 NULL
+> SELECT count(*) FROM sqlite_schema
+0

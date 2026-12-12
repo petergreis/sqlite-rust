@@ -212,6 +212,9 @@ pub struct PagerSettings {
 pub struct InitState {
     /// `busy`: 0, or 1 while a schema is read (2 for ALTER TABLE ADD).
     pub busy: u8,
+    /// `reopenMemdb`: the ATTACH being run reopens database `i_db` as an
+    /// empty memdb database (`sqlite3_deserialize`).
+    pub reopen_memdb: bool,
     /// `iDb`: the database whose schema is read.
     pub i_db: usize,
     /// `newTnum`: the root page of the object being read.

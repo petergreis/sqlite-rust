@@ -52,6 +52,7 @@ pub mod pcache;
 pub mod printf;
 pub mod random;
 pub mod rowset;
+pub mod serialize;
 pub mod sql;
 pub mod status;
 pub mod threads;

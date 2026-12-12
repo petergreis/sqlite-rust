@@ -324,6 +324,9 @@ fn attach_func(
     let z_file = arg_text(&mut argv[0]);
     let z_name = arg_text(&mut argv[1]);
     let err = |m: String| (ErrorCode::ERROR, m.into_bytes());
+    if db.init.reopen_memdb {
+        return reopen_as_memdb(db);
+    }
     let n_attached = db.limit(crate::connection::limit::ATTACHED);
     if db.dbs.len() as i64 >= i64::from(n_attached) + 2 {
         return Err(err(format!(
@@ -389,6 +392,64 @@ fn attach_func(
         };
         return Err((rc, m.into_bytes()));
     }
+    Ok(crate::vdbe::Mem::null())
+}
+
+/// `attachFunc` for `sqlite3_deserialize` (`REOPEN_AS_MEMDB`): close
+/// database `db.init.i_db` and open it again as an empty memdb database
+/// (its schema is read once the data is in place).
+fn reopen_as_memdb(
+    db: &mut crate::connection::Connection,
+) -> Result<crate::vdbe::Mem, (crate::error::ErrorCode, Vec<u8>)> {
+    use crate::error::ErrorCode;
+    let i_db = db.init.i_db;
+    if db.dbs[i_db]
+        .bt
+        .as_ref()
+        .is_some_and(|b| b.txn_state() != crate::btree::trans::NONE || b.n_backup != 0)
+    {
+        return Err((ErrorCode::BUSY, Vec::new()));
+    }
+    let Some(vfs) = crate::os::vfs_find(Some("memdb")) else {
+        return Ok(crate::vdbe::Mem::null());
+    };
+    let cfg = crate::open::db_config(db, i_db);
+    let name = crate::os::FileName::new(b"x".to_vec());
+    let mut bt = crate::btree::Btree::open(vfs, Some(&name), cfg, 0, crate::os::OpenFlags::MAIN_DB)
+        .map_err(|rc| (rc, Vec::new()))?;
+    // detachTempTriggers: TEMP triggers on its tables now belong to TEMP.
+    if i_db != 1 {
+        let names: Vec<Vec<u8>> = db.dbs[1]
+            .schema
+            .trig_hash
+            .iter()
+            .map(|(n, _)| n.to_vec())
+            .collect();
+        for n in names {
+            if let Some(t) = db.dbs[1].schema.trig_hash.find_mut(&n) {
+                if t.i_tab_db == i_db {
+                    t.i_tab_db = 1;
+                }
+            }
+        }
+    }
+    if let Some(old) = db.dbs[i_db].bt.take() {
+        let _ = old.close();
+    }
+    db.dbs[i_db].schema_clear();
+    db.expire_prepared_statements(1);
+    // (What a real ATTACH does next.)
+    let lock_mode = db.dflt_lock_mode;
+    bt.pager_mut().locking_mode(i32::from(lock_mode));
+    if let Some(sd) = db.dbs[0].bt.as_mut().map(|b| b.secure_delete(-1)) {
+        bt.secure_delete(sd);
+    }
+    bt.set_pager_flags(3 | (db.flags & 0x38) as u32);
+    bt.set_busy_handler(Some(db.btree_busy_handler()));
+    db.dbs[i_db].bt = Some(bt);
+    db.dbs[i_db].safety_level = 3;
+    db.init.i_db = 0;
+    db.m_db_flags &= !crate::connection::DBFLAG_SCHEMA_KNOWN_OK;
     Ok(crate::vdbe::Mem::null())
 }
 

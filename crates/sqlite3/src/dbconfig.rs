@@ -157,7 +157,7 @@ impl Connection {
     pub fn db_filename(&self, z_db_name: Option<&str>) -> Option<Vec<u8>> {
         let i = self.db_name_to_index(z_db_name)?;
         let pager = self.dbs[i].bt.as_ref()?.pager();
-        Some(if pager.is_mem_db() {
+        Some(if pager.is_mem_db() || pager.vfs().name() == "memdb" {
             Vec::new()
         } else {
             pager.filename().path.clone()

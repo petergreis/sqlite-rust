@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::{ErrorCode, Result};
 
+pub mod memdb;
 pub mod memjournal;
 pub(crate) mod shm_region;
 #[cfg(unix)]
@@ -511,6 +512,12 @@ pub trait VfsFile: Send {
     fn is_in_memory_journal(&self) -> bool {
         false
     }
+
+    /// The store of a file of the memdb VFS (C's test that a file's
+    /// `pMethods` is `memdb_io_methods`).
+    fn memdb_store(&self) -> Option<memdb::StoreRef> {
+        None
+    }
 }
 
 /// The result of [`VfsFile::shm_map`].
@@ -581,6 +588,11 @@ pub fn os_init() {
         #[cfg(unix)]
         for (i, v) in unix::builtin_vfses().into_iter().enumerate() {
             register_locked(&mut list, v, i == 0);
+        }
+        // sqlite3MemdbInit: the memdb VFS, over the default one.
+        if let Some(orig) = list.first().cloned() {
+            let m: Arc<dyn Vfs> = Arc::new(memdb::MemdbVfs::new(orig));
+            register_locked(&mut list, m, false);
         }
         let _ = &mut list;
     });

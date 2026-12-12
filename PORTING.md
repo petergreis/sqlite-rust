@@ -104,7 +104,7 @@ converted TCL test cases.
 | `memjournal.c` | 440 | `os/memjournal.rs` | ✅ | In-memory journal with spill-to-file, as an enum that switches from memory to a real file. |
 | (`sqlite3_log`) | | `log.rs` | ✅ | The log hook, needed by the VFS's warnings. |
 | `os_win.c` | 5370 | | ⬜ | Windows VFS. |
-| `memdb.c` | 937 | | ⬜ | In-memory VFS behind `sqlite3_serialize`/`sqlite3_deserialize`; moves to Phase 7 with those APIs. |
+| `memdb.c` | 937 | `os/memdb.rs`, `serialize.rs` | ✅ | The memdb VFS (private and `/`-named shared stores, its locks, `SQLITE_FCNTL_SIZE_LIMIT`), `sqlite3_serialize` and `sqlite3_deserialize` (Phase 7). |
 | `os_kv.c` | 1097 | | ⬜ | Key-value VFS for WASM; low priority. |
 
 Tests: `tests/os_unix.rs` runs the lock state machine between connections
@@ -1459,6 +1459,14 @@ Steps:
    in C.  DETACH refuses a database being backed up.
    `tests/api_backup.rs` gives the same output as
    `tools/golden/api_backup.c`.
+   Then `memdb.c` (`os/memdb.rs`, `serialize.rs`): the "memdb" VFS,
+   registered after the default one as `sqlite3MemdbInit` does, and
+   `Connection::serialize` / `deserialize` (which reopens the database
+   through the ATTACH machinery, `db.init.reopen_memdb`, as C does).  A
+   Rust caller cannot borrow the store's buffer, so
+   `SQLITE_SERIALIZE_NOCOPY` gives a copy where C lends it (and nothing
+   where C gives nothing).  `tests/api_serialize.rs` gives the same
+   output as `tools/golden/api_serialize.c`.
    The last pragmas: `database_list`, `table_list` (with C's way of
    filling in view column counts, which stops at the first view that
    cannot be), `collation_list`, `function_list` (C's registry order is
