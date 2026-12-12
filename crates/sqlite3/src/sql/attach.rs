@@ -8,6 +8,9 @@ use super::schema::TriggerStep;
 use super::tk;
 use super::walker::{walk_expr, walk_expr_list, walk_select, Walker, Wrc};
 use crate::util::bstr::bstr;
+use crate::vdbe::func::FuncImpl;
+use crate::vdbe::opcodes::op;
+use crate::vdbe::program::FuncDef;
 
 /// `DbFixer`
 #[derive(Debug)]
@@ -191,4 +194,92 @@ pub fn find_db_name(p: &Parse, name: &[u8]) -> Option<usize> {
         }
     }
     None
+}
+
+/// `resolveAttachExpr`: an identifier is taken as a string (`ATTACH foo AS
+/// bar` means the file "foo"); anything else is resolved without a FROM
+/// clause.  True on error.
+fn resolve_attach_expr(p: &mut Parse, e: Option<&mut Expr>) -> bool {
+    let Some(e) = e else { return false };
+    if e.op == tk::ID {
+        e.op = tk::STRING;
+        return false;
+    }
+    let mut r = super::resolve::Resolver {
+        p,
+        stack: vec![super::resolve::NameCtx::default()],
+    };
+    r.resolve_expr_names(Some(e))
+}
+
+/// `codeAttach`: the code of ATTACH (`attach`: true) or DETACH, a call of
+/// `sqlite_attach(filename, name, key)` or `sqlite_detach(name)`.
+///
+/// (The two functions, `attachFunc` and `detachFunc`, open and close the
+/// database when the program runs; they come with the public API, Phase
+/// 7.)
+fn code_attach(
+    p: &mut Parse,
+    attach: bool,
+    mut filename: Option<Box<Expr>>,
+    mut dbname: Option<Box<Expr>>,
+    mut key: Option<Box<Expr>>,
+) {
+    if super::prepare::read_schema(p) != crate::error::ErrorCode::OK || p.n_err > 0 {
+        return;
+    }
+    if resolve_attach_expr(p, filename.as_deref_mut())
+        || resolve_attach_expr(p, dbname.as_deref_mut())
+        || resolve_attach_expr(p, key.as_deref_mut())
+    {
+        return;
+    }
+    // (Authorization comes with the authorizer.)
+    p.vdbe();
+    let reg_args = p.get_temp_range(4);
+    for (k, e) in [filename, dbname, key].into_iter().enumerate() {
+        match e {
+            Some(mut e) => {
+                super::exprcode::expr_code(p, &mut e, reg_args + k as i32);
+            }
+            None => {
+                p.vdbe().add_op2(op::NULL, 0, reg_args + k as i32);
+            }
+        }
+    }
+    let (name, n_arg) = if attach {
+        ("sqlite_attach", 3)
+    } else {
+        ("sqlite_detach", 1)
+    };
+    let func = std::sync::Arc::new(FuncDef {
+        name: name.to_string(),
+        n_arg,
+        func_flags: 1, // SQLITE_UTF8
+        imp: FuncImpl::None,
+    });
+    p.vdbe().add_function_call(
+        0,
+        reg_args + 3 - i32::from(n_arg),
+        reg_args + 3,
+        i32::from(n_arg),
+        func,
+        0,
+    );
+    p.vdbe().add_op1(op::EXPIRE, i32::from(attach));
+}
+
+/// `sqlite3Detach`
+pub fn detach(p: &mut Parse, dbname: Option<Box<Expr>>) {
+    code_attach(p, false, None, None, dbname);
+}
+
+/// `sqlite3Attach`
+pub fn attach(
+    p: &mut Parse,
+    filename: Option<Box<Expr>>,
+    dbname: Option<Box<Expr>>,
+    key: Option<Box<Expr>>,
+) {
+    code_attach(p, true, filename, dbname, key);
 }

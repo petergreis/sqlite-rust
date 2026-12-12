@@ -664,6 +664,116 @@ pub fn drop_index(p: &mut Parse, name: &SrcList, if_exists: bool) {
         .add_op4(op::DROP_INDEX, i_db as i32, 0, 0, P4::Str(xname));
 }
 
+/// `collationMatch`: whether a column of `ix` uses collation `z_coll`.
+fn collation_match(z_coll: &[u8], ix: &Index) -> bool {
+    ix.coll[..usize::from(ix.n_column)]
+        .iter()
+        .any(|z| str_icmp(z, z_coll) == 0)
+}
+
+/// `sqlite3Reindex`: REINDEX (every index), REINDEX `collation`, REINDEX
+/// `[db.]index`, REINDEX `[db.]table`, or REINDEX EXPRESSIONS.
+pub fn reindex(p: &mut Parse, n1: Option<&Token>, n2: Option<&Token>) {
+    if super::prepare::read_schema(p) != ErrorCode::OK {
+        return;
+    }
+    let mut b_all = false;
+    let mut b_match = false;
+    let mut z: Vec<u8> = Vec::new();
+    let mut z_db: Option<Vec<u8>> = None;
+    let mut i_re_db: Option<usize> = None;
+    match (n1, n2) {
+        (None, _) => {
+            b_match = true;
+            b_all = true;
+        }
+        (Some(a), b) if b.map_or(true, |b| b.z.is_none()) => {
+            let Some(n) = name_from_token(p, Some(a)) else {
+                return;
+            };
+            z = n;
+        }
+        (Some(a), Some(b)) => {
+            let Some((d, t)) = two_part_name(p, a, b) else {
+                return;
+            };
+            let Some(n) = name_from_token(p, Some(&t)) else {
+                return;
+            };
+            z = n;
+            i_re_db = Some(d);
+            z_db = Some(p.db.dbs[d].name.clone().into_bytes());
+        }
+        _ => unreachable!("a name"),
+    }
+    let mut is_expr_idx = false;
+    let mut z_coll: Option<Vec<u8>> = None;
+    let mut re_tab: Option<(usize, Vec<u8>)> = None;
+    let mut re_index: Option<(usize, Vec<u8>)> = None;
+    if !b_all {
+        if z_db.is_none() && str_icmp(&z, b"expressions") == 0 {
+            is_expr_idx = true;
+            b_match = true;
+        }
+        // (sqlite3FindCollSeq: the built-in collations until callback.c.)
+        if z_db.is_none()
+            && [&b"BINARY"[..], b"NOCASE", b"RTRIM"]
+                .iter()
+                .any(|c| str_icmp(c, &z) == 0)
+        {
+            z_coll = Some(z.clone());
+            b_match = true;
+        }
+        if z_coll.is_none() {
+            if let Some((d, t)) = find_table_db(p.db, &z, z_db.as_deref()) {
+                re_tab = Some((d, t.name.clone()));
+                b_match = true;
+            }
+            if let Some((d, _, x)) = find_index(p.db, &z, z_db.as_deref()) {
+                re_index = Some((d, x.name.clone()));
+                b_match = true;
+            }
+        }
+    }
+    if !b_match {
+        p.error_msg("unable to identify the object to be reindexed");
+        return;
+    }
+    for i_db in 0..p.db.dbs.len() {
+        if i_re_db.is_some_and(|d| d != i_db) {
+            continue;
+        }
+        let tabs: Vec<Table> = p.db.dbs[i_db]
+            .schema
+            .tbl_hash
+            .iter()
+            .map(|(_, t)| t.clone())
+            .collect();
+        for tab in &tabs {
+            if tab.is_virtual() {
+                continue;
+            }
+            for ix in &tab.indexes {
+                let this_tab = re_tab
+                    .as_ref()
+                    .is_some_and(|(d, n)| *d == i_db && *n == tab.name);
+                let this_idx = re_index
+                    .as_ref()
+                    .is_some_and(|(d, n)| *d == i_db && *n == ix.name);
+                if b_all
+                    || this_tab
+                    || this_idx
+                    || (is_expr_idx && ix.b_has_expr)
+                    || z_coll.as_deref().is_some_and(|c| collation_match(c, ix))
+                {
+                    super::delete::begin_write_operation(p, false, i_db);
+                    refill_index(p, tab, ix, -1);
+                }
+            }
+        }
+    }
+}
+
 /// `sqlite3ForceNotReadOnly`: an `OP_JournalMode` query, so that
 /// `sqlite3_stmt_readonly()` says false for a CREATE ... IF NOT EXISTS of
 /// an object that exists.

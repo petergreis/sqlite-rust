@@ -119,6 +119,8 @@ pub fn begin_trigger(
             p.error_msg(format!("trigger {n} already exists"));
         } else if p.init_busy() {
             p.error_msg("");
+        } else {
+            p.code_verify_schema(i_db);
         }
         return;
     }
@@ -126,7 +128,8 @@ pub fn begin_trigger(
         p.error_msg("cannot create trigger on system table");
         return;
     }
-    let item_name = bstr(table.a[0].z_name.as_deref().unwrap_or_default());
+    let item_name = super::select::src_item_name(&table.a[0]);
+    let item_name = bstr(&item_name);
     if tab.is_view() && tr_tm != tk::INSTEAD {
         let w = if tr_tm == tk::BEFORE {
             "BEFORE"
@@ -171,7 +174,7 @@ pub fn begin_trigger(
 
 /// `sqlite3FinishTrigger`: give the new trigger its program `steps` and,
 /// while a schema is read, link it in.
-pub fn finish_trigger(p: &mut Parse, steps: Vec<TriggerStep>) {
+pub fn finish_trigger(p: &mut Parse, steps: Vec<TriggerStep>, all: Token) {
     let Some(mut trig) = p.new_trigger.take() else {
         return;
     };
@@ -193,7 +196,31 @@ pub fn finish_trigger(p: &mut Parse, steps: Vec<TriggerStep>) {
         return;
     }
     if !p.init_busy() {
-        // Code to write the trigger's row in sqlite_schema: not ported yet.
+        // (Shadow tables, which may be read-only, come with Phase 8.)
+        p.vdbe();
+        super::delete::begin_write_operation(p, false, i_db);
+        let z = p.text(&all).to_vec();
+        let db_name = p.db.dbs[i_db].name.clone();
+        super::build::nested_parse(
+            p,
+            "INSERT INTO %Q.sqlite_master VALUES('trigger',%Q,%Q,0,'CREATE TRIGGER %q')",
+            &[
+                Arg::from(db_name.as_str()),
+                Arg::from(&name[..]),
+                Arg::from(&trig.table[..]),
+                Arg::from(&z[..]),
+            ],
+        );
+        super::build::change_cookie(p, i_db);
+        let w = crate::printf::mprintf_internal(
+            i64::MAX,
+            b"type='trigger' AND name='%q'",
+            &[Arg::from(&name[..])],
+        )
+        .unwrap_or_default();
+        let n_db = p.db.dbs.len();
+        p.vdbe()
+            .add_parse_schema_op(i_db as i32, Some(&String::from_utf8_lossy(&w)), 0, n_db);
         return;
     }
     let (i_tab_db, table) = (trig.i_tab_db, trig.table.clone());

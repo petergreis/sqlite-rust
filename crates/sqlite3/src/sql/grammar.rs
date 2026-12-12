@@ -265,12 +265,7 @@ fn th_returning(p: &Parse, tv: &mut TreeView) {
 /// rule that starts it, for the ones whose actions run as they parse).
 fn unported_command(rule: u16) -> Option<&'static str> {
     Some(match rule {
-        249 | 250 => "VACUUM",
         253..=257 => "PRAGMA",
-        260 | 261 => "CREATE TRIGGER",
-        284 => "ATTACH",
-        285 => "DETACH",
-        288 | 289 => "REINDEX",
         290 | 291 => "ANALYZE",
         292 | 293 | 295..=301 => "ALTER TABLE",
         302..=308 => "CREATE VIRTUAL TABLE",
@@ -352,7 +347,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 Minor::None
             }
             253..=257 /* PRAGMA */
-            | 288..=291 /* REINDEX, ANALYZE */
+            | 290..=291 /* ANALYZE */
             | 293 /* cmd ::= alter_add carglist */
             | 295..=299 /* ALTER TABLE DROP/RENAME/ALTER COLUMN, DROP CONSTRAINT */
             | 302..=308 /* CREATE VIRTUAL TABLE */ => {
@@ -432,8 +427,11 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             }
             260 /* cmd ::= createkw trigger_decl BEGIN trigger_cmd_list END */ => {
                 let steps = r[3].minor.steps();
-                if self.p.init_busy() {
-                    trigger::finish_trigger(self.p, steps);
+                if self.builds() {
+                    let (a, z) = (r[1].minor.tok(), r[4].minor.tok());
+                    let start = a.z.unwrap_or(0);
+                    let all = Token::new(start, z.z.unwrap_or(0) + z.n - start);
+                    trigger::finish_trigger(self.p, steps, all);
                 } else {
                     self.p.new_trigger = None;
                 }
@@ -1420,11 +1418,31 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             249 /* cmd ::= VACUUM vinto */ => {
                 let e = r[1].minor.expr();
                 self.dump(rule, |_, tv| th_expr(tv, e.as_deref()));
+                if self.p.code_select {
+                    super::vacuum::vacuum(self.p, None, e);
+                }
                 Minor::None
             }
             250 /* cmd ::= VACUUM nm vinto */ => {
                 let e = r[2].minor.expr();
                 self.dump(rule, |_, tv| th_expr(tv, e.as_deref()));
+                if self.p.code_select {
+                    let t = r[1].minor.tok();
+                    super::vacuum::vacuum(self.p, Some(&t), e);
+                }
+                Minor::None
+            }
+            288 /* cmd ::= REINDEX */ => {
+                if self.p.code_select {
+                    build::reindex(self.p, None, None);
+                }
+                Minor::None
+            }
+            289 /* cmd ::= REINDEX nm dbnm */ => {
+                if self.p.code_select {
+                    let (a, b) = (r[1].minor.tok(), r[2].minor.tok());
+                    build::reindex(self.p, Some(&a), Some(&b));
+                }
                 Minor::None
             }
             261 /* trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time
@@ -1440,7 +1458,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_src(tv, s.as_deref());
                     th_expr(tv, w.as_deref());
                 });
-                if self.p.init_busy() {
+                if self.builds() {
                     let (t, ne, c) = (r[0].minor.int() != 0, r[2].minor.int() != 0, r[5].minor.int());
                     trigger::begin_trigger(self.p, &nm, &db, c as u8, op as u8, ev, s, w, t, ne);
                 } else {
@@ -1487,7 +1505,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_src(tv, f.as_deref());
                     th_expr(tv, w.as_deref());
                 });
-                if self.p.init_busy() {
+                if self.builds() {
                     let (b, rr, e) = (r[0].minor.tok(), r[1].minor.int() as u8, r[8].minor.ptr());
                     let st = trigger::update_step(self.p, s, f, l, w, rr, b.z.unwrap_or(0), e);
                     return Minor::Step(st);
@@ -1509,7 +1527,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     tv.select(sel.as_deref(), false);
                     th_upsert(tv, up.as_deref());
                 });
-                if self.p.init_busy() {
+                if self.builds() {
                     let (b, rr, z) = (r[0].minor.ptr(), r[1].minor.int() as u8, r[7].minor.ptr());
                     return Minor::Step(trigger::insert_step(self.p, s, ids, sel, rr, up, b, z));
                 }
@@ -1521,7 +1539,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_src(tv, s.as_deref());
                     th_expr(tv, w.as_deref());
                 });
-                if self.p.init_busy() {
+                if self.builds() {
                     let (b, e) = (r[0].minor.tok(), r[5].minor.ptr());
                     return Minor::Step(trigger::delete_step(self.p, s, w, b.z.unwrap_or(0), e));
                 }
@@ -1530,7 +1548,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             277 /* trigger_cmd ::= scanpt select scanpt */ => {
                 let s = r[1].minor.select();
                 self.dump(rule, |_, tv| tv.select(s.as_deref(), false));
-                if self.p.init_busy() {
+                if self.builds() {
                     let (b, e) = (r[0].minor.ptr(), r[2].minor.ptr());
                     return Minor::Step(Some(trigger::select_step(self.p, s, b, e)));
                 }
@@ -1555,11 +1573,17 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_expr(tv, b.as_deref());
                     th_expr(tv, c.as_deref());
                 });
+                if self.p.code_select {
+                    super::attach::attach(self.p, a, b, c);
+                }
                 Minor::None
             }
             285 /* cmd ::= DETACH database_kw_opt expr */ => {
                 let e = r[2].minor.expr();
                 self.dump(rule, |_, tv| th_expr(tv, e.as_deref()));
+                if self.p.code_select {
+                    super::attach::detach(self.p, e);
+                }
                 Minor::None
             }
             292 /* cmd ::= ALTER TABLE fullname RENAME TO nm */ => {
