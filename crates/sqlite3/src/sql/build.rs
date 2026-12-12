@@ -800,8 +800,33 @@ pub fn open_temp_database(p: &mut Parse) -> bool {
         };
         return false;
     }
-    p.not_yet("opening the TEMP database");
-    true
+    if p.explain != 0 {
+        return false;
+    }
+    let mut cfg = crate::open::db_config(p.db, 1);
+    cfg.is_temp_schema = true;
+    let flags = crate::os::OpenFlags::READWRITE
+        | crate::os::OpenFlags::CREATE
+        | crate::os::OpenFlags::EXCLUSIVE
+        | crate::os::OpenFlags::DELETEONCLOSE
+        | crate::os::OpenFlags::TEMP_DB;
+    match crate::btree::Btree::open(p.db.vfs.clone(), None, cfg, 0, flags) {
+        Ok(mut bt) => {
+            if bt.set_page_size(p.db.next_pagesize, 0, false) == Err(ErrorCode::NOMEM) {
+                p.db.dbs[1].bt = Some(bt);
+                p.error_msg("out of memory");
+                p.rc = ErrorCode::NOMEM;
+                return true;
+            }
+            p.db.dbs[1].bt = Some(bt);
+            false
+        }
+        Err(rc) => {
+            p.error_msg("unable to open a temporary database file for storing temporary tables");
+            p.rc = rc;
+            true
+        }
+    }
 }
 
 /// `sqlite3ForceNotReadOnly`: an `OP_JournalMode` query, so that
@@ -2511,4 +2536,41 @@ pub fn locate_table_item(p: &mut Parse, flags_: u32, item: &SrcItem) -> Option<(
 /// The database of a `VACUUM` in progress (`DBFLAG_Vacuum`).
 pub fn in_vacuum(db: &Connection) -> bool {
     db.m_db_flags & DBFLAG_VACUUM != 0
+}
+
+/// `sqlite3UnlinkAndDeleteTable`: forget table `name` of database `i_db`
+/// (after `DROP TABLE`), with its indexes and foreign keys.
+pub fn unlink_and_delete_table(db: &mut Connection, i_db: usize, name: &[u8]) {
+    if let Some(t) = db.dbs[i_db].schema.tbl_hash.remove(name) {
+        for x in &t.indexes {
+            db.dbs[i_db].schema.idx_hash.remove(&x.name);
+        }
+        fkey_unlink(db, &t);
+    }
+    db.m_db_flags |= crate::connection::DBFLAG_SCHEMA_CHANGE;
+}
+
+/// `sqlite3UnlinkAndDeleteIndex`: forget index `name` of database `i_db`
+/// (after `DROP INDEX`).
+pub fn unlink_and_delete_index(db: &mut Connection, i_db: usize, name: &[u8]) {
+    let s = &mut db.dbs[i_db].schema;
+    if let Some(tn) = s.idx_hash.remove(name) {
+        if let Some(t) = s.tbl_hash.find_mut(&tn) {
+            t.indexes.retain(|x| str_icmp(&x.name, name) != 0);
+        }
+    }
+    db.m_db_flags |= crate::connection::DBFLAG_SCHEMA_CHANGE;
+}
+
+/// `sqlite3UnlinkAndDeleteTrigger`: forget trigger `name` of database
+/// `i_db` (after `DROP TRIGGER`).
+pub fn unlink_and_delete_trigger(db: &mut Connection, i_db: usize, name: &[u8]) {
+    if let Some(tr) = db.dbs[i_db].schema.trig_hash.remove(name) {
+        if tr.i_db == tr.i_tab_db {
+            if let Some(t) = db.dbs[tr.i_tab_db].schema.tbl_hash.find_mut(&tr.table) {
+                t.triggers.retain(|n| str_icmp(n, name) != 0);
+            }
+        }
+    }
+    db.m_db_flags |= crate::connection::DBFLAG_SCHEMA_CHANGE;
 }

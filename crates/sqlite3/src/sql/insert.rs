@@ -59,6 +59,16 @@ pub fn p4_table(tab: &Table) -> P4 {
     P4::Table(Arc::new(SchemaObject {
         name: String::from_utf8_lossy(&tab.name).into_owned(),
         has_rowid: tab.has_rowid(),
+        cols: tab
+            .cols
+            .iter()
+            .map(|c| crate::vdbe::program::SchemaColumn {
+                name: c.name.clone(),
+                affinity: c.affinity,
+                e_ctype: c.e_ctype,
+                col_flags: c.col_flags,
+            })
+            .collect(),
     }))
 }
 

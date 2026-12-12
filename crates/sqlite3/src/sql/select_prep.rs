@@ -1533,3 +1533,78 @@ pub fn select_check_on_clauses(p: &mut Parse, s: &mut Select) {
         }
     }
 }
+
+/// `sqlite3GenerateColumnNames`: the names and declared types of the
+/// result columns of `s` (its left-most part, for a compound), unless they
+/// are set already.
+pub fn generate_column_names(p: &mut Parse, s: &Select) {
+    if p.col_names_set {
+        return;
+    }
+    let left = *parts_left_to_right(s).first().expect("a SELECT");
+    let Some(list) = left.e_list.as_deref() else {
+        return;
+    };
+    p.col_names_set = true;
+    let flags = p.db.flags;
+    let full_name = flags & crate::connection::flags::FULL_COL_NAMES != 0;
+    let src_name = flags & crate::connection::flags::SHORT_COL_NAMES != 0 || full_name;
+    let n = list.a.len();
+    let mut names: Vec<Vec<u8>> = Vec::with_capacity(n);
+    for (i, it) in list.a.iter().enumerate() {
+        let e = it.expr.as_deref().expect("a result column");
+        let name = if it.z_ename.is_some() && it.e_ename == ename::NAME {
+            it.z_ename.clone().expect("a name")
+        } else if let (true, tk::COLUMN, ExprY::Tab(t)) = (src_name, e.op, &e.y) {
+            let (tname, z_col) = with_tab(p.db, t, |tab| {
+                let i_col = if e.i_column < 0 {
+                    i32::from(tab.i_pkey)
+                } else {
+                    i32::from(e.i_column)
+                };
+                let z = if i_col < 0 {
+                    b"rowid".to_vec()
+                } else {
+                    tab.cols[i_col as usize].name.clone()
+                };
+                (tab.name.clone(), z)
+            })
+            .unwrap_or_default();
+            if full_name {
+                let mut z = tname;
+                z.push(b'.');
+                z.extend_from_slice(&z_col);
+                z
+            } else {
+                z_col
+            }
+        } else {
+            it.z_ename
+                .clone()
+                .unwrap_or_else(|| format!("column{}", i + 1).into_bytes())
+        };
+        names.push(name);
+    }
+    let chain: Vec<&SrcList> = left.src.as_deref().into_iter().collect();
+    let types: Vec<Option<Vec<u8>>> = list
+        .a
+        .iter()
+        .map(|it| {
+            if chain.is_empty() {
+                None
+            } else {
+                column_type_impl(p, &chain, it.expr.as_deref().expect("a result column"))
+            }
+        })
+        .collect();
+    let v = p.vdbe();
+    v.set_num_cols(n as u16);
+    for (i, z) in names.into_iter().enumerate() {
+        v.set_col_name(i, crate::vdbe::api::colname::NAME, z);
+    }
+    for (i, z) in types.into_iter().enumerate() {
+        if let Some(z) = z {
+            v.set_col_name(i, crate::vdbe::api::colname::DECLTYPE, z);
+        }
+    }
+}

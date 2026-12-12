@@ -558,3 +558,188 @@ pub fn init_from_rows(
     }
     Ok(())
 }
+
+/// `sqlite3Prepare`: compile the first statement of `sql` into a program.
+/// The program (`None` for text with no statement: blank or a comment),
+/// and how many bytes of `sql` the statement took; on error, the code,
+/// with the message left in the connection.  `old` is the statement being
+/// prepared again (`pReprepare`).
+pub fn prepare(
+    db: &mut Connection,
+    sql: &[u8],
+    prep_flags: u8,
+    old: Option<&Vdbe>,
+) -> Result<(Option<Vdbe>, usize), ErrorCode> {
+    if sql.len() as i64 > i64::from(db.limit(limit::SQL_LENGTH)) {
+        db.error_with_msg(ErrorCode::TOOBIG, "statement too long");
+        return Err(db.api_exit(ErrorCode::TOOBIG));
+    }
+    let busy = db.init.busy;
+    let mut p = Parse::new(db, sql);
+    p.code_select = true;
+    if let Some(o) = old {
+        p.explain = o.explain;
+    }
+    let tail = run_parser(&mut p);
+    if p.n_err == 0 {
+        if let Some(what) = p.unsupported {
+            p.error_msg(format!("{what} is not supported yet"));
+            p.rc = ErrorCode::ERROR;
+        }
+    }
+    if busy == 0 {
+        if let Some(v) = p.v.as_deref_mut() {
+            v.set_sql(&sql[..tail], prep_flags);
+        }
+    }
+    if p.rc != ErrorCode::OK && p.rc != ErrorCode::DONE {
+        if p.check_schema && busy == 0 {
+            schema_is_valid(&mut p);
+        }
+        let rc = p.rc;
+        let msg = p.z_err_msg.take();
+        drop(p);
+        match msg {
+            Some(m) => db.error_with_msg(rc, m),
+            None => db.error(rc),
+        }
+        return Err(rc);
+    }
+    let params = ReadyParams {
+        n_mem: p.n_mem,
+        n_tab: p.n_tab,
+        n_var: p.n_var,
+        n_max_arg: 0,
+        explain: p.explain,
+        uses_stmt_journal: p.is_multi_write && p.may_abort,
+    };
+    let v = p.v.take().map(|mut v| {
+        v.make_ready(params);
+        *v
+    });
+    drop(p);
+    db.error_clear();
+    Ok((v, tail))
+}
+
+/// The connection's [`crate::connection::Preparer`]: SQL compiled by the
+/// port's own compiler (`sqlite3LockAndPrepare`).
+#[derive(Debug, Default)]
+pub struct SqlPreparer;
+
+impl crate::connection::Preparer for SqlPreparer {
+    fn prepare(
+        &self,
+        db: &mut Connection,
+        sql: &[u8],
+        prep_flags: u8,
+        old: Option<&Vdbe>,
+    ) -> Result<Vdbe, ErrorCode> {
+        // sqlite3LockAndPrepare: try again while the schema changes under
+        // the statement (SQLITE_SCHEMA), as C does.
+        let mut cnt = 0;
+        loop {
+            match prepare(db, sql, prep_flags, old) {
+                Ok((Some(v), _)) => return Ok(v),
+                Ok((None, _)) => {
+                    // (C returns no statement; a statement prepared again
+                    // always has one.)
+                    db.error(ErrorCode::MISUSE);
+                    return Err(ErrorCode::MISUSE);
+                }
+                Err(rc) if rc == ErrorCode::SCHEMA && cnt < 1 => {
+                    db.reset_all_schemas();
+                    cnt += 1;
+                }
+                Err(rc) => return Err(rc),
+            }
+        }
+    }
+}
+
+/// `OP_LoadAnalysis`: read database `i_db`'s `sqlite_stat1` again.
+pub fn load_analysis(db: &mut Connection, i_db: usize) {
+    analysis_load(db, i_db, read_stat1);
+}
+
+/// `OP_ParseSchema`: read the rows of database `i_db`'s `sqlite_schema`
+/// that `where_` selects into its schema; or, without `where_` (after an
+/// ALTER TABLE), its whole schema again.  On error, the code and message.
+pub fn parse_schema(
+    db: &mut Connection,
+    i_db: usize,
+    where_: Option<&[u8]>,
+) -> Result<(), (ErrorCode, Option<Vec<u8>>)> {
+    let Some(w) = where_ else {
+        db.dbs[i_db].schema_clear();
+        db.m_db_flags &= !DBFLAG_SCHEMA_KNOWN_OK;
+        let r = init_one(db, i_db, RowSource::File);
+        db.m_db_flags |= DBFLAG_SCHEMA_CHANGE;
+        return r;
+    };
+    let mx_page = db.dbs[i_db].bt.as_ref().map_or(0, |b| b.last_page());
+    let sql = crate::printf::mprintf_internal(
+        i64::MAX,
+        b"SELECT*FROM\"%w\".sqlite_master WHERE %s ORDER BY rowid",
+        &[
+            crate::printf::Arg::from(db.dbs[i_db].name.as_str()),
+            crate::printf::Arg::from(w),
+        ],
+    )
+    .unwrap_or_default();
+    let mut d = InitData {
+        i_db,
+        rc: ErrorCode::OK,
+        err: None,
+        mx_page,
+    };
+    db.init.busy = 1;
+    let mut n_row = 0;
+    let rc = match prepare(db, &sql, 0, None) {
+        Err(rc) => {
+            d.err = Some(db.errmsg());
+            rc
+        }
+        Ok((None, _)) => ErrorCode::OK,
+        Ok((Some(v), _)) => {
+            let mut st = Statement::new(v, db);
+            let mut rc = ErrorCode::OK;
+            loop {
+                match st.step(db) {
+                    Ok(Step::Row) => {
+                        n_row += 1;
+                        let r = row_text(&mut st, db, 5);
+                        let mut it = r.into_iter();
+                        let row: SchemaRow = std::array::from_fn(|_| it.next().flatten());
+                        if !init_callback(db, &mut d, &row) {
+                            rc = ErrorCode::ABORT;
+                            break;
+                        }
+                    }
+                    Ok(Step::Done) => break,
+                    Err(_) => break,
+                }
+            }
+            let r = st.finalize(db);
+            if rc == ErrorCode::OK {
+                rc = r;
+                if rc != ErrorCode::OK && d.err.is_none() {
+                    d.err = Some(db.errmsg());
+                }
+            }
+            rc
+        }
+    };
+    let mut rc = if rc == ErrorCode::OK { d.rc } else { rc };
+    if rc == ErrorCode::ABORT && d.rc != ErrorCode::OK {
+        rc = d.rc;
+    }
+    if rc == ErrorCode::OK && n_row == 0 {
+        rc = ErrorCode::CORRUPT;
+    }
+    db.init.busy = 0;
+    if rc != ErrorCode::OK {
+        return Err((rc, d.err));
+    }
+    Ok(())
+}

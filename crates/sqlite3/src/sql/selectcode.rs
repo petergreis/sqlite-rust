@@ -976,6 +976,9 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
         }
         s.sel_flags &= !sf::UF_SRC_CHECK;
     }
+    if dest.e_dest == srt::OUTPUT {
+        super::select_prep::generate_column_names(p, s);
+    }
     if super::window_code::window_rewrite(p, s) {
         p.explain_pop();
         return true;

@@ -358,7 +358,12 @@ pub fn key_info_from_expr_list(
 impl Parse<'_> {
     /// `sqlite3CodeVerifySchema`
     pub fn code_verify_schema(&mut self, i_db: usize) {
-        self.cookie_mask |= 1u32 << i_db;
+        if self.cookie_mask & (1u32 << i_db) == 0 {
+            self.cookie_mask |= 1u32 << i_db;
+            if i_db == 1 {
+                super::build::open_temp_database(self);
+            }
+        }
     }
 
     /// `sqlite3KeyInfoOfIndex`

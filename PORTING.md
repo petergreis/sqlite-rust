@@ -1295,6 +1295,36 @@ Checks for step 3b:
 `Statement`, ...) modelled on `sqlite3.h`.  A C-ABI wrapper crate could be
 added later.
 
+Steps:
+
+1. ✅ SQL runs end to end: `Connection::open` (`openDatabase`, plain file
+   names; URIs later), `prepare_v2`/`prepare_v3` (`sqlite3Prepare` and
+   `sqlite3LockAndPrepare`, in `sql/prepare.rs`; `SqlPreparer` prepares
+   expired statements again), `exec` (`legacy.c`), `close`; the result
+   column names and declared types (`sqlite3GenerateColumnNames`);
+   `sqlite3OpenTempDatabase` opening a real TEMP b-tree (and
+   `sqlite3CodeVerifySchema` asking for it, as C does); the opcodes the
+   schema needs: `OP_ParseSchema` (with `sqlite3_exec` of the schema
+   rows), `OP_DropTable`/`DropIndex`/`DropTrigger`
+   (`sqlite3UnlinkAndDelete*`), `OP_LoadAnalysis`, `OP_SqlExec`,
+   `OP_TypeCheck` (P4 now carries a STRICT table's columns) and
+   `OP_IFindKey` (without the search of indexes on expressions yet).
+   The code generator's actions now finish the program even while a
+   schema is read, as `sqlite3FinishCoding` does, so `OP_ParseSchema`'s
+   SELECT compiles.  Release builds have no `OP_Explain` outside EXPLAIN
+   QUERY PLAN, and the port's prepare follows them.
+2. The function registry (`callback.c`: `FuncDef` hash, collations,
+   `sqlite3_create_function_v2`, `sqlite3_create_collation`) replacing
+   the stand-in table of `sql/builtins.rs`, and `func.c`'s built-in
+   functions; then `date.c`, `json.c`, `carray.c`.
+3. A results golden test: C and the port run the corpus and compare
+   every row and error.
+4. The rest of `main.c`: URIs, `sqlite3_db_config`, limits, busy handler,
+   hooks (commit, rollback, update, preupdate, WAL, trace, progress,
+   authorizer), `sqlite3_table_column_metadata`, `OP_JournalMode`,
+   `OP_Checkpoint`, `OP_Vacuum` (`sqlite3RunVacuum`), backup, memdb,
+   serialize.
+
 ### Phase 8: extensions
 
 * R-Tree and Geopoly: `ext/rtree/rtree.c`, `geopoly.c` (about 6,900 lines,

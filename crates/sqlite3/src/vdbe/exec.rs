@@ -36,6 +36,11 @@ use crate::util::logest::log_est;
 use crate::util::num::{add_int64, mul_int64, sub_int64};
 use std::sync::Arc;
 
+/// `COLFLAG_GENERATED`
+const GENERATED: u16 = 0x0060;
+/// `COLFLAG_VIRTUAL`
+const VIRTUAL_COL: u16 = 0x0020;
+
 /// `OPFLAG_*` bits of P5 (and of P2 for `OP_Delete`).
 pub const OPFLAG_NCHANGE: u16 = 0x01;
 /// `OPFLAG_SAVEPOSITION`
@@ -2649,6 +2654,140 @@ impl Vdbe {
                             self.counters[STMTSTATUS_FILTER_MISS] =
                                 self.counters[STMTSTATUS_FILTER_MISS].wrapping_add(1);
                         }
+                    }
+                    op::PARSE_SCHEMA => {
+                        let w = match &self.ops[pc].p4 {
+                            P4::Str(z) => Some(z.clone()),
+                            _ => None,
+                        };
+                        let r = crate::sql::prepare::parse_schema(db, p1 as usize, w.as_deref());
+                        if w.is_none() {
+                            self.expired = 0;
+                        }
+                        if let Err((rc, msg)) = r {
+                            db.reset_all_schemas();
+                            if let Some(m) = msg {
+                                self.set_error(m);
+                            }
+                            break 'run Abort::Error(rc);
+                        }
+                    }
+                    op::DROP_TABLE | op::DROP_INDEX | op::DROP_TRIGGER => {
+                        let name = match &self.ops[pc].p4 {
+                            P4::Str(z) => z.clone(),
+                            _ => Vec::new(),
+                        };
+                        let i_db = p1 as usize;
+                        match opcode {
+                            op::DROP_TABLE => {
+                                crate::sql::build::unlink_and_delete_table(db, i_db, &name)
+                            }
+                            op::DROP_INDEX => {
+                                crate::sql::build::unlink_and_delete_index(db, i_db, &name)
+                            }
+                            _ => crate::sql::build::unlink_and_delete_trigger(db, i_db, &name),
+                        }
+                    }
+                    op::LOAD_ANALYSIS => {
+                        crate::sql::prepare::load_analysis(db, p1 as usize);
+                    }
+                    op::SQL_EXEC => {
+                        let sql = match &self.ops[pc].p4 {
+                            P4::Str(z) => z.clone(),
+                            _ => Vec::new(),
+                        };
+                        let saved_limit = db.n_analysis_limit;
+                        if p1 & 0x0002 != 0 {
+                            db.n_analysis_limit = p2;
+                        }
+                        let r = db.exec(&sql, None);
+                        db.n_analysis_limit = saved_limit;
+                        if let Err((rc, msg)) = r {
+                            self.set_error(msg);
+                            break 'run Abort::Error(rc);
+                        }
+                    }
+                    op::TYPE_CHECK => {
+                        let P4::Table(t) = &self.ops[pc].p4 else {
+                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                        };
+                        let t = t.clone();
+                        let enc = db.enc;
+                        let (mut i, n_col) = if p3 < 2 {
+                            (0, t.cols.len())
+                        } else {
+                            ((p3 - 2) as usize, (p3 - 1) as usize)
+                        };
+                        let mut r = p1 as usize;
+                        let mut bad = None;
+                        while i < n_col {
+                            let c = &t.cols[i];
+                            if c.col_flags & GENERATED != 0 && p3 < 2 {
+                                if c.col_flags & VIRTUAL_COL != 0 {
+                                    i += 1;
+                                    continue;
+                                }
+                                if p3 != 0 {
+                                    r += 1;
+                                    i += 1;
+                                    continue;
+                                }
+                            }
+                            let m = &mut self.mem[r];
+                            m.apply_affinity(c.affinity, enc);
+                            if m.flags & mf::NULL == 0 {
+                                let ok = match c.e_ctype {
+                                    2 => m.flags & mf::BLOB != 0,
+                                    3 | 4 => m.flags & mf::INT != 0,
+                                    6 => m.flags & mf::STR != 0,
+                                    5 => {
+                                        if m.flags & mf::INT != 0 {
+                                            if (-140_737_488_355_328..=140_737_488_355_327)
+                                                .contains(&m.i)
+                                            {
+                                                m.flags = (m.flags & !mf::INT) | mf::INT_REAL;
+                                            } else {
+                                                m.r = m.i as f64;
+                                                m.flags = (m.flags & !mf::INT) | mf::REAL;
+                                            }
+                                            true
+                                        } else {
+                                            m.flags & (mf::REAL | mf::INT_REAL) != 0
+                                        }
+                                    }
+                                    _ => true,
+                                };
+                                if !ok {
+                                    bad = Some((r, i));
+                                    break;
+                                }
+                            }
+                            r += 1;
+                            i += 1;
+                        }
+                        if let Some((r, i)) = bad {
+                            const TYPES: [&str; 5] = ["INT", "REAL", "TEXT", "BLOB", "NULL"];
+                            let tn = TYPES[(self.mem[r].value_type() - 1) as usize];
+                            let c = &t.cols[i];
+                            let msg = format!(
+                                "cannot store {} value in {} column {}.{}",
+                                tn,
+                                String::from_utf8_lossy(
+                                    crate::sql::schema::STD_TYPE[usize::from(c.e_ctype) - 1]
+                                ),
+                                t.name,
+                                String::from_utf8_lossy(&c.name)
+                            );
+                            self.set_error(msg);
+                            break 'run Abort::Error(ErrorCode::CONSTRAINT_DATATYPE);
+                        }
+                    }
+                    op::I_FIND_KEY => {
+                        // sqlite3VdbeFindIndexKey for PRAGMA integrity_check:
+                        // an index without expressions or virtual columns is
+                        // not searched, so the key is missing.  (The search
+                        // of an index on expressions comes later.)
+                        next = to_p2;
                     }
                     op::NOOP | op::EXPLAIN | op::ABORTABLE | op::CURSOR_HINT => {}
                     _ => {

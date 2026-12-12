@@ -300,7 +300,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 // sqlite3FinishCoding
                 // (sqlite3FinishCoding makes the program if nothing has yet,
                 // unless a schema is being read.)
-                if self.p.code_select && !self.p.init_busy() {
+                if self.p.code_select {
                     self.p.finish_coding();
                 } else if self.p.n_err == 0 && self.p.nested == 0 {
                     self.p.done = true;

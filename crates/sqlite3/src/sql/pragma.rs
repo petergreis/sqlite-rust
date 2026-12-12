@@ -1559,6 +1559,7 @@ fn integrity_check(
                         P4::Index(std::sync::Arc::new(crate::vdbe::program::SchemaObject {
                             name: String::from_utf8_lossy(&x.name).into_owned(),
                             has_rowid: t.has_rowid(),
+                            cols: Vec::new(),
                         })),
                     );
                     let msg = format!(

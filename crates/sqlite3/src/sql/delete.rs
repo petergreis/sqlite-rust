@@ -519,6 +519,7 @@ pub fn generate_row_delete(
             p.vdbe().append_p4(P4::Table(Arc::new(SchemaObject {
                 name: String::from_utf8_lossy(&tab.name).into_owned(),
                 has_rowid: tab.has_rowid(),
+                cols: Vec::new(),
             })));
         }
         if e_mode != ONEPASS_OFF {
@@ -595,6 +596,7 @@ pub fn generate_row_index_delete(
             P4::Index(Arc::new(SchemaObject {
                 name: String::from_utf8_lossy(&ix.name).into_owned(),
                 has_rowid: tab.has_rowid(),
+                cols: Vec::new(),
             })),
         );
         p.vdbe().change_p5(if ix.uniq_not_null {

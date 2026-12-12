@@ -203,6 +203,8 @@ pub struct Parse<'a> {
     /// Set when the code generator meets something it cannot code yet (a
     /// FROM clause: the query planner is step 6): what it was.
     pub unsupported: Option<&'static str>,
+    /// `colNamesSet`: the result columns' names are set.
+    pub col_names_set: bool,
 }
 
 /// The part of the parse context a nested parse starts afresh and gives
@@ -339,6 +341,7 @@ impl<'a> Parse<'a> {
             agg_infos: Vec::new(),
             code_select: false,
             explain_always: false,
+            col_names_set: false,
             subq_columns: Vec::new(),
             subq_subrtns: Vec::new(),
             unsupported: None,

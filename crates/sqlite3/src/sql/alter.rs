@@ -53,6 +53,7 @@ fn is_alterable_table(p: &mut Parse, tab: &Table) -> bool {
 /// `renameTestSchema`: code a check that the schemas of `z_db` and (unless
 /// `b_temp`) TEMP still parse.
 fn rename_test_schema(p: &mut Parse, z_db: &[u8], b_temp: bool, z_when: &str, b_no_dqs: bool) {
+    p.col_names_set = true;
     nested_parse(
         p,
         "SELECT 1 FROM \"%w\".sqlite_master WHERE name NOT LIKE 'sqliteX_%%' ESCAPE 'X' AND sql NOT LIKE 'create virtual%%' AND sqlite_rename_test(%Q, sql, type, name, %d, %Q, %d)=NULL ",
@@ -383,6 +384,7 @@ pub fn finish_add_column(p: &mut Parse, col_def: &Token) {
         || (col.not_null != 0 && col.col_flags & colflag::GENERATED != 0)
         || tab.tab_flags & tf::STRICT != 0
     {
+        p.col_names_set = true;
         // (The check reads the eponymous virtual table
         // pragma_quick_check, which comes with Phase 8.)
         p.not_yet("ALTER TABLE ADD COLUMN checked by pragma_quick_check");

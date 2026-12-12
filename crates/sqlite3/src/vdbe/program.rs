@@ -109,6 +109,21 @@ pub struct SchemaObject {
     pub name: String,
     /// `HasRowid(pTab)` (tables).
     pub has_rowid: bool,
+    /// The columns, for `OP_TypeCheck` (`pTab->aCol`): empty elsewhere.
+    pub cols: Vec<SchemaColumn>,
+}
+
+/// What `OP_TypeCheck` reads of a column of a STRICT table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaColumn {
+    /// `zCnName`
+    pub name: Vec<u8>,
+    /// `affinity`
+    pub affinity: u8,
+    /// `eCType`: `COLTYPE_*`.
+    pub e_ctype: u8,
+    /// `colFlags`
+    pub col_flags: u16,
 }
 
 /// A trigger program (`SubProgram`), run by `OP_Program`.

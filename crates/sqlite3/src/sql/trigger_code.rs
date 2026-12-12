@@ -616,8 +616,7 @@ fn code_returning_trigger(p: &mut Parse, tab: &Table, reg_in: i32) {
     let Some(ret) = p.ret.as_deref() else { return };
     let ret_list = ret.list.clone();
     let op = ret.op;
-    // The column names (C's sqlite3GenerateColumnNames, which the port
-    // does not do yet) come from a SELECT prepared for the purpose; its
+    // The column names come from a SELECT prepared for the purpose; its
     // FROM term takes a cursor number.
     let mut from = SrcList {
         a: vec![SrcItem {
@@ -638,6 +637,9 @@ fn code_returning_trigger(p: &mut Parse, tab: &Table, reg_in: i32) {
         ..Default::default()
     };
     super::select_prep::select_prep(p, &mut sel, &mut Vec::new());
+    if p.n_err == 0 {
+        super::select_prep::generate_column_names(p, &sel);
+    }
     drop(sel);
     let mut new = expand_returning(p, &ret_list, tab);
     if p.n_err > 0 {

@@ -254,6 +254,10 @@ pub mod flags {
     pub const REC_TRIGGERS: u64 = 0x0000_2000;
     pub const ENABLE_TRIGGER: u64 = 0x0004_0000;
     pub const IGNORE_CHECKS: u64 = 0x0000_0200;
+    pub const NO_CKPT_ON_CLOSE: u64 = 0x0000_0800;
+    pub const ATTACH_CREATE: u64 = 0x0010 << 32;
+    pub const ATTACH_WRITE: u64 = 0x0020 << 32;
+    pub const COMMENTS: u64 = 0x0040 << 32;
 }
 
 /// A database connection (the part of C's `sqlite3` ported so far).

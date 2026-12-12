@@ -100,10 +100,12 @@ pub fn parse_op(f: &[&str], enc: Encoding, subs: &HashMap<i32, Arc<SubProgram>>)
         "table" => P4::Table(Arc::new(SchemaObject {
             name: f[7].into(),
             has_rowid: f[8] == "1",
+            cols: Vec::new(),
         })),
         "index" => P4::Index(Arc::new(SchemaObject {
             name: f[7].into(),
             has_rowid: true,
+            cols: Vec::new(),
         })),
         "sig" => P4::SubrtnSig(Box::new(SubrtnSig {
             sel_id: n(7),

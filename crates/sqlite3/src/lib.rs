@@ -41,6 +41,7 @@ pub mod hash;
 pub mod log;
 pub mod malloc;
 pub mod mutex;
+pub mod open;
 pub mod os;
 pub mod pager;
 pub mod parse;
