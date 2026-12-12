@@ -417,7 +417,7 @@ fn detach_func(
     if db.dbs[i]
         .bt
         .as_ref()
-        .is_some_and(|b| b.txn_state() != crate::btree::trans::NONE)
+        .is_some_and(|b| b.txn_state() != crate::btree::trans::NONE || b.n_backup != 0)
     {
         return err(format!("database {} is locked", bstr(&z_name)));
     }

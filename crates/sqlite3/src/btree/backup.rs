@@ -274,3 +274,17 @@ impl Btree {
         }
     }
 }
+
+/// `backupUpdate`'s copying, deferred: write the source pages that changed
+/// after they were copied (`updates`) into `dest`.  `src_last_page` is the
+/// source's size in pages.
+pub fn backup_apply_updates(
+    dest: &mut Btree,
+    updates: &[(Pgno, Vec<u8>)],
+    src_last_page: Pgno,
+) -> Result<()> {
+    for (pgno, data) in updates {
+        backup_one_page(dest, *pgno, data, src_last_page, true)?;
+    }
+    Ok(())
+}

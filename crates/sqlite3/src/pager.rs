@@ -21,8 +21,10 @@
 //! * Results are `Result<_, ErrorCode>` instead of `int` codes.
 //! * The busy handler and the page re-initialiser are closures.
 //! * Not ported: memory-mapped I/O (`getPageMMap`), the atomic-write and
-//!   batch-atomic-write optimizations (off in default builds), and
-//!   `sqlite3_backup` hooks, which come with `backup.c`.
+//!   batch-atomic-write optimizations (off in default builds).
+//! * The `sqlite3_backup` objects reading the pager are [`BackupLink`]s:
+//!   a page written while a backup runs is queued for it
+//!   (`sqlite3BackupUpdate`), to be copied at its next step.
 
 use std::sync::Arc;
 
@@ -271,8 +273,26 @@ pub type Reiniter<E> = Box<dyn FnMut(&mut Page<E>) + Send>;
 /// The busy handler: return true to retry.
 pub type BusyHandler = Box<dyn FnMut() -> bool + Send>;
 
+/// What a running backup shares with the pager it reads
+/// (`sqlite3_backup`'s `iNext` and the page updates it has yet to copy).
+#[derive(Debug, Default)]
+pub struct BackupProgress {
+    /// `iNext`: the next page the backup copies (pages before it are
+    /// copied: a change to them is queued in `updates`).
+    pub i_next: Pgno,
+    /// `isFatalError(p->rc)`: the backup failed; no more updates.
+    pub fatal: bool,
+    /// Pages written since they were copied, with their new contents.
+    pub updates: Vec<(Pgno, Vec<u8>)>,
+}
+
+/// A backup reading a pager (an entry of C's `pBackup` list).
+pub type BackupLink = Arc<std::sync::Mutex<BackupProgress>>;
+
 /// A pager (`Pager`).
 pub struct Pager<E: Default + Send + 'static = ()> {
+    /// `pBackup`: the backups reading this pager.
+    backups: Vec<BackupLink>,
     vfs: Arc<dyn Vfs>,
     exclusive_mode: bool,
     journal_mode: u8,
@@ -650,7 +670,39 @@ impl<E: Default + Send + 'static> Pager<E> {
     /// `pager_reset`
     fn reset(&mut self) {
         self.data_version = self.data_version.wrapping_add(1);
+        self.backup_restart();
         self.pcache.clear();
+    }
+
+    /// `sqlite3BackupRestart`: the backups reading this pager start again.
+    fn backup_restart(&mut self) {
+        for b in &self.backups {
+            let mut b = b.lock().unwrap_or_else(|e| e.into_inner());
+            b.i_next = 1;
+            b.updates.clear();
+        }
+    }
+
+    /// `sqlite3BackupUpdate`: page `pgno` changed to `data`; a backup that
+    /// already copied it gets the new contents.
+    fn backup_update(&mut self, pgno: Pgno, data: &[u8]) {
+        for b in &self.backups {
+            let mut b = b.lock().unwrap_or_else(|e| e.into_inner());
+            if !b.fatal && pgno < b.i_next {
+                b.updates.retain(|(p, _)| *p != pgno);
+                b.updates.push((pgno, data.to_vec()));
+            }
+        }
+    }
+
+    /// `attachBackupObject`: a backup reads this pager from now on.
+    pub fn attach_backup(&mut self, link: BackupLink) {
+        self.backups.insert(0, link);
+    }
+
+    /// Detach backup `link` (`sqlite3_backup_finish`).
+    pub fn detach_backup(&mut self, link: &BackupLink) {
+        self.backups.retain(|b| !Arc::ptr_eq(b, link));
     }
 
     /// `sqlite3PagerDataVersion`
@@ -896,6 +948,7 @@ impl<E: Default + Send + 'static> Pager<E> {
             {
                 let ofst = i64::from(pgno - 1) * self.page_size;
                 self.fd().write(&data[..ps], ofst)?;
+                self.backup_update(pgno, &data[..ps]);
                 if pgno > self.db_file_size {
                     self.db_file_size = pgno;
                 }
@@ -1159,6 +1212,9 @@ impl<E: Default + Send + 'static> Pager<E> {
                 self.unref(p);
             }
         }
+        // (A WAL rollback cannot copy the old pages to the backups: they
+        // start again.)
+        self.backup_restart();
         rc
     }
 
@@ -1218,7 +1274,15 @@ impl<E: Default + Send + 'static> Pager<E> {
             n_truncate,
             is_commit,
             wsf,
-        )
+        )?;
+        if !self.backups.is_empty() {
+            for &p in &list {
+                let pg = self.pcache.page(p);
+                let (pgno, data) = (pg.pgno(), pg.data[..ps].to_vec());
+                self.backup_update(pgno, &data);
+            }
+        }
+        Ok(())
     }
 
     /// `pagerBeginReadTransaction`
@@ -1703,6 +1767,10 @@ impl<E: Default + Send + 'static> Pager<E> {
                     self.db_file_size = pgno;
                 }
                 self.stat[PAGER_STAT_WRITE] = self.stat[PAGER_STAT_WRITE].wrapping_add(1);
+                if !self.backups.is_empty() {
+                    let data = self.pcache.page(p).data[..ps].to_vec();
+                    self.backup_update(pgno, &data);
+                }
             }
         }
         Ok(())
@@ -1898,6 +1966,7 @@ impl<E: Default + Send + 'static> Pager<E> {
             journal_hdr: 0,
             savepoints: Vec::new(),
             data_version: 0,
+            backups: Vec::new(),
             db_file_vers: [0; 16],
             n_extra: 0,
             n_reserve: 0,
@@ -2596,6 +2665,9 @@ impl<E: Default + Send + 'static> Pager<E> {
 
     fn commit_phase_one_inner(&mut self, z_super: Option<&[u8]>, no_sync: bool) -> Result<()> {
         if !self.flush_on_commit(true) {
+            // (Nothing to write, or an in-memory database: a backup in
+            // progress starts again.)
+            self.backup_restart();
             return Ok(());
         }
         if self.use_wal() {

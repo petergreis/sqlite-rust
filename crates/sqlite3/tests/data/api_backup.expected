@@ -1,0 +1,59 @@
+> PRAGMA page_size=1024; CREATE TABLE t(x); WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<200) INSERT INTO t SELECT randomblob(300) FROM c; CREATE INDEX tx ON t(x)
+> CREATE TABLE junk(y); INSERT INTO junk VALUES(1)
+init ok
+step 5 -> 0 rem=289 pc=294
+step 5 -> 0 rem=284 pc=294
+> UPDATE t SET x=zeroblob(10) WHERE rowid<=3
+step 10 -> 0 rem=274 pc=294
+step -1 -> 101 rem=0 pc=294
+finish 0 not an error
+> SELECT count(*), sum(length(x)) FROM t; PRAGMA integrity_check; PRAGMA page_size
+200|59130
+ok
+1024
+step 10 -> 0 rem=284 pc=294
+> DELETE FROM t WHERE rowid>150
+step 10 -> 0 rem=284 pc=294
+step -1 -> 101 rem=0 pc=294
+finish 0
+> SELECT count(*) FROM t; PRAGMA integrity_check
+150
+ok
+init NULL unknown database nosuch
+init NULL unknown database nosuch
+> BEGIN; SELECT count(*) FROM t
+150
+init NULL destination database is in use
+> COMMIT
+> BEGIN; INSERT INTO t VALUES(1)
+step 5 -> 5 rem=0 pc=0
+> COMMIT
+step -1 -> 101 rem=0 pc=294
+finish 0
+> PRAGMA page_size=4096; PRAGMA journal_mode=WAL; CREATE TABLE q(z)
+wal
+step -1 -> 8 rem=0 pc=0
+finish 8 not an error
+step -1 -> 101 rem=0 pc=294
+finish 0
+> SELECT count(*) FROM t; PRAGMA page_size
+151
+1024
+> CREATE TEMP TABLE tt(a); INSERT INTO tt VALUES(42)
+step -1 -> 101 rem=0 pc=2
+finish 0
+> SELECT * FROM tt
+42
+> PRAGMA page_size=8192; CREATE TABLE z(a); INSERT INTO z VALUES(randomblob(9000))
+step -1 -> 101 rem=0 pc=294
+finish 0
+> SELECT count(*) FROM t; PRAGMA integrity_check; PRAGMA page_size
+151
+ok
+1024
+> ATTACH 'att.db' AS a; CREATE TABLE a.k(v); INSERT INTO a.k VALUES(1)
+step 1 -> 8 rem=0 pc=0
+> DETACH a
+ERR 1 database a is locked
+finish 8
+> DETACH a

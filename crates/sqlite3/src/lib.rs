@@ -33,6 +33,7 @@
 
 #![warn(missing_debug_implementations)]
 
+pub mod backup;
 pub mod bitvec;
 pub mod btree;
 pub mod connection;

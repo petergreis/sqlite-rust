@@ -131,7 +131,7 @@ Totals at the end of Phase 2: 136 test functions, all passing.
 | `pcache.c`, `pcache1.c`, `pcache.h` | 936 + 1287 | `pcache.rs` | ✅ | One `PageCache<E>`: pages live in an arena and are reached through `PageId` handles; `E` is the per-page extra data (the b-tree's `MemPage`).  Same LRU replacement, `n90pct`/`mxPinned` limits, bulk first allocation, dirty-list order, spill choice and `cache_size`/`spill_size` arithmetic as the default C configuration.  C's `xStress` callback is split into `stress_candidate()` + `fetch_after_stress()` so the pager spills without a callback into its own owner. |
 | `pager.c`, `pager.h` | 7910 + 267 | `pager.rs` | ✅ | All states and journal modes (DELETE, PERSIST, TRUNCATE, MEMORY, OFF, WAL), exclusive locking mode, journal headers/records/checksums byte for byte, sync order, hot-journal detection and rollback, super-journal records and deletion, savepoints with sub-journals, large-sector writes, cache spill, truncation, `movepage`, the change counter. |
 | `wal.c`, `wal.h` | 4789 + 164 | `wal.rs` | ✅ | WAL file format and checksums, the wal-index (headers, checkpoint info, read marks, hash tables) laid out exactly as C in the shared `-shm` mapping, recovery, the read/write/checkpoint lock protocol, all four checkpoint modes, WAL restart and size limit, heap-memory mode, the read-only "unreliable shm" mode. |
-| `backup.c` | 796 | `btree/backup.rs` | 🟡 | The page copying (`backup_step`, `sqlite3BtreeCopyFile`) for VACUUM; the `sqlite3_backup_*` API and the pager's backup hooks come later in Phase 7. |
+| `backup.c` | 796 | `btree/backup.rs`, `backup.rs` | ✅ | The page copying (`backup_step`, `sqlite3BtreeCopyFile`) for VACUUM, and the `sqlite3_backup_*` API with the pager's backup hooks (Phase 7). |
 
 How this phase is checked:
 
@@ -1448,6 +1448,17 @@ Steps:
    through a thread-local set while the connection's statements run or
    their columns are read.  `tests/api_conn.rs` gives the same output as
    `tools/golden/api_conn.c`.
+   Then the online backup API (`src/backup.rs`: `Backup::init`, `step`,
+   `finish`, `remaining`, `pagecount`), on the copying engine VACUUM
+   already used.  The source pager keeps the running backups
+   (`pBackup`): a page the source connection writes after it was copied
+   is queued and copied at the next step (C copies it at once, which
+   the destination, locked by the backup's write transaction, cannot
+   tell apart), and a change through another connection, a WAL
+   rollback, or a commit with nothing to write restarts the backup, as
+   in C.  DETACH refuses a database being backed up.
+   `tests/api_backup.rs` gives the same output as
+   `tools/golden/api_backup.c`.
    The last pragmas: `database_list`, `table_list` (with C's way of
    filling in view column counts, which stops at the first view that
    cannot be), `collation_list`, `function_list` (C's registry order is

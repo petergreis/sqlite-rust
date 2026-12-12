@@ -35,7 +35,7 @@
 
 use std::fmt;
 
-mod backup;
+pub mod backup;
 mod balance;
 mod check;
 mod write;
