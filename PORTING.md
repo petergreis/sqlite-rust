@@ -869,6 +869,18 @@ statements see the tables earlier ones made), run in order.  The steps:
    compares with the BINARY pointer, so a column named `COLLATE BINARY`
    in the schema is checked too (`Index::coll_dflt` says which were not
    named).
+   8h ✅ (ALTER TABLE): `sql/alter.rs`, the code generators of `alter.c`
+   (RENAME TO, ADD COLUMN, RENAME COLUMN, DROP COLUMN, DROP CONSTRAINT,
+   ALTER COLUMN DROP/SET NOT NULL, ADD CHECK).  They write nested UPDATEs
+   of `sqlite_schema` that call the internal functions
+   `sqlite_rename_table()` and the rest; those run with the program and
+   come with the SQL functions in Phase 7, along with the authorizer
+   checks.  ADD COLUMN on a STRICT table, or of a column with a CHECK or
+   a NOT NULL generated column, checks the table with the eponymous
+   virtual table `pragma_quick_check`, so it waits for Phase 8, as do
+   virtual tables' `xRename`.  As in C, the quote flag passed to
+   `sqlite_rename_column()` is `sqlite3Isquote()`'s character-class bit,
+   0x80.
 
 | C source | Rust | Status | Notes |
 |---|---|---|---|
@@ -882,6 +894,7 @@ statements see the tables earlier ones made), run in order.  The steps:
 | `window.c` (the tree builders) | `sql/window.rs` | ✅ | `sqlite3WindowAlloc`, `WindowAssemble`, `WindowChain`, `WindowAttach`, `windowFind`, `WindowOffsetExpr`. |
 | `window.c` (the rewrite and the code) | `sql/window_code.rs` | 8a ✅ | See step 8 above. |
 | `build.c` (transactions and savepoints) | `sql/trans.rs` | 8b ✅ | See step 8 above.  The authorizer comes with Phase 7. |
+| `alter.c` (code generation) | `sql/alter.rs` | 8h | The SQL functions (`renameColumnFunc` and the rest, with the rename-token map) come with Phase 7.  See step 8 above. |
 | `pragma.c`, `pragma.h` | `sql/pragma.rs`, `sql/pragma_tab.rs` | 8f, 8g (most) | See step 8 above. |
 | `analyze.c` (ANALYZE's code) | `sql/analyze_code.rs` | 8e ✅ | See step 8 above. |
 | `trigger.c` (CREATE TRIGGER's code), `attach.c` (`codeAttach`), `vacuum.c` (`sqlite3Vacuum`), `build.c` (`sqlite3Reindex`) | `sql/trigger.rs`, `sql/attach.rs`, `sql/vacuum.rs`, `sql/build.rs` | 8d ✅ | See step 8 above. |
@@ -1073,6 +1086,16 @@ Checks for step 8:
   could not be yet: `bAscKeyBug` is only set on indexes C fills again
   with REINDEX (caught after 8d), and `DBFLAG_PreferBuiltin` only matters
   once applications can define functions (Phase 7).
+* After 8h: 21,233 statements compared (17,029 programs, 4,204
+  errors), all matching: the corpus's ALTER TABLE statements (182 of 184;
+  two check with `pragma_quick_check`) and 145 more statements in
+  `code_extra.sql`, which give each ALTER a table of its own, since the
+  golden run executes them.  Still skipped: PRAGMA 7, CREATE VIRTUAL
+  TABLE 256, ADD COLUMN checked by `pragma_quick_check` 5.  Planted bugs
+  for 8h: 26; 25 caught (two once `code_extra.sql` gained a table named
+  `sqlitefoo` and a DROP COLUMN that leaves only virtual columns).  One
+  cannot be: the order of the view and system-table checks of
+  `alterFindTable`, since no view is named `sqlite_...`.
 * After 8g: 20,908 statements compared (16,807 programs, 4,101
   errors), all matching: the 83 integrity checks of the corpus too, and
   41 more statements in `code_extra.sql` (which must come before its

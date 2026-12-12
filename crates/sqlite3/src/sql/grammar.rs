@@ -265,7 +265,6 @@ fn th_returning(p: &Parse, tv: &mut TreeView) {
 /// rule that starts it, for the ones whose actions run as they parse).
 fn unported_command(rule: u16) -> Option<&'static str> {
     Some(match rule {
-        292 | 293 | 295..=301 => "ALTER TABLE",
         302..=308 => "CREATE VIRTUAL TABLE",
         _ => return None,
     })
@@ -356,9 +355,58 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 }
                 Minor::None
             }
-            293 /* cmd ::= alter_add carglist */
-            | 295..=299 /* ALTER TABLE DROP/RENAME/ALTER COLUMN, DROP CONSTRAINT */
-            | 302..=308 /* CREATE VIRTUAL TABLE */ => {
+            293 /* cmd ::= alter_add carglist */ => {
+                if self.p.code_select {
+                    let mut y = r[0].minor.tok();
+                    let last = self.p.s_last_token;
+                    y.n = last.z.unwrap_or(0) - y.z.unwrap_or(0) + last.n;
+                    super::alter::finish_add_column(self.p, &y);
+                }
+                Minor::None
+            }
+            295 /* cmd ::= ALTER TABLE fullname DROP kwcolumn_opt nm */ => {
+                if let Some(s) = r[2].minor.src() {
+                    if self.p.code_select {
+                        super::alter::drop_column(self.p, &s, &r[5].minor.tok());
+                    }
+                }
+                Minor::None
+            }
+            296 /* cmd ::= ALTER TABLE fullname RENAME kwcolumn_opt nm TO nm */ => {
+                if let Some(s) = r[2].minor.src() {
+                    if self.p.code_select {
+                        let (y, z) = (r[5].minor.tok(), r[7].minor.tok());
+                        super::alter::rename_column(self.p, &s, &y, &z);
+                    }
+                }
+                Minor::None
+            }
+            297 /* cmd ::= ALTER TABLE fullname DROP CONSTRAINT nm */ => {
+                if let Some(s) = r[2].minor.src() {
+                    if self.p.code_select {
+                        super::alter::drop_constraint(self.p, &s, Some(&r[5].minor.tok()), None);
+                    }
+                }
+                Minor::None
+            }
+            298 /* cmd ::= ALTER TABLE fullname ALTER kwcolumn_opt nm DROP NOT NULL */ => {
+                if let Some(s) = r[2].minor.src() {
+                    if self.p.code_select {
+                        super::alter::drop_constraint(self.p, &s, None, Some(&r[5].minor.tok()));
+                    }
+                }
+                Minor::None
+            }
+            299 /* cmd ::= ALTER TABLE fullname ALTER kwcolumn_opt nm SET NOT NULL onconf */ => {
+                if let Some(s) = r[2].minor.src() {
+                    if self.p.code_select {
+                        let (y, z) = (r[5].minor.tok(), r[7].minor.tok());
+                        super::alter::set_not_null(self.p, &s, &y, &z);
+                    }
+                }
+                Minor::None
+            }
+            302..=308 /* CREATE VIRTUAL TABLE */ => {
                 // Code generation and the schema: not ported yet.
                 Minor::None
             }
@@ -1610,13 +1658,21 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             292 /* cmd ::= ALTER TABLE fullname RENAME TO nm */ => {
                 let s = r[2].minor.src();
                 self.dump(rule, |_, tv| th_src(tv, s.as_deref()));
+                if let (Some(s), true) = (s, self.p.code_select) {
+                    super::alter::rename_table(self.p, &s, &r[5].minor.tok());
+                }
                 Minor::None
             }
             294 /* alter_add ::= ALTER TABLE fullname ADD kwcolumn_opt nm typetoken */ => {
                 let s = r[2].minor.src();
                 self.dump(rule, |_, tv| th_src(tv, s.as_deref()));
                 self.disable_lookaside();
-                Minor::Tok(r[5].minor.tok())
+                let y = r[5].minor.tok();
+                if let (Some(s), true) = (s, self.p.code_select) {
+                    super::alter::begin_add_column(self.p, &s);
+                    build::add_column(self.p, y, r[6].minor.tok());
+                }
+                Minor::Tok(y)
             }
             300 /* cmd ::= ALTER TABLE fullname ADD CONSTRAINT nm CHECK LP expr RP onconf */ => {
                 let (s, e) = (r[2].minor.src(), r[8].minor.expr());
@@ -1624,6 +1680,11 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_src(tv, s.as_deref());
                     th_expr(tv, e.as_deref());
                 });
+                if let (Some(s), true) = (s, self.p.code_select) {
+                    let (y, z, a, b) = (r[4].minor.tok(), r[5].minor.tok(), r[7].minor.tok(), r[9].minor.tok());
+                    let (az, bz) = (a.z.unwrap_or(0), b.z.unwrap_or(0));
+                    super::alter::add_constraint(self.p, &s, &y, Some(&z), (az + 1, bz - az - 1), e);
+                }
                 Minor::None
             }
             301 /* cmd ::= ALTER TABLE fullname ADD CHECK LP expr RP onconf */ => {
@@ -1632,6 +1693,11 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_src(tv, s.as_deref());
                     th_expr(tv, e.as_deref());
                 });
+                if let (Some(s), true) = (s, self.p.code_select) {
+                    let (y, a, b) = (r[4].minor.tok(), r[5].minor.tok(), r[7].minor.tok());
+                    let (az, bz) = (a.z.unwrap_or(0), b.z.unwrap_or(0));
+                    super::alter::add_constraint(self.p, &s, &y, None, (az + 1, bz - az - 1), e);
+                }
                 Minor::None
             }
             309 /* with ::= WITH wqlist */ => {

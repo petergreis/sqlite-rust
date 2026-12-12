@@ -8,6 +8,7 @@
 //! [`parse::Parse::tree_trace`] and drop them.
 
 pub mod agg;
+pub mod alter;
 pub mod analyze;
 pub mod analyze_code;
 pub mod ast;
