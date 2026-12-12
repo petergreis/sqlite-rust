@@ -1432,6 +1432,22 @@ Steps:
    `sqlite3MultiValuesEnd` and `sqlite3Insert`'s use of the co-routine's
    registers are ported now, and `code.txt` was regenerated from a build
    without that patch (still 0 mismatches).
+   Then the rest of `main.c`'s connection API (`open.rs`,
+   `dbconfig.rs`): URI file names (`sqlite3ParseUri`, for
+   `sqlite3_open_v2` with `SQLITE_OPEN_URI` and for ATTACH: `%XX`
+   escapes, `%00`, the authority, `mode=`, `cache=`, `vfs=` and the
+   parameters kept for `sqlite3_uri_parameter`), `open_v2` with a VFS
+   name, `sqlite3_db_config` (every on/off option, `MAINDBNAME`,
+   `FP_DIGITS`, `LOOKASIDE` accepted and ignored: there is no lookaside
+   allocator; `ENABLE_COMMENTS` is now honoured by the tokenizer),
+   `sqlite3_limit` (with `SQLITE_MIN_LENGTH`), `table_column_metadata`,
+   `db_filename`, `db_readonly`, `db_name`, `txn_state`,
+   `db_cacheflush`, `db_release_memory`, `changes`, `total_changes`,
+   `last_insert_rowid` and `get_autocommit`.  A `Mem` has no
+   connection, so `SQLITE_DBCONFIG_FP_DIGITS` reaches value conversions
+   through a thread-local set while the connection's statements run or
+   their columns are read.  `tests/api_conn.rs` gives the same output as
+   `tools/golden/api_conn.c`.
    The last pragmas: `database_list`, `table_list` (with C's way of
    filling in view column counts, which stops at the first view that
    cannot be), `collation_list`, `function_list` (C's registry order is

@@ -398,6 +398,9 @@ pub struct Connection {
     /// VALUES as a compound SELECT, as `tools/golden/tree_patch.py` makes
     /// C do (`sqlite3MultiValues` never makes a co-routine).
     pub multi_values_compound: bool,
+    /// `nFpDigit`: the significant digits of a REAL turned into text
+    /// (`SQLITE_DBCONFIG_FP_DIGITS`).
+    pub n_fp_digit: u8,
     /// `xAuth`
     pub auth_cb: Option<crate::hooks::Hook<crate::sql::auth::AuthFn>>,
     /// `xProfile`
@@ -490,6 +493,7 @@ impl Connection {
                 | flags::ENABLE_VIEW
                 | flags::DQS_DDL
                 | flags::DQS_DML
+                | flags::COMMENTS
                 | flags::AUTO_INDEX,
             interrupt: InterruptHandle::default(),
             n_change: 0,
@@ -521,6 +525,7 @@ impl Connection {
             trace_cb: None,
             profile_cb: None,
             auth_cb: None,
+            n_fp_digit: 17,
             multi_values_compound: false,
             open_flags: 0x06,
         };
@@ -544,7 +549,14 @@ impl Connection {
             } else {
                 DEFAULT_LIMITS[i]
             };
-            self.limits[i] = n.min(hard);
+            // (SQLITE_MIN_LENGTH: no value limit below 30 bytes.)
+            self.limits[i] = if n > hard {
+                hard
+            } else if i == limit::LENGTH && n < 30 {
+                30
+            } else {
+                n
+            };
         }
         old
     }

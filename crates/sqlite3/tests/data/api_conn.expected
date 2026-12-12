@@ -1,0 +1,76 @@
+open plain.db 6 -> 0 not an error file=[plain.db] ro=0 p=-
+open file:u1.db?p=1&mode=rwc 46 -> 0 not an error file=[u1.db] ro=0 p=1
+open file:u1.db 6 -> 0 not an error file=[file:u1.db] ro=0 p=-
+open file:u1.db?mode=ro 42 -> 0 not an error file=[u1.db] ro=1 p=-
+open file:u1.db?mode=rwc 41 -> 3 access mode not allowed: rwc
+open file:u1.db?mode=xyz 46 -> 1 no such access mode: xyz
+open file:u1.db?cache=weird 46 -> 1 no such cache mode: weird
+open file://otherhost/u1.db 46 -> 1 invalid uri authority: otherhost
+open file://localhost/tmp/ap/u2.db?p=%41%42 46 -> 0 not an error file=[u2.db] ro=0 p=AB
+open file:u%31.db?p&q=2 46 -> 0 not an error file=[u1.db] ro=0 p=
+open file:u1.db?vfs=nosuch 46 -> 1 no such vfs: nosuch
+open file:mem1?mode=memory 46 -> 0 not an error file=[] ro=0 p=-
+open file:u1.db#frag?p=9 46 -> 0 not an error file=[u1.db] ro=0 p=-
+open file:u1.db?=x&p=7 46 -> 0 not an error file=[u1.db] ro=0 p=7
+fkey 0 0
+fkey on 1
+> PRAGMA foreign_keys
+1
+trigger 0
+> CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT NOT NULL COLLATE nocase, c); CREATE TABLE l(x); CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO l VALUES(1); END; INSERT INTO t(b) VALUES('x'); SELECT count(*) FROM l
+0
+> CREATE VIEW vv AS SELECT 1; SELECT * FROM vv
+ERR 1 access to view "vv" prohibited
+> SELECT "nosuchcol"
+ERR 1 no such column: "nosuchcol" - should this be a string literal in single-quotes?
+> SELECT "nosuchcol"
+nosuchcol
+> PRAGMA writable_schema=ON; UPDATE sqlite_schema SET sql=sql
+ERR 1 table sqlite_master may not be modified
+> SELECT 1 -- c
+ERR 1 unrecognized token: "-- c"
+bad 1
+fp 6
+> SELECT 1.0/3, CAST(2.0/3 AS TEXT)
+0.333333|0.666667
+fp 6
+> SELECT 1.0/3
+0.33333333333333332
+> PRAGMA database_list
+0|xyz|
+> SELECT count(*) FROM xyz.t
+1
+limit 1000000000 30 2000 -1 10
+> SELECT length(randomblob(40))
+ERR 18 string or blob too big
+> CREATE TABLE w(a,b,c,d,e,f)
+ERR 1 too many columns on w
+> PRAGMA main.user_version
+0
+meta a 0 INTEGER BINARY 0 1 1 
+meta b 0 TEXT nocase 1 0 0 
+meta c 0 NULL BINARY 0 0 0 
+meta rowid 0 INTEGER BINARY 0 1 1 
+meta zz 1 NULL NULL 0 0 0 no such table column: t.zz
+meta NULL 0 INTEGER BINARY 0 1 0 
+meta temp 1 no such table column: t.a
+meta l.rowid 0 INTEGER BINARY 1
+> INSERT INTO t(b) VALUES('p'),('q')
+changes 2 5 3 ac=1
+> SELECT last_insert_rowid()
+77
+> BEGIN
+ac=0 txn=0 0
+> INSERT INTO l VALUES(5)
+txn=2 2 -1 flush=0
+> COMMIT
+name xyz temp NULL ro=-1 -1
+> ATTACH 'file:u3.db?mode=ro' AS a3
+ERR 14 unable to open database: file:u3.db?mode=ro
+> ATTACH 'file:u1.db?mode=ro' AS a1
+> CREATE TABLE a1.z(y)
+ERR 8 attempt to write a readonly database
+> ATTACH 'file:x?mode=bad' AS a4
+ERR 1 no such access mode: bad
+> ATTACH 'file:u1.db?vfs=nosuch' AS a5
+ERR 1 no such vfs: nosuch

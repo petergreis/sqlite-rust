@@ -335,8 +335,10 @@ fn attach_func(
             return Err(err(format!("database {} is already in use", bstr(&z_name))));
         }
     }
-    // (URI file names come with sqlite3ParseUri.)
     let mut flags = db.open_flags;
+    let vfs_name = db.vfs.name().to_string();
+    let (pvfs, name) = crate::open::parse_uri(Some(&vfs_name), &z_file, &mut flags)
+        .map_err(|(_, m)| (ErrorCode::ERROR, m.into_bytes()))?;
     if db.flags & crate::connection::flags::ATTACH_WRITE == 0 {
         flags &= !(0x04 | 0x02);
         flags |= 0x01;
@@ -349,14 +351,7 @@ fn attach_func(
     d.safety_level = 3;
     db.dbs.push(d);
     let cfg = crate::open::db_config(db, i_db);
-    let name = crate::os::FileName::new(z_file.clone());
-    let r = crate::btree::Btree::open(
-        db.vfs.clone(),
-        Some(&name),
-        cfg,
-        0,
-        crate::os::OpenFlags(flags),
-    );
+    let r = crate::btree::Btree::open(pvfs, Some(&name), cfg, 0, crate::os::OpenFlags(flags));
     let mut rc = ErrorCode::OK;
     let mut msg: Option<String> = None;
     match r {

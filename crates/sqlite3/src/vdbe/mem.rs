@@ -94,6 +94,22 @@ pub const MAX_LENGTH: i64 = 1_000_000_000;
 /// (`db->nFpDigit`, 17 unless changed).
 pub const DEFAULT_FP_DIGITS: i32 = 17;
 
+thread_local! {
+    /// `p->db->nFpDigit` for the values being converted: a Rust value has
+    /// no connection, so the connection's setting is in force while one of
+    /// its statements runs or its columns are read ([`with_fp_digits`]).
+    static FP_DIGITS: std::cell::Cell<i32> = const { std::cell::Cell::new(DEFAULT_FP_DIGITS) };
+}
+
+/// Run `f` with values converting their REALs to text with `n` digits
+/// (`SQLITE_DBCONFIG_FP_DIGITS`).
+pub fn with_fp_digits<R>(n: i32, f: impl FnOnce() -> R) -> R {
+    let old = FP_DIGITS.with(|c| c.replace(n));
+    let r = f();
+    FP_DIGITS.with(|c| c.set(old));
+    r
+}
+
 /// `Mem`
 #[derive(Debug, Clone, PartialEq)]
 pub struct Mem {
@@ -433,7 +449,7 @@ impl Mem {
     /// `sqlite3VdbeMemStringify`: give a number its text form in `enc`.
     /// With `force` the number bits are dropped.
     pub fn stringify(&mut self, enc: Encoding, force: bool) {
-        self.stringify_digits(enc, force, DEFAULT_FP_DIGITS);
+        self.stringify_digits(enc, force, FP_DIGITS.with(std::cell::Cell::get));
     }
 
     /// [`stringify`](Self::stringify) with `db->nFpDigit` digits.

@@ -2107,9 +2107,9 @@ impl<'p, 'a> Driver for Grammar<'p, 'a> {
 pub fn run_parser(p: &mut Parse) -> usize {
     let sql = p.sql.clone();
     let opts = TokenizeOptions {
-        // (SQLITE_DBCONFIG_ENABLE_COMMENTS comes with main.c; it is on by
-        // default.)
-        allow_comments: true,
+        // (SQLITE_DBCONFIG_ENABLE_COMMENTS; a schema being read may always
+        // have comments.)
+        allow_comments: p.db.init.busy != 0 || p.db.flags & crate::connection::flags::COMMENTS != 0,
         max_sql_length: i64::from(p.limit(limit::SQL_LENGTH)),
     };
     let mut parser = Parser::new();

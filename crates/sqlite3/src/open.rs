@@ -55,11 +55,180 @@ pub fn db_config(db: &Connection, i_db: usize) -> DbConfig {
     }
 }
 
+/// The values a URI parameter may take and the open flags they set, the
+/// flags it controls, the highest it may set, and its name.
+type UriMode = (&'static [(&'static [u8], u32)], u32, u32, &'static str);
+
+/// `sqlite3ParseUri`: split `uri` into the file name and its query
+/// parameters, if it is a URI (`file:...`, with `SQLITE_OPEN_URI` in
+/// `flags`), applying the `mode` and `cache` parameters to `flags`; and
+/// find its VFS (`vfs=` or `default_vfs`).  On error, the code and message.
+pub fn parse_uri(
+    default_vfs: Option<&str>,
+    uri: &[u8],
+    flags: &mut u32,
+) -> Result<(Arc<dyn crate::os::Vfs>, FileName), (ErrorCode, String)> {
+    const OPEN_URI: u32 = 0x40;
+    let mut f = *flags;
+    let mut z_vfs: Option<Vec<u8>> = default_vfs.map(|v| v.as_bytes().to_vec());
+    let name;
+    if f & OPEN_URI != 0 && uri.len() >= 5 && &uri[..5] == b"file:" {
+        f |= OPEN_URI;
+        let at = |i: usize| uri.get(i).copied().unwrap_or(0);
+        let mut i_in = 5;
+        if at(5) == b'/' && at(6) == b'/' {
+            i_in = 7;
+            while at(i_in) != 0 && at(i_in) != b'/' {
+                i_in += 1;
+            }
+            if i_in != 7 && (i_in != 16 || &uri[7..16] != b"localhost") {
+                *flags = f;
+                return Err((
+                    ErrorCode::ERROR,
+                    format!(
+                        "invalid uri authority: {}",
+                        String::from_utf8_lossy(&uri[7..i_in])
+                    ),
+                ));
+            }
+        }
+        // The decoded text: the path, NUL, then key NUL value NUL ...
+        let mut z: Vec<u8> = Vec::with_capacity(uri.len() + 8);
+        let mut e_state = 0;
+        while at(i_in) != 0 && at(i_in) != b'#' {
+            let mut c = at(i_in);
+            i_in += 1;
+            if c == b'%' && at(i_in).is_ascii_hexdigit() && at(i_in + 1).is_ascii_hexdigit() {
+                let hex = |b: u8| (b as char).to_digit(16).unwrap_or(0) as u8;
+                let octet = (hex(at(i_in)) << 4) + hex(at(i_in + 1));
+                i_in += 2;
+                if octet == 0 {
+                    // A %00 ends the current part.
+                    loop {
+                        let c = at(i_in);
+                        if c == 0
+                            || c == b'#'
+                            || (e_state == 0 && c == b'?')
+                            || (e_state == 1 && (c == b'=' || c == b'&'))
+                            || (e_state == 2 && c == b'&')
+                        {
+                            break;
+                        }
+                        i_in += 1;
+                    }
+                    continue;
+                }
+                c = octet;
+            } else if e_state == 1 && (c == b'&' || c == b'=') {
+                if z.last() == Some(&0) {
+                    // An empty key: skip to the next parameter.
+                    while at(i_in) != 0 && at(i_in) != b'#' && at(i_in - 1) != b'&' {
+                        i_in += 1;
+                    }
+                    continue;
+                }
+                if c == b'&' {
+                    z.push(0);
+                } else {
+                    e_state = 2;
+                }
+                c = 0;
+            } else if (e_state == 0 && c == b'?') || (e_state == 2 && c == b'&') {
+                c = 0;
+                e_state = 1;
+            }
+            z.push(c);
+        }
+        if e_state == 1 {
+            z.push(0);
+        }
+        z.extend_from_slice(&[0, 0, 0, 0]);
+        // Split it up.
+        let mut parts = z.split(|&b| b == 0);
+        let path = parts.next().unwrap_or_default().to_vec();
+        let mut file = FileName::new(path);
+        while let Some(key) = parts.next() {
+            if key.is_empty() {
+                break;
+            }
+            let val = parts.next().unwrap_or_default();
+            file.params.push((key.to_vec(), val.to_vec()));
+        }
+        for (key, val) in &file.params {
+            if key.as_slice() == b"vfs" {
+                z_vfs = Some(val.clone());
+                continue;
+            }
+            let (modes, mask, limit, what): UriMode = match key.as_slice() {
+                b"cache" => (
+                    &[(b"shared", 0x0002_0000), (b"private", 0x0004_0000)],
+                    0x0006_0000,
+                    0x0006_0000,
+                    "cache",
+                ),
+                b"mode" => {
+                    let mask = 0x01 | 0x02 | 0x04 | 0x80;
+                    (
+                        &[
+                            (b"ro", 0x01),
+                            (b"rw", 0x02),
+                            (b"rwc", 0x06),
+                            (b"memory", 0x80),
+                        ],
+                        mask,
+                        mask & f,
+                        "access",
+                    )
+                }
+                _ => continue,
+            };
+            let Some(&(_, mode)) = modes.iter().find(|(z, _)| *z == val.as_slice()) else {
+                *flags = f;
+                return Err((
+                    ErrorCode::ERROR,
+                    format!("no such {what} mode: {}", String::from_utf8_lossy(val)),
+                ));
+            };
+            if mode & !0x80 > limit {
+                *flags = f;
+                return Err((
+                    ErrorCode::PERM,
+                    format!("{what} mode not allowed: {}", String::from_utf8_lossy(val)),
+                ));
+            }
+            f = (f & !mask) | mode;
+        }
+        name = file;
+    } else {
+        name = FileName::new(uri.to_vec());
+        f &= !OPEN_URI;
+    }
+    *flags = f;
+    let z_vfs = z_vfs.map(|v| String::from_utf8_lossy(&v).into_owned());
+    match crate::os::vfs_find(z_vfs.as_deref()) {
+        Some(v) => Ok((v, name)),
+        None => Err((
+            ErrorCode::ERROR,
+            format!("no such vfs: {}", z_vfs.unwrap_or_default()),
+        )),
+    }
+}
+
 impl Connection {
     /// `sqlite3_open_v2`: open `filename` (`":memory:"` for an in-memory
-    /// database, `""` for a private temporary one) with `SQLITE_OPEN_*`
-    /// `open_flags`.  (URI filenames come later.)
+    /// database, `""` for a private temporary one, or a `file:` URI with
+    /// [`OpenFlags::URI`]) with `SQLITE_OPEN_*` `open_flags`.
     pub fn open(filename: &str, open_flags: OpenFlags) -> Result<Connection, (ErrorCode, String)> {
+        Connection::open_v2(filename, open_flags, None)
+    }
+
+    /// `sqlite3_open_v2` with the name of the VFS to use (`None`: the
+    /// default one).
+    pub fn open_v2(
+        filename: &str,
+        open_flags: OpenFlags,
+        vfs: Option<&str>,
+    ) -> Result<Connection, (ErrorCode, String)> {
         let mut f = open_flags.0;
         if (1u32 << (f & 7)) & 0x46 == 0 {
             return Err((ErrorCode::MISUSE, ErrorCode::MISUSE.errstr().into()));
@@ -84,7 +253,8 @@ impl Connection {
         db.limits[crate::connection::limit::WORKER_THREADS] = 0;
         db.dbs[0].safety_level = DEFAULT_SYNCHRONOUS + 1;
         db.dbs[1].safety_level = PAGER_SYNCHRONOUS_OFF;
-        let name = FileName::new(filename.as_bytes().to_vec());
+        let (pvfs, name) = parse_uri(vfs, filename.as_bytes(), &mut f)?;
+        db.vfs = pvfs;
         let cfg = db_config(&db, 0);
         let bt = Btree::open(
             db.vfs.clone(),

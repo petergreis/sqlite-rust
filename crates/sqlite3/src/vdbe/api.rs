@@ -263,6 +263,11 @@ impl Statement {
     /// with [`prep::SAVESQL`], else `SQLITE_ERROR` (the real code then
     /// comes from [`reset`](Self::reset)).
     pub fn step(&mut self, db: &mut Connection) -> Result<Step, ErrorCode> {
+        let n = i32::from(db.n_fp_digit);
+        super::mem::with_fp_digits(n, || self.step_digits(db))
+    }
+
+    fn step_digits(&mut self, db: &mut Connection) -> Result<Step, ErrorCode> {
         let mut cnt = 0;
         let rc = loop {
             let rc = self.step_once(db);
@@ -755,7 +760,8 @@ impl Statement {
     fn with_column<R>(&mut self, db: &mut Connection, i: i32, f: impl FnOnce(&mut Mem) -> R) -> R {
         let r = match self.v.result_row {
             Some((a, _)) if i >= 0 && i < i32::from(self.v.n_res_column) => {
-                f(&mut self.v.mem[a + i as usize])
+                let m = &mut self.v.mem[a + i as usize];
+                super::mem::with_fp_digits(i32::from(db.n_fp_digit), || f(m))
             }
             _ => {
                 db.error(ErrorCode::RANGE);

@@ -2771,6 +2771,11 @@ impl<E: Default + Send + 'static> Pager<E> {
         &self.filename
     }
 
+    /// `memDb`: an in-memory database.
+    pub fn is_mem_db(&self) -> bool {
+        self.mem_db
+    }
+
     /// `sqlite3PagerVfs`
     pub fn vfs(&self) -> &Arc<dyn Vfs> {
         &self.vfs
