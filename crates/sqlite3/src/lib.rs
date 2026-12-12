@@ -38,6 +38,7 @@ pub mod btree;
 pub mod connection;
 pub mod error;
 pub mod hash;
+pub mod hooks;
 pub mod log;
 pub mod malloc;
 pub mod mutex;

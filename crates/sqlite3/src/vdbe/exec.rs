@@ -304,6 +304,15 @@ impl Vdbe {
         let limit_length = i64::from(db.limit(limit::LENGTH));
         let mut i_compare: i32 = 0;
         let mut n_vm_step: u64 = 0;
+        // nProgressLimit
+        let mut n_progress_limit: u64 = if db.progress_cb.is_some() && db.n_progress_ops > 0 {
+            let prior = u64::from(self.counters[STMTSTATUS_VM_STEP]);
+            let n = u64::from(db.n_progress_ops);
+            n - (prior % n)
+        } else {
+            u64::MAX
+        };
+        db.reset_busy_count();
         let mut pc = self.pc.max(0) as usize;
         self.rc = ErrorCode::OK;
         self.result_row = None;
@@ -314,6 +323,26 @@ impl Vdbe {
                 match $e {
                     Ok(v) => v,
                     Err(e) => break $l Abort::Error(e),
+                }
+            };
+        }
+        // `check_for_interrupt`: the interrupt flag, then the progress
+        // handler (also run at `vdbe_return`).
+        macro_rules! check_for_interrupt {
+            ($l:lifetime) => {
+                if db.interrupt.is_interrupted() {
+                    break $l Abort::Interrupt;
+                }
+                check_progress!($l);
+            };
+        }
+        macro_rules! check_progress {
+            ($l:lifetime) => {
+                while n_vm_step >= n_progress_limit && db.progress_cb.is_some() {
+                    n_progress_limit = n_progress_limit.saturating_add(u64::from(db.n_progress_ops));
+                    if db.call_progress() {
+                        break $l Abort::Interrupt;
+                    }
                 }
             };
         }
@@ -339,16 +368,12 @@ impl Vdbe {
                     op::GOTO => {
                         // jump_to_p2_and_check_for_interrupt
                         next = to_p2;
-                        if db.interrupt.is_interrupted() {
-                            break 'run Abort::Interrupt;
-                        }
+                        check_for_interrupt!('run);
                     }
                     op::GOSUB => {
                         mem[p1 as usize].set_int(pc as i64);
                         next = to_p2;
-                        if db.interrupt.is_interrupted() {
-                            break 'run Abort::Interrupt;
-                        }
+                        check_for_interrupt!('run);
                     }
                     op::RETURN => {
                         let m = &mem[p1 as usize];
@@ -431,6 +456,7 @@ impl Vdbe {
                         } else {
                             ErrorCode::DONE
                         };
+                        check_progress!('run);
                         self.counters[STMTSTATUS_VM_STEP] =
                             self.counters[STMTSTATUS_VM_STEP].wrapping_add(n_vm_step as u32);
                         return rc;
@@ -544,6 +570,7 @@ impl Vdbe {
                         mem[p2 as usize].set_int(v);
                     }
                     op::RESULT_ROW => {
+                        check_progress!('run);
                         self.cache_ctr = (self.cache_ctr.wrapping_add(2)) | 1;
                         self.result_row = Some((p1 as usize, p2 as usize));
                         self.pc = next as i32;
@@ -1681,7 +1708,11 @@ impl Vdbe {
                         self.mem[p2 as usize].set_int(v);
                     }
                     op::INSERT => {
-                        // (Update and pre-update hooks come with Phase 7.)
+                        // (The pre-update hook is not in a default build.)
+                        let hook_tab = match &self.ops[pc].p4 {
+                            P4::Table(t) if db.update_cb.is_some() => Some(t.name.clone()),
+                            _ => None,
+                        };
                         if p5 & OPFLAG_ISNOOP != 0 {
                             pc = next;
                             continue;
@@ -1721,7 +1752,16 @@ impl Vdbe {
                         );
                         c.deferred_moveto = false;
                         c.cache_status = CACHE_STALE;
+                        let i_db = c.i_db;
                         tri!('run, r);
+                        if let Some(t) = hook_tab {
+                            let op = if p5 & OPFLAG_ISUPDATE != 0 {
+                                crate::hooks::UPDATE
+                            } else {
+                                crate::hooks::INSERT
+                            };
+                            db.call_update_hook(op, i_db as usize, &t, n_key);
+                        }
                     }
                     op::ROW_CELL => {
                         let (dsrc, dc) = self.cursors[p1 as usize]
@@ -1746,7 +1786,12 @@ impl Vdbe {
                         tri!('run, r);
                     }
                     op::DELETE => {
-                        // (Hooks come with Phase 7.)
+                        let hook_tab = match &self.ops[pc].p4 {
+                            P4::Table(t) if db.update_cb.is_some() => {
+                                Some((t.name.clone(), t.has_rowid))
+                            }
+                            _ => None,
+                        };
                         if p2 & i32::from(OPFLAG_ISNOOP) != 0 {
                             pc = next;
                             continue;
@@ -1754,12 +1799,24 @@ impl Vdbe {
                         let c = self.cursors[p1 as usize].as_mut().expect("cursor");
                         let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
                         let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        if hook_tab.is_some() && p5 & OPFLAG_SAVEPOSITION != 0 && c.is_table {
+                            c.moveto_target = bt.integer_key(bc);
+                        }
                         let r = bt.delete(bc, p5 as u8);
                         c.cache_status = CACHE_STALE;
                         c.seek_result = 0;
+                        let (i_db, target) = (c.i_db, c.moveto_target);
                         tri!('run, r);
                         if p2 & i32::from(OPFLAG_NCHANGE) != 0 {
                             self.n_change += 1;
+                            if let Some((t, true)) = hook_tab {
+                                db.call_update_hook(
+                                    crate::hooks::DELETE,
+                                    i_db as usize,
+                                    &t,
+                                    target,
+                                );
+                            }
                         }
                     }
                     op::RESET_COUNT => {
@@ -1918,9 +1975,7 @@ impl Vdbe {
                             Err(ErrorCode::DONE) => c.null_row = true,
                             Err(e) => break 'run Abort::Error(e),
                         }
-                        if db.interrupt.is_interrupted() {
-                            break 'run Abort::Interrupt;
-                        }
+                        check_for_interrupt!('run);
                     }
                     op::IDX_INSERT => {
                         if p5 & OPFLAG_NCHANGE != 0 {
@@ -2138,9 +2193,7 @@ impl Vdbe {
                                 Mem::from_text(msg.as_bytes(), Encoding::Utf8);
                         }
                         self.mem[p1 as usize + 1].change_encoding(enc);
-                        if db.interrupt.is_interrupted() {
-                            break 'run Abort::Interrupt;
-                        }
+                        check_for_interrupt!('run);
                     }
                     op::INCR_VACUUM => {
                         let bt = db.dbs[p1 as usize].bt.as_mut().expect("open");
@@ -2291,9 +2344,7 @@ impl Vdbe {
                             tri!('run, bt.count(bc))
                         };
                         self.mem[p2 as usize].set_int(n);
-                        if db.interrupt.is_interrupted() {
-                            break 'run Abort::Interrupt;
-                        }
+                        check_for_interrupt!('run);
                     }
                     op::EXPIRE => {
                         // P1 0 expires every statement of the connection.
@@ -2520,9 +2571,7 @@ impl Vdbe {
                         };
                         self.n_change = 0;
                         self.frames.push(frame);
-                        if db.interrupt.is_interrupted() {
-                            break 'run Abort::Interrupt;
-                        }
+                        check_for_interrupt!('run);
                         pc = 0;
                         continue;
                     }
@@ -2603,9 +2652,7 @@ impl Vdbe {
                             }
                             next = to_p2;
                         }
-                        if db.interrupt.is_interrupted() {
-                            break 'run Abort::Interrupt;
-                        }
+                        check_for_interrupt!('run);
                     }
                     op::SORTER_DATA => {
                         let c = self.cursors[p1 as usize].as_ref().expect("cursor");
@@ -2656,9 +2703,7 @@ impl Vdbe {
                             }
                             Some(v) => self.mem[p3 as usize].set_int(v),
                         }
-                        if db.interrupt.is_interrupted() {
-                            break 'run Abort::Interrupt;
-                        }
+                        check_for_interrupt!('run);
                     }
                     op::ROW_SET_TEST => {
                         let i_set = match self.ops[pc].p4 {

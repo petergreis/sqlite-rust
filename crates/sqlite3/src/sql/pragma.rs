@@ -987,8 +987,7 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
         }
         typ::BUSY_TIMEOUT => {
             if let Some(n) = zr.and_then(get_int32) {
-                // sqlite3_busy_timeout
-                p.db.busy_timeout = n.max(0);
+                p.db.set_busy_timeout(n);
             }
             let n = p.db.busy_timeout;
             return_single_int(p, i64::from(n));

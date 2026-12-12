@@ -346,6 +346,7 @@ fn attach_func(
                 bt.secure_delete(sd);
             }
             bt.set_pager_flags(3 | (db.flags & 0x38) as u32);
+            bt.set_busy_handler(Some(db.btree_busy_handler()));
             db.dbs[i_db].bt = Some(bt);
         }
         Err(e) => rc = e,

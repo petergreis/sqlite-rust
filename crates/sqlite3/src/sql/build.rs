@@ -817,6 +817,7 @@ pub fn open_temp_database(p: &mut Parse) -> bool {
         | crate::os::OpenFlags::TEMP_DB;
     match crate::btree::Btree::open(p.db.vfs.clone(), None, cfg, 0, flags) {
         Ok(mut bt) => {
+            bt.set_busy_handler(Some(p.db.btree_busy_handler()));
             if bt.set_page_size(p.db.next_pagesize, 0, false) == Err(ErrorCode::NOMEM) {
                 p.db.dbs[1].bt = Some(bt);
                 p.error_msg("out of memory");

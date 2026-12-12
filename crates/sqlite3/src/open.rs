@@ -104,6 +104,8 @@ impl Connection {
                 return Err((rc, rc.errstr().into()));
             }
         };
+        let mut bt = bt;
+        bt.set_busy_handler(Some(db.btree_busy_handler()));
         db.dbs[0].bt = Some(bt);
         // sqlite3SetTextEncoding(db, SCHEMA_ENC(db)): a new schema is
         // UTF-8 until it is read.
@@ -139,19 +141,28 @@ impl Connection {
         let flags = prep::SAVESQL | (prep_flags & prep::MASK);
         // sqlite3LockAndPrepare
         let mut cnt = 0;
-        loop {
+        let r = loop {
             match prepare(self, sql, flags, None) {
                 Ok((v, tail)) => {
                     let st = v.map(|v| Statement::new(v, self));
-                    return Ok((st, &sql[tail..]));
+                    break Ok((st, &sql[tail..]));
                 }
-                Err(rc) if rc == ErrorCode::SCHEMA && cnt == 0 => {
-                    self.reset_all_schemas();
+                Err(rc) => {
                     cnt += 1;
+                    if rc == ErrorCode::ERROR_RETRY && cnt <= crate::sql::prepare::MAX_PREPARE_RETRY
+                    {
+                        continue;
+                    }
+                    if rc == ErrorCode::SCHEMA && cnt == 1 {
+                        self.reset_all_schemas();
+                        continue;
+                    }
+                    break Err(self.api_exit(rc));
                 }
-                Err(rc) => return Err(self.api_exit(rc)),
             }
-        }
+        };
+        self.reset_busy_count();
+        r
     }
 
     /// `sqlite3_exec`: run each statement of `sql`, giving `cb` each result

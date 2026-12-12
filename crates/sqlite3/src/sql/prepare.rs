@@ -683,24 +683,35 @@ impl crate::connection::Preparer for SqlPreparer {
         // sqlite3LockAndPrepare: try again while the schema changes under
         // the statement (SQLITE_SCHEMA), as C does.
         let mut cnt = 0;
-        loop {
+        let r = loop {
             match prepare(db, sql, prep_flags, old) {
-                Ok((Some(v), _)) => return Ok(v),
+                Ok((Some(v), _)) => break Ok(v),
                 Ok((None, _)) => {
                     // (C returns no statement; a statement prepared again
                     // always has one.)
                     db.error(ErrorCode::MISUSE);
-                    return Err(ErrorCode::MISUSE);
+                    break Err(ErrorCode::MISUSE);
                 }
-                Err(rc) if rc == ErrorCode::SCHEMA && cnt < 1 => {
-                    db.reset_all_schemas();
+                Err(rc) => {
                     cnt += 1;
+                    if rc == ErrorCode::ERROR_RETRY && cnt <= MAX_PREPARE_RETRY {
+                        continue;
+                    }
+                    if rc == ErrorCode::SCHEMA && cnt == 1 {
+                        db.reset_all_schemas();
+                        continue;
+                    }
+                    break Err(rc);
                 }
-                Err(rc) => return Err(rc),
             }
-        }
+        };
+        db.reset_busy_count();
+        r
     }
 }
+
+/// `SQLITE_MAX_PREPARE_RETRY`
+pub const MAX_PREPARE_RETRY: i32 = 25;
 
 /// `OP_LoadAnalysis`: read database `i_db`'s `sqlite_stat1` again.
 pub fn load_analysis(db: &mut Connection, i_db: usize) {

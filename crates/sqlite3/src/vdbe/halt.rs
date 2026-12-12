@@ -286,7 +286,10 @@ pub fn vdbe_commit(db: &mut Connection) -> Result<()> {
             }
         }
     }
-    // (The commit hook comes with the connection's hooks in Phase 7.)
+    // If there are any write transactions at all, invoke the commit hook.
+    if need_xcommit && db.call_commit_hook() {
+        return Err(ErrorCode::CONSTRAINT_COMMITHOOK);
+    }
     let main_file = db.dbs[0]
         .bt
         .as_ref()

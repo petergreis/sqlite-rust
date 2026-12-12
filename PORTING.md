@@ -336,8 +336,8 @@ How step 3 is checked:
   the cache), and an off-by-one in the transfer fast path (both branches
   produce the same bytes).
 
-Not ported: interrupting `Count` and the integrity check (the
-connection's interrupt flag and progress handler arrive in Phase 7),
+Not ported: interrupting `Count` and the integrity check (the b-tree
+does not see the connection's interrupt flag),
 closing a `BTREE_SINGLE` b-tree with its last cursor, the
 `xAutovacPages` callback (auto-vacuum frees every free page, as C does
 without it), and `sqlite3BtreeSchema` (the connection layer keeps its
@@ -1379,7 +1379,20 @@ Steps:
    missing (`bNoQuery`, `SQLITE_ERROR_RETRY`).  A function's or
    collation's resources are released when Rust drops it, which replaces
    the `xDestroy`/`xDel` callbacks.  `tests/api_udf.rs` checks them
-   against what the C library gives.  Still to come: `carray.c`.
+   against what the C library gives.  Statements are prepared again on
+   `SQLITE_ERROR_RETRY` (up to `SQLITE_MAX_PREPARE_RETRY` times), as
+   `sqlite3LockAndPrepare` does.  Still to come: `carray.c`.
+   The connection's callbacks (`src/hooks.rs`): the busy handler and
+   `sqlite3_busy_timeout` (C's sleeping schedule; one handler state
+   shared by the connection and every b-tree it opens, with C's `nBusy`
+   reset before each statement runs and after each prepare; `PRAGMA
+   busy_timeout` sets it), the commit hook (`SQLITE_CONSTRAINT_COMMITHOOK`
+   when it vetoes), the rollback hook (`sqlite3RollbackAll`), the update
+   hook of `OP_Insert` and `OP_Delete`, and the progress handler, called
+   where C's `check_for_interrupt` and `vdbe_return` call it.  The
+   callbacks are closures without access to the connection; setting one
+   returns the one it replaces.  `tests/api_hooks.rs` gives the same
+   output as `tools/golden/api_hooks.c` run against the C library.
    The last pragmas: `database_list`, `table_list` (with C's way of
    filling in view column counts, which stops at the first view that
    cannot be), `collation_list`, `function_list` (C's registry order is
@@ -1600,10 +1613,10 @@ the reason, at the top of the generated file.
     the schema's `Index` (Phase 6).  `OP_Destroy` returns the moved root
     page but the schema is not updated until Phase 6.
   * `OP_TableLock` does nothing: shared-cache mode is not ported.  The
-    pre-update and update hooks of `OP_Insert` and `OP_Delete` and the
-    commit hook arrive with the hooks in Phase 7 (`OP_CursorLock` and
-    `OP_CursorUnlock`, which C emits around those hooks, already pin and
-    unpin the cursor).
+    update hook of `OP_Insert` and `OP_Delete` and the commit hook came
+    with Phase 7.  The pre-update hook is not in a default build and is
+    not ported (`OP_CursorLock` and `OP_CursorUnlock`, which C emits
+    around it, already pin and unpin the cursor).
   * The sorter is single-threaded: `PRAGMA threads` will be accepted but
     not used.  C's multi-threaded sorter is not stable, so single-threaded
     C and the port give the same order.  C's incremental merger copies

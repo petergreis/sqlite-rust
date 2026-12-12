@@ -1,0 +1,57 @@
+C
+C
+C
+U 18 main t 1
+U 18 main t 2
+C
+C
+U 18 aux x 1
+C
+U 23 main t 2
+C
+U 23 main t 10
+C
+U 18 main t 3
+C
+U 23 main t 3
+C
+U 9 main t 10
+C
+C
+C
+C
+U 18 main t 7
+U 18 main log 1
+C
+C
+U 18 main t 8
+U 18 main log 2
+R
+1
+U 18 main t 8
+U 18 main log 2
+C
+R
+ERR 2067 UNIQUE constraint failed: t.b
+U 18 main t 20
+U 18 main log 3
+C
+R
+ERR 531 constraint failed
+0
+commits 18
+5050
+prog 181
+ERR 9 interrupted
+prog 5
+1
+prog 0
+B 0
+B 1
+B 2
+B 3
+ERR 5 database is locked
+0
+ERR 5 database is locked
+30
+2

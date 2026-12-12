@@ -424,3 +424,44 @@ fn collation_needed_and_schemas() {
     }
     let _ = std::fs::remove_file(&path);
 }
+
+/// An index whose collation is missing is switched off for the rest of
+/// the connection: the statement is prepared again without it
+/// (`SQLITE_ERROR_RETRY`), even once the collation is registered.
+#[test]
+fn index_with_missing_collation() {
+    let path = std::env::temp_dir().join(format!("udf-noquery-{}.db", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let p = path.to_str().unwrap().to_string();
+    {
+        let mut db = Connection::open_default(&p).unwrap();
+        db.create_collation("bylen", 1, Some(Box::new(by_len)))
+            .unwrap();
+        run(
+            &mut db,
+            "CREATE TABLE u(a, b COLLATE bylen); CREATE INDEX ua ON u(a, b); \
+             INSERT INTO u VALUES(1,'x'),(2,'yy')",
+        );
+        db.close();
+    }
+    let mut db = Connection::open_default(&p).unwrap();
+    assert_eq!(run(&mut db, "SELECT a FROM u WHERE a=1"), ["1"]);
+    assert_eq!(
+        run(&mut db, "EXPLAIN QUERY PLAN SELECT a FROM u WHERE a=2"),
+        ["2|0|216|SCAN u"]
+    );
+    assert_eq!(
+        run(&mut db, "INSERT INTO u VALUES(3,'z')"),
+        ["ERR no such collation sequence: bylen"]
+    );
+    assert_eq!(db.extended_errcode().0, 257);
+    db.create_collation("bylen", 1, Some(Box::new(by_len)))
+        .unwrap();
+    assert_eq!(run(&mut db, "SELECT a FROM u WHERE a=2"), ["2"]);
+    assert_eq!(
+        run(&mut db, "EXPLAIN QUERY PLAN SELECT a FROM u WHERE a=2"),
+        ["2|0|216|SCAN u"]
+    );
+    db.close();
+    let _ = std::fs::remove_file(&path);
+}

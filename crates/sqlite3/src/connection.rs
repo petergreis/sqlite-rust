@@ -375,6 +375,18 @@ pub struct Connection {
     pub colls: crate::hash::Hash<crate::sql::callback::CollEntry>,
     /// `xCollNeeded`
     pub coll_needed: Option<crate::sql::callback::CollNeeded>,
+    /// `busyHandler`, shared with the b-trees.
+    pub busy: crate::hooks::SharedBusy,
+    /// `xCommitCallback`
+    pub commit_cb: Option<crate::hooks::Hook<crate::hooks::CommitFn>>,
+    /// `xRollbackCallback`
+    pub rollback_cb: Option<crate::hooks::Hook<crate::hooks::RollbackFn>>,
+    /// `xUpdateCallback`
+    pub update_cb: Option<crate::hooks::Hook<crate::hooks::UpdateFn>>,
+    /// `xProgress`
+    pub progress_cb: Option<crate::hooks::Hook<crate::hooks::ProgressFn>>,
+    /// `nProgressOps`
+    pub n_progress_ops: u32,
     /// `openFlags`: the `SQLITE_OPEN_*` flags the connection was opened
     /// with (ATTACH opens its databases with them).
     pub open_flags: u32,
@@ -483,6 +495,12 @@ impl Connection {
             funcs: Vec::new(),
             colls: crate::hash::Hash::new(),
             coll_needed: None,
+            busy: Default::default(),
+            commit_cb: None,
+            rollback_cb: None,
+            update_cb: None,
+            progress_cb: None,
+            n_progress_ops: 0,
             open_flags: 0x06,
         };
         crate::sql::callback::register_builtin_collations(&mut db);
@@ -529,8 +547,12 @@ impl Connection {
         for i in 0..self.dbs.len() {
             self.sync_btree_config(i);
         }
+        let mut in_trans = false;
         for d in &mut self.dbs {
             if let Some(bt) = &mut d.bt {
+                if bt.txn_state() == crate::btree::trans::WRITE {
+                    in_trans = true;
+                }
                 let _ = bt.rollback(trip, !schema_change);
             }
         }
@@ -541,6 +563,11 @@ impl Connection {
         self.n_deferred_cons = 0;
         self.n_deferred_imm_cons = 0;
         self.flags &= !(flags::DEFER_FKS | flags::CORRUPT_RD_ONLY);
+        if in_trans || !self.auto_commit {
+            if let Some(h) = self.rollback_cb.as_mut() {
+                (h.0)();
+            }
+        }
     }
 
     /// `sqlite3ResetAllSchemasOfConnection`: forget every schema, so the
