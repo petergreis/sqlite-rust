@@ -265,7 +265,6 @@ fn th_returning(p: &Parse, tv: &mut TreeView) {
 /// rule that starts it, for the ones whose actions run as they parse).
 fn unported_command(rule: u16) -> Option<&'static str> {
     Some(match rule {
-        253..=257 => "PRAGMA",
         292 | 293 | 295..=301 => "ALTER TABLE",
         302..=308 => "CREATE VIRTUAL TABLE",
         _ => return None,
@@ -345,8 +344,19 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 }
                 Minor::None
             }
-            253..=257 /* PRAGMA */
-            | 293 /* cmd ::= alter_add carglist */
+            253 /* cmd ::= PRAGMA nm dbnm */
+            | 254 /* cmd ::= PRAGMA nm dbnm EQ nmnum */
+            | 255 /* cmd ::= PRAGMA nm dbnm LP nmnum RP */
+            | 256 /* cmd ::= PRAGMA nm dbnm EQ minus_num */
+            | 257 /* cmd ::= PRAGMA nm dbnm LP minus_num RP */ => {
+                if self.p.code_select {
+                    let (x, z) = (r[1].minor.tok(), r[2].minor.tok());
+                    let y = (rule > 253).then(|| r[4].minor.tok());
+                    super::pragma::pragma(self.p, &x, &z, y.as_ref(), rule >= 256);
+                }
+                Minor::None
+            }
+            293 /* cmd ::= alter_add carglist */
             | 295..=299 /* ALTER TABLE DROP/RENAME/ALTER COLUMN, DROP CONSTRAINT */
             | 302..=308 /* CREATE VIRTUAL TABLE */ => {
                 // Code generation and the schema: not ported yet.

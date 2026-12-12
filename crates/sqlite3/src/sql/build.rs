@@ -774,6 +774,36 @@ pub fn reindex(p: &mut Parse, n1: Option<&Token>, n2: Option<&Token>) {
     }
 }
 
+/// `sqlite3OpenTempDatabase`: open the TEMP database if it is not open.
+/// True on error.
+///
+/// (Opening a b-tree comes with the public API in Phase 7.  Until then a
+/// connection whose schemas the golden tests gave as rows gets a stand-in
+/// TEMP b-tree, with the settings of C's new in-memory TEMP database.)
+pub fn open_temp_database(p: &mut Parse) -> bool {
+    if p.db.dbs.len() < 2 || p.db.dbs[1].has_bt() {
+        return false;
+    }
+    if p.db.dbs.iter().any(|d| d.bt_stand_in) {
+        let d = &mut p.db.dbs[1];
+        d.bt_stand_in = true;
+        d.stand_in = crate::connection::PagerSettings {
+            page_size: 4096,
+            secure_delete: d.stand_in.secure_delete,
+            locking_mode: 1,
+            journal_size_limit: -1,
+            auto_vacuum: 0,
+            spill_size: 483,
+            mmap: (ErrorCode::NOTFOUND.0, 0),
+            fixed_locking: true,
+            page_size_fixed: false,
+        };
+        return false;
+    }
+    p.not_yet("opening the TEMP database");
+    true
+}
+
 /// `sqlite3ForceNotReadOnly`: an `OP_JournalMode` query, so that
 /// `sqlite3_stmt_readonly()` says false for a CREATE ... IF NOT EXISTS of
 /// an object that exists.

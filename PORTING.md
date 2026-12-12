@@ -845,6 +845,23 @@ statements see the tables earlier ones made), run in order.  The steps:
    the program calls (`stat_init()`, `stat_push()`, `stat_get()`) come
    with the SQL functions in Phase 7; `PRAGMA analysis_limit` is
    `Connection::n_analysis_limit`.
+   8f ✅ (most of PRAGMA): `sql/pragma.rs` (`sqlite3Pragma`, with the
+   pragma table of `pragma.h` generated from C's own by
+   `tools/codegen/mkpragmatab.c` into `sql/pragma_tab.rs`), for every
+   pragma but `integrity_check`, `quick_check`, `foreign_key_check`,
+   `optimize`, `table_list`, `database_list`, `collation_list`,
+   `function_list`, `module_list`, `compile_options`, `lock_status` and the
+   directory pragmas.  Many pragmas read or set a b-tree or pager
+   setting as they compile; for the golden test, `code_golden.c` now
+   prints those of each database (page size, `secure_delete`, locking
+   mode, journal size limit, auto-vacuum, spill size, the mmap size,
+   safety level, cache size, whether the locking mode or page size can
+   change) and of the connection (more of its flags, `temp_store`, the
+   default locking mode, `analysis_limit`, `busy_timeout`, the mmap size,
+   worker threads, the WAL auto-checkpoint, the heap limits), and the
+   port keeps the database's in `Db::stand_in` when it has no b-tree.
+   `sqlite3OpenTempDatabase` gives such a connection a stand-in TEMP
+   b-tree; opening a real one comes with Phase 7.
 
 | C source | Rust | Status | Notes |
 |---|---|---|---|
@@ -858,6 +875,7 @@ statements see the tables earlier ones made), run in order.  The steps:
 | `window.c` (the tree builders) | `sql/window.rs` | ✅ | `sqlite3WindowAlloc`, `WindowAssemble`, `WindowChain`, `WindowAttach`, `windowFind`, `WindowOffsetExpr`. |
 | `window.c` (the rewrite and the code) | `sql/window_code.rs` | 8a ✅ | See step 8 above. |
 | `build.c` (transactions and savepoints) | `sql/trans.rs` | 8b ✅ | See step 8 above.  The authorizer comes with Phase 7. |
+| `pragma.c`, `pragma.h` | `sql/pragma.rs`, `sql/pragma_tab.rs` | 8f (most) | See step 8 above. |
 | `analyze.c` (ANALYZE's code) | `sql/analyze_code.rs` | 8e ✅ | See step 8 above. |
 | `trigger.c` (CREATE TRIGGER's code), `attach.c` (`codeAttach`), `vacuum.c` (`sqlite3Vacuum`), `build.c` (`sqlite3Reindex`) | `sql/trigger.rs`, `sql/attach.rs`, `sql/vacuum.rs`, `sql/build.rs` | 8d ✅ | See step 8 above. |
 | `build.c` (CREATE and DROP TABLE, INDEX and VIEW; `sqlite3NestedParse`), `trigger.c` (DROP TRIGGER), `fkey.c` (`sqlite3FkDropTable`) | `sql/build.rs`, `sql/trigger.rs`, `sql/fkey.rs` | 8c ✅ | See step 8 above.  Shadow tables and DROP of a virtual table come with Phase 8. |
@@ -1048,6 +1066,17 @@ Checks for step 8:
   could not be yet: `bAscKeyBug` is only set on indexes C fills again
   with REINDEX (caught after 8d), and `DBFLAG_PreferBuiltin` only matters
   once applications can define functions (Phase 7).
+* After 8f: 20,787 statements compared (16,690 programs, 4,097
+  errors), all matching: every PRAGMA of the corpus but 90 (the
+  integrity checks, `database_list`, `lock_status`, `function_list`,
+  `compile_options`), and 80 more in `code_extra.sql`.  Skipped too:
+  CREATE VIRTUAL TABLE 256, ALTER TABLE 184.  Planted bugs for 8f: 18;
+  12 caught (three once `code_extra.sql` gained `PRAGMA synchronous`,
+  `table_xinfo` and a table with two foreign keys).  Six cannot be: what
+  a pragma sets (the safety level, `secure_delete` of the other
+  databases) only shows in later statements, which the test reads from
+  C; the defensive flag cannot be set from SQL; result column names are
+  not in the listing; and one loop bound is equivalent.
 * After 8e: 19,863 statements compared (15,825 programs, 4,038
   errors), all matching: every ANALYZE (94) of the corpus too, and 16
   more in `code_extra.sql`.  Skipped: PRAGMA 796, CREATE VIRTUAL TABLE

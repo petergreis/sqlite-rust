@@ -23,6 +23,8 @@ pub mod fkey;
 pub mod grammar;
 pub mod insert;
 pub mod parse;
+pub mod pragma;
+pub mod pragma_tab;
 pub mod prepare;
 pub mod resolve;
 pub mod schema;

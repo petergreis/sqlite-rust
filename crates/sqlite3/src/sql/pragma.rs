@@ -1,0 +1,1093 @@
+//! PRAGMA (`pragma.c`: `sqlite3Pragma` and its helpers).
+//!
+//! Many pragmas act when they are compiled (they set a connection or pager
+//! setting, or read one into the program as a constant); the rest generate
+//! code.  The b-tree and pager settings are read from the database's
+//! b-tree, or from the settings that stand in for it in the golden tests
+//! (`Db::stand_in`).
+
+use super::ast::oe;
+use super::ast::Token;
+use super::build::{code_verify_named_schema, find_index, find_table, locate_table, two_part_name};
+use super::parse::Parse;
+use super::pragma_tab::{flg, typ, PragmaName, PRAGMAS, PRAG_CNAME};
+use super::schema::{colflag, column_type};
+use super::select::name_from_token;
+use crate::connection::{flags, limit, Db, DBFLAG_ENCODING_FIXED};
+use crate::error::ErrorCode;
+use crate::util::bstr::bstr;
+use crate::util::num::{atoi, dec_or_hex_to_i64, get_int32, AtoiStatus};
+use crate::util::strings::str_icmp;
+use crate::vdbe::opcodes::op;
+use crate::vdbe::program::P4;
+
+/// `PAGER_LOCKINGMODE_QUERY`
+const LOCKINGMODE_QUERY: i32 = -1;
+/// `PAGER_LOCKINGMODE_EXCLUSIVE`
+const LOCKINGMODE_EXCLUSIVE: i32 = 1;
+/// `PAGER_JOURNALMODE_QUERY`
+const JOURNALMODE_QUERY: i32 = -1;
+/// `PAGER_JOURNALMODE_OFF`
+const JOURNALMODE_OFF: i32 = 2;
+/// `SQLITE_DEFAULT_CACHE_SIZE`
+const DEFAULT_CACHE_SIZE: i32 = -2000;
+/// `SQLITE_MAX_DB`
+const MAX_DB: i32 = 12;
+/// `SQLITE_MAX_MMAP_SIZE` (Linux and macOS, 64-bit)
+const MAX_MMAP_SIZE: i64 = 0x7fff_0000;
+/// `PAGER_SYNCHRONOUS_MASK`
+const SYNCHRONOUS_MASK: i32 = 0x07;
+
+/// `getSafetyLevel`: a safety level (0 off, 1 normal, 2 full, 3 extra)
+/// from a number or a word; `dflt` if it is neither.  With `omit_full`,
+/// only the words for 0 and 1 count.
+fn get_safety_level(z: &[u8], omit_full: bool, dflt: u8) -> u8 {
+    const WORDS: [(&[u8], u8); 8] = [
+        (b"on", 1),
+        (b"no", 0),
+        (b"off", 0),
+        (b"false", 0),
+        (b"yes", 1),
+        (b"true", 1),
+        (b"extra", 3),
+        (b"full", 2),
+    ];
+    if z.first().is_some_and(u8::is_ascii_digit) {
+        return u8::from(atoi(z) != 0);
+    }
+    for (w, v) in WORDS {
+        if w.len() == z.len() && str_icmp(w, z) == 0 && (!omit_full || v <= 1) {
+            return v;
+        }
+    }
+    dflt
+}
+
+/// `sqlite3GetBoolean`
+pub fn get_boolean(z: &[u8], dflt: u8) -> bool {
+    get_safety_level(z, true, dflt) != 0
+}
+
+/// `getLockingMode`
+fn get_locking_mode(z: Option<&[u8]>) -> i32 {
+    if let Some(z) = z {
+        if str_icmp(z, b"exclusive") == 0 {
+            return LOCKINGMODE_EXCLUSIVE;
+        }
+        if str_icmp(z, b"normal") == 0 {
+            return 0;
+        }
+    }
+    LOCKINGMODE_QUERY
+}
+
+/// `getAutoVacuum`: 0 none, 1 full, 2 incremental.
+fn get_auto_vacuum(z: &[u8]) -> i32 {
+    if str_icmp(z, b"none") == 0 {
+        return 0;
+    }
+    if str_icmp(z, b"full") == 0 {
+        return 1;
+    }
+    if str_icmp(z, b"incremental") == 0 {
+        return 2;
+    }
+    let i = atoi(z);
+    if (0..=2).contains(&i) {
+        i
+    } else {
+        0
+    }
+}
+
+/// `getTempStore`: 0 default, 1 file, 2 memory.
+fn get_temp_store(z: &[u8]) -> u8 {
+    match z.first() {
+        Some(c @ b'0'..=b'2') => c - b'0',
+        _ if str_icmp(z, b"file") == 0 => 1,
+        _ if str_icmp(z, b"memory") == 0 => 2,
+        _ => 0,
+    }
+}
+
+/// `sqlite3JournalModename`
+pub fn journal_mode_name(e_mode: i32) -> Option<&'static str> {
+    ["delete", "persist", "off", "truncate", "memory", "wal"]
+        .get(usize::try_from(e_mode).ok()?)
+        .copied()
+}
+
+/// `actionName`
+fn action_name(action: u8) -> &'static str {
+    match action {
+        oe::SET_NULL => "SET NULL",
+        oe::SET_DFLT => "SET DEFAULT",
+        oe::CASCADE => "CASCADE",
+        oe::RESTRICT => "RESTRICT",
+        _ => "NO ACTION",
+    }
+}
+
+/// `pragmaLocate`
+fn pragma_locate(name: &[u8]) -> Option<&'static PragmaName> {
+    PRAGMAS
+        .binary_search_by(|p| str_icmp(p.name.as_bytes(), name).cmp(&0))
+        .ok()
+        .map(|i| &PRAGMAS[i])
+}
+
+/// `sqlite3PreferredTableName`
+fn preferred_table_name(name: &[u8]) -> &[u8] {
+    if str_icmp(name, b"sqlite_master") == 0 {
+        b"sqlite_schema"
+    } else if str_icmp(name, b"sqlite_temp_master") == 0 {
+        b"sqlite_temp_schema"
+    } else {
+        name
+    }
+}
+
+/// `setPragmaResultColumnNames`
+fn set_result_column_names(p: &mut Parse, pragma: &PragmaName) {
+    let n = pragma.n_cname;
+    let v = p.vdbe();
+    v.set_num_cols(if n == 0 { 1 } else { u16::from(n) });
+    if n == 0 {
+        v.set_col_name(0, 0, pragma.name.as_bytes().to_vec());
+    } else {
+        for i in 0..usize::from(n) {
+            let name = PRAG_CNAME[usize::from(pragma.i_cname) + i];
+            v.set_col_name(i, 0, name.as_bytes().to_vec());
+        }
+    }
+}
+
+/// `returnSingleInt`
+fn return_single_int(p: &mut Parse, value: i64) {
+    let v = p.vdbe();
+    v.add_int64(1, value);
+    v.add_op2(op::RESULT_ROW, 1, 1);
+}
+
+/// `returnSingleText`
+fn return_single_text(p: &mut Parse, value: Option<&[u8]>) {
+    if let Some(z) = value {
+        let v = p.vdbe();
+        v.add_op4(op::STRING8, 0, 1, 0, P4::Str(z.to_vec()));
+        v.add_op2(op::RESULT_ROW, 1, 1);
+    }
+}
+
+/// A value for [`multi_load`].
+enum Ml {
+    /// `s`: a string, or NULL.
+    S(Option<Vec<u8>>),
+    /// `i`: an integer.
+    I(i32),
+}
+
+/// `sqlite3VdbeMultiLoad`: load `vals` into registers from `dest` on, and
+/// make them a result row unless `no_row` (C's `X` at the end).
+fn multi_load(p: &mut Parse, dest: i32, vals: Vec<Ml>, no_row: bool) {
+    let n = vals.len() as i32;
+    let v = p.vdbe();
+    for (i, x) in vals.into_iter().enumerate() {
+        let r = dest + i as i32;
+        match x {
+            Ml::S(Some(z)) => {
+                v.add_op4(op::STRING8, 0, r, 0, P4::Str(z));
+            }
+            Ml::S(None) => {
+                v.add_op2(op::NULL, 0, r);
+            }
+            Ml::I(k) => {
+                v.add_op2(op::INTEGER, k, r);
+            }
+        }
+    }
+    if !no_row {
+        v.add_op2(op::RESULT_ROW, dest, n);
+    }
+}
+
+/// `sqlite3BtreeGetPageSize`
+fn bt_page_size(d: &Db) -> i32 {
+    d.bt.as_ref()
+        .map_or(d.stand_in.page_size, |b| b.page_size() as i32)
+}
+
+/// `sqlite3BtreeSecureDelete`
+fn bt_secure_delete(d: &mut Db, new_flag: i32) -> i32 {
+    match d.bt.as_mut() {
+        Some(b) => b.secure_delete(new_flag),
+        None => {
+            if new_flag >= 0 {
+                d.stand_in.secure_delete = new_flag;
+            }
+            d.stand_in.secure_delete
+        }
+    }
+}
+
+/// `sqlite3PagerLockingMode`
+fn pager_locking_mode(d: &mut Db, mode: i32) -> i32 {
+    match d.bt.as_mut() {
+        Some(b) => b.pager_mut().locking_mode(mode),
+        None => {
+            if mode >= 0 && !d.stand_in.fixed_locking {
+                d.stand_in.locking_mode = mode;
+            }
+            d.stand_in.locking_mode
+        }
+    }
+}
+
+/// `sqlite3PagerJournalSizeLimit`
+fn pager_journal_size_limit(d: &mut Db, limit: i64) -> i64 {
+    match d.bt.as_mut() {
+        Some(b) => b.pager_mut().journal_size_limit(limit),
+        None => {
+            if limit >= -1 {
+                d.stand_in.journal_size_limit = limit;
+            }
+            d.stand_in.journal_size_limit
+        }
+    }
+}
+
+/// `sqlite3BtreeGetAutoVacuum`
+fn bt_auto_vacuum(d: &Db) -> i32 {
+    d.bt.as_ref()
+        .map_or(d.stand_in.auto_vacuum, |b| i32::from(b.auto_vacuum()))
+}
+
+/// `sqlite3BtreeSetSpillSize`
+fn bt_set_spill_size(d: &mut Db, mx_page: i32) -> i32 {
+    match d.bt.as_mut() {
+        Some(b) => b.set_spill_size(mx_page),
+        None => {
+            if mx_page != 0 {
+                d.stand_in.spill_size = mx_page;
+            }
+            d.stand_in.spill_size
+        }
+    }
+}
+
+/// `setAllPagerFlags`: give each pager the safety level and the flags
+/// that concern it.
+fn set_all_pager_flags(p: &mut Parse) {
+    if !p.db.auto_commit {
+        return;
+    }
+    let f = p.db.flags & (flags::FULL_FSYNC | flags::CKPT_FULL_FSYNC | flags::CACHE_SPILL);
+    for d in &mut p.db.dbs {
+        let level = d.safety_level;
+        if let Some(b) = d.bt.as_mut() {
+            b.set_pager_flags(u32::from(level) | f as u32);
+        }
+    }
+}
+
+/// `sqlite3Pragma`: PRAGMA `[id1.]id2` (`id2` empty when there is no
+/// schema), with `value` if given (after a minus sign, `minus`).
+#[allow(clippy::too_many_lines)]
+pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, minus: bool) {
+    p.vdbe().run_only_once();
+    p.n_mem = 2;
+    let Some((i_db, id)) = two_part_name(p, id1, id2) else {
+        return;
+    };
+    if i_db == 1 && super::build::open_temp_database(p) {
+        return;
+    }
+    let Some(z_left) = name_from_token(p, Some(&id)) else {
+        return;
+    };
+    let z_right: Option<Vec<u8>> = match value {
+        Some(t) if minus => {
+            let mut z = b"-".to_vec();
+            z.extend_from_slice(p.text(t));
+            Some(z)
+        }
+        Some(t) => name_from_token(p, Some(t)),
+        None => None,
+    };
+    let z_db: Option<Vec<u8>> = (id2.n > 0).then(|| p.db.dbs[i_db].name.clone().into_bytes());
+    // (Authorization comes with the authorizer.  SQLITE_FCNTL_PRAGMA: no
+    // VFS of this port claims a pragma, so the file control says
+    // SQLITE_NOTFOUND.)
+    let Some(pragma) = pragma_locate(&z_left) else {
+        return;
+    };
+    if pragma.flags & flg::NEED_SCHEMA != 0 && super::prepare::read_schema(p) != ErrorCode::OK {
+        return;
+    }
+    if pragma.flags & flg::NO_COLUMNS == 0
+        && (pragma.flags & flg::NO_COLUMNS1 == 0 || z_right.is_none())
+    {
+        set_result_column_names(p, pragma);
+    }
+    let zr = z_right.as_deref();
+    let d = i_db as i32;
+    match pragma.typ {
+        typ::DEFAULT_CACHE_SIZE => {
+            p.vdbe().uses_btree(i_db);
+            match zr {
+                None => {
+                    p.n_mem += 2;
+                    let v = p.vdbe();
+                    let a = v.current_addr();
+                    v.add_op2(op::TRANSACTION, d, 0);
+                    v.add_op3(
+                        op::READ_COOKIE,
+                        d,
+                        1,
+                        crate::btree::meta::DEFAULT_CACHE_SIZE as i32,
+                    );
+                    v.add_op2(op::IF_POS, 1, a + 8);
+                    v.add_op2(op::INTEGER, 0, 2);
+                    v.add_op3(op::SUBTRACT, 1, 2, 1);
+                    v.add_op2(op::IF_POS, 1, a + 8);
+                    v.add_op2(op::INTEGER, DEFAULT_CACHE_SIZE, 1);
+                    v.add_op0(op::NOOP);
+                    v.add_op2(op::RESULT_ROW, 1, 1);
+                }
+                Some(z) => {
+                    let size = atoi(z).wrapping_abs();
+                    super::delete::begin_write_operation(p, false, i_db);
+                    p.vdbe().add_op3(
+                        op::SET_COOKIE,
+                        d,
+                        crate::btree::meta::DEFAULT_CACHE_SIZE as i32,
+                        size,
+                    );
+                    let db = &mut p.db.dbs[i_db];
+                    db.cache_size = size;
+                    if let Some(b) = db.bt.as_mut() {
+                        b.set_cache_size(size);
+                    }
+                }
+            }
+        }
+        typ::PAGE_SIZE => match zr {
+            None => {
+                let size = bt_page_size(&p.db.dbs[i_db]);
+                return_single_int(p, i64::from(size));
+            }
+            Some(z) => {
+                p.db.next_pagesize = atoi(z);
+                let n = p.db.next_pagesize;
+                if let Some(b) = p.db.dbs[i_db].bt.as_mut() {
+                    let _ = b.set_page_size(n, 0, false);
+                }
+            }
+        },
+        typ::SECURE_DELETE => {
+            let mut b = -1;
+            if let Some(z) = zr {
+                b = if str_icmp(z, b"fast") == 0 {
+                    2
+                } else {
+                    i32::from(get_boolean(z, 0))
+                };
+            }
+            if id2.n == 0 && b >= 0 {
+                for db in &mut p.db.dbs {
+                    if db.has_bt() {
+                        bt_secure_delete(db, b);
+                    }
+                }
+            }
+            let r = bt_secure_delete(&mut p.db.dbs[i_db], b);
+            return_single_int(p, i64::from(r));
+        }
+        typ::PAGE_COUNT => {
+            p.code_verify_schema(i_db);
+            p.n_mem += 1;
+            let i_reg = p.n_mem;
+            if z_left[0].eq_ignore_ascii_case(&b'p') {
+                p.vdbe().add_op2(op::PAGECOUNT, d, i_reg);
+            } else {
+                let mut x: i64 = 0;
+                if let Some(z) = zr {
+                    let (v, st) = dec_or_hex_to_i64(z);
+                    if st == AtoiStatus::Ok {
+                        x = v.clamp(0, 0xffff_fffe);
+                    }
+                }
+                p.vdbe().add_op3(op::MAX_PGCNT, d, i_reg, x as i32);
+            }
+            p.vdbe().add_op2(op::RESULT_ROW, i_reg, 1);
+        }
+        typ::LOCKING_MODE => {
+            let mut e_mode = get_locking_mode(zr);
+            if id2.n == 0 && e_mode == LOCKINGMODE_QUERY {
+                e_mode = i32::from(p.db.dflt_lock_mode);
+            } else {
+                if id2.n == 0 {
+                    for ii in 2..p.db.dbs.len() {
+                        pager_locking_mode(&mut p.db.dbs[ii], e_mode);
+                    }
+                    p.db.dflt_lock_mode = e_mode as u8;
+                }
+                e_mode = pager_locking_mode(&mut p.db.dbs[i_db], e_mode);
+            }
+            let z: &[u8] = if e_mode == LOCKINGMODE_EXCLUSIVE {
+                b"exclusive"
+            } else {
+                b"normal"
+            };
+            return_single_text(p, Some(z));
+        }
+        typ::JOURNAL_MODE => {
+            let mut e_mode;
+            match zr {
+                None => e_mode = JOURNALMODE_QUERY,
+                Some(z) => {
+                    e_mode = JOURNALMODE_QUERY;
+                    for m in 0..6 {
+                        let name = journal_mode_name(m).expect("a mode");
+                        if crate::util::strings::strnicmp(
+                            Some(z),
+                            Some(name.as_bytes()),
+                            z.len() as i32,
+                        ) == 0
+                        {
+                            e_mode = m;
+                            break;
+                        }
+                    }
+                    if e_mode == JOURNALMODE_OFF && p.db.flags & flags::DEFENSIVE != 0 {
+                        e_mode = JOURNALMODE_QUERY;
+                    }
+                }
+            }
+            let (mut i_db, mut all) = (i_db, id2.n == 0);
+            if e_mode == JOURNALMODE_QUERY && id2.n == 0 {
+                i_db = 0;
+                all = false;
+            }
+            for ii in (0..p.db.dbs.len()).rev() {
+                if p.db.dbs[ii].has_bt() && (ii == i_db || all) {
+                    let v = p.vdbe();
+                    v.uses_btree(ii);
+                    v.add_op3(op::JOURNAL_MODE, ii as i32, 1, e_mode);
+                }
+            }
+            p.vdbe().add_op2(op::RESULT_ROW, 1, 1);
+        }
+        typ::JOURNAL_SIZE_LIMIT => {
+            let mut i_limit: i64 = -2;
+            if let Some(z) = zr {
+                i_limit = dec_or_hex_to_i64(z).0;
+                if i_limit < -1 {
+                    i_limit = -1;
+                }
+            }
+            let r = pager_journal_size_limit(&mut p.db.dbs[i_db], i_limit);
+            return_single_int(p, r);
+        }
+        typ::AUTO_VACUUM => match zr {
+            None => {
+                let r = bt_auto_vacuum(&p.db.dbs[i_db]);
+                return_single_int(p, i64::from(r));
+            }
+            Some(z) => {
+                let e_auto = get_auto_vacuum(z);
+                p.db.next_autovac = e_auto as i8;
+                let ok = match p.db.dbs[i_db].bt.as_mut() {
+                    Some(b) => b.set_auto_vacuum(e_auto as u8).is_ok(),
+                    // (sqlite3BtreeSetAutoVacuum on a stand-in b-tree:
+                    // SQLITE_READONLY once the page size is fixed and
+                    // auto-vacuum would be turned on or off.)
+                    None => {
+                        let s = &mut p.db.dbs[i_db].stand_in;
+                        if s.page_size_fixed && (s.auto_vacuum != 0) != (e_auto != 0) {
+                            false
+                        } else {
+                            s.auto_vacuum = e_auto;
+                            true
+                        }
+                    }
+                };
+                if ok && (e_auto == 1 || e_auto == 2) {
+                    let v = p.vdbe();
+                    let i_addr = v.current_addr();
+                    v.add_op2(op::TRANSACTION, d, 1);
+                    v.add_op3(
+                        op::READ_COOKIE,
+                        d,
+                        1,
+                        crate::btree::meta::LARGEST_ROOT_PAGE as i32,
+                    );
+                    v.add_op2(op::IF, 1, i_addr + 4);
+                    v.add_op2(op::HALT, 0, i32::from(oe::ABORT));
+                    v.add_op3(
+                        op::SET_COOKIE,
+                        d,
+                        crate::btree::meta::INCR_VACUUM as i32,
+                        e_auto - 1,
+                    );
+                    v.uses_btree(i_db);
+                }
+            }
+        },
+        typ::INCREMENTAL_VACUUM => {
+            let mut i_limit = zr.and_then(get_int32).unwrap_or(0);
+            if i_limit <= 0 {
+                i_limit = 0x7fff_ffff;
+            }
+            super::delete::begin_write_operation(p, false, i_db);
+            let v = p.vdbe();
+            v.add_op2(op::INTEGER, i_limit, 1);
+            let addr = v.add_op1(op::INCR_VACUUM, d);
+            v.add_op1(op::RESULT_ROW, 1);
+            v.add_op2(op::ADD_IMM, 1, -1);
+            v.add_op2(op::IF_POS, 1, addr);
+            v.jump_here(addr);
+        }
+        typ::CACHE_SIZE => match zr {
+            None => {
+                let c = p.db.dbs[i_db].cache_size;
+                return_single_int(p, i64::from(c));
+            }
+            Some(z) => {
+                let size = atoi(z);
+                let db = &mut p.db.dbs[i_db];
+                db.cache_size = size;
+                if let Some(b) = db.bt.as_mut() {
+                    b.set_cache_size(size);
+                }
+            }
+        },
+        typ::CACHE_SPILL => match zr {
+            None => {
+                let r = if p.db.flags & flags::CACHE_SPILL == 0 {
+                    0
+                } else {
+                    bt_set_spill_size(&mut p.db.dbs[i_db], 0)
+                };
+                return_single_int(p, i64::from(r));
+            }
+            Some(z) => {
+                let mut size = 1;
+                if let Some(n) = get_int32(z) {
+                    size = n;
+                    bt_set_spill_size(&mut p.db.dbs[i_db], size);
+                }
+                if get_boolean(z, u8::from(size != 0)) {
+                    p.db.flags |= flags::CACHE_SPILL;
+                } else {
+                    p.db.flags &= !flags::CACHE_SPILL;
+                }
+                set_all_pager_flags(p);
+            }
+        },
+        typ::MMAP_SIZE => {
+            if let Some(z) = zr {
+                let mut sz = dec_or_hex_to_i64(z).0;
+                if sz < 0 {
+                    sz = 0; // sqlite3GlobalConfig.szMmap
+                }
+                if id2.n == 0 {
+                    p.db.sz_mmap = sz;
+                }
+                for ii in (0..p.db.dbs.len()).rev() {
+                    let db = &mut p.db.dbs[ii];
+                    if db.has_bt() && (ii == i_db || id2.n == 0) {
+                        match db.bt.as_mut() {
+                            Some(b) => b.set_mmap_limit(sz),
+                            None => {
+                                if db.stand_in.mmap.0 == ErrorCode::OK.0 {
+                                    db.stand_in.mmap.1 = sz.min(MAX_MMAP_SIZE);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // sqlite3_file_control(SQLITE_FCNTL_MMAP_SIZE) with -1: the
+            // current size, or SQLITE_NOTFOUND (an in-memory database).
+            let (rc, sz) = p.db.dbs[i_db].stand_in.mmap;
+            if rc == ErrorCode::OK.0 {
+                return_single_int(p, sz);
+            } else if rc != ErrorCode::NOTFOUND.0 {
+                p.n_err += 1;
+                p.rc = ErrorCode(rc);
+            }
+        }
+        typ::TEMP_STORE => match zr {
+            None => {
+                let t = p.db.temp_store;
+                return_single_int(p, i64::from(t));
+            }
+            Some(z) => change_temp_storage(p, z),
+        },
+        typ::SYNCHRONOUS => match zr {
+            None => {
+                let s = i64::from(p.db.dbs[i_db].safety_level) - 1;
+                return_single_int(p, s);
+            }
+            Some(z) => {
+                if !p.db.auto_commit {
+                    p.error_msg("Safety level may not be changed inside a transaction");
+                } else if i_db != 1 {
+                    let mut level = if z.first().is_some_and(u8::is_ascii_digit) {
+                        atoi(z)
+                    } else {
+                        i32::from(get_safety_level(z, false, 1))
+                    };
+                    level = (level + 1) & SYNCHRONOUS_MASK;
+                    if level == 0 {
+                        level = 1;
+                    }
+                    p.db.dbs[i_db].safety_level = level as u8;
+                    set_all_pager_flags(p);
+                }
+            }
+        },
+        typ::FLAG => match zr {
+            None => {
+                set_result_column_names(p, pragma);
+                let r = p.db.flags & pragma.arg != 0;
+                return_single_int(p, i64::from(r));
+            }
+            Some(z) => {
+                let mut mask = pragma.arg;
+                if !p.db.auto_commit {
+                    mask &= !flags::FOREIGN_KEYS;
+                }
+                if get_boolean(z, 0) {
+                    if mask & flags::WRITE_SCHEMA == 0 || p.db.flags & flags::DEFENSIVE == 0 {
+                        p.db.flags |= mask;
+                    }
+                } else {
+                    p.db.flags &= !mask;
+                    if mask == flags::DEFER_FKS {
+                        p.db.n_deferred_imm_cons = 0;
+                        p.db.n_deferred_cons = 0;
+                    }
+                    if mask & flags::WRITE_SCHEMA != 0 && str_icmp(z, b"reset") == 0 {
+                        p.db.reset_all_schemas();
+                    }
+                }
+                p.vdbe().add_op0(op::EXPIRE);
+                set_all_pager_flags(p);
+            }
+        },
+        typ::TABLE_INFO => {
+            if let Some(z) = zr {
+                table_info(p, pragma, z, z_db.as_deref());
+            }
+        }
+        typ::STATS => {
+            p.n_mem = 5;
+            p.code_verify_schema(i_db);
+            let tabs: Vec<_> = p.db.dbs[i_db]
+                .schema
+                .tbl_hash
+                .iter()
+                .map(|(_, t)| t.clone())
+                .collect();
+            for t in &tabs {
+                multi_load(
+                    p,
+                    1,
+                    vec![
+                        Ml::S(Some(preferred_table_name(&t.name).to_vec())),
+                        Ml::S(None),
+                        Ml::I(i32::from(t.sz_tab_row)),
+                        Ml::I(i32::from(t.n_row_log_est)),
+                        Ml::I(t.tab_flags as i32),
+                    ],
+                    false,
+                );
+                for x in &t.indexes {
+                    multi_load(
+                        p,
+                        2,
+                        vec![
+                            Ml::S(Some(x.name.clone())),
+                            Ml::I(i32::from(x.sz_idx_row)),
+                            Ml::I(i32::from(x.ai_row_log_est[0])),
+                            Ml::I(i32::from(x.has_stat1)),
+                        ],
+                        true,
+                    );
+                    p.vdbe().add_op2(op::RESULT_ROW, 1, 5);
+                }
+            }
+        }
+        typ::INDEX_INFO => {
+            if let Some(z) = zr {
+                index_info(p, pragma, z, z_db.as_deref());
+            }
+        }
+        typ::INDEX_LIST => {
+            if let Some(z) = zr {
+                let found = find_table(p.db, z, z_db.as_deref()).cloned();
+                if let Some(t) = found {
+                    p.n_mem = 5;
+                    p.code_verify_schema(t.i_db);
+                    for (i, x) in t.indexes.iter().enumerate() {
+                        let origin: &[u8] = match x.idx_type {
+                            1 => b"u",
+                            2 => b"pk",
+                            _ => b"c",
+                        };
+                        multi_load(
+                            p,
+                            1,
+                            vec![
+                                Ml::I(i as i32),
+                                Ml::S(Some(x.name.clone())),
+                                Ml::I(i32::from(x.on_error != oe::NONE)),
+                                Ml::S(Some(origin.to_vec())),
+                                Ml::I(i32::from(x.part_idx_where.is_some())),
+                            ],
+                            false,
+                        );
+                    }
+                }
+            }
+        }
+        typ::PRAGMA_LIST => {
+            for pr in PRAGMAS {
+                multi_load(p, 1, vec![Ml::S(Some(pr.name.as_bytes().to_vec()))], false);
+            }
+        }
+        typ::FOREIGN_KEY_LIST => {
+            if let Some(z) = zr {
+                let found = find_table(p.db, z, z_db.as_deref()).cloned();
+                if let Some(t) = found.filter(|t| t.is_ordinary() && !t.fkeys().is_empty()) {
+                    p.n_mem = 8;
+                    p.code_verify_schema(t.i_db);
+                    // (C's list is newest first; the port keeps them oldest
+                    // first.)
+                    for (i, fk) in t.fkeys().iter().rev().enumerate() {
+                        for (j, (i_from, z_col)) in fk.cols.iter().enumerate() {
+                            multi_load(
+                                p,
+                                1,
+                                vec![
+                                    Ml::I(i as i32),
+                                    Ml::I(j as i32),
+                                    Ml::S(Some(fk.to.clone())),
+                                    Ml::S(Some(t.cols[*i_from as usize].name.clone())),
+                                    Ml::S(z_col.clone()),
+                                    Ml::S(Some(action_name(fk.actions[1]).as_bytes().to_vec())),
+                                    Ml::S(Some(action_name(fk.actions[0]).as_bytes().to_vec())),
+                                    Ml::S(Some(b"NONE".to_vec())),
+                                ],
+                                false,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        typ::CASE_SENSITIVE_LIKE => {
+            if let Some(z) = zr {
+                // (sqlite3RegisterLikeFunctions: the LIKE and GLOB
+                // functions come with Phase 7; the setting is kept.)
+                p.db.case_sensitive_like = get_boolean(z, 0);
+            }
+        }
+        typ::ENCODING => match zr {
+            None => {
+                if super::prepare::read_schema(p) != ErrorCode::OK {
+                    return;
+                }
+                let name: &[u8] = match p.db.enc as u8 {
+                    2 => b"UTF-16le",
+                    3 => b"UTF-16be",
+                    _ => b"UTF-8",
+                };
+                return_single_text(p, Some(name));
+            }
+            Some(z) => {
+                if p.db.m_db_flags & DBFLAG_ENCODING_FIXED == 0 {
+                    const NAMES: [(&[u8], u8); 8] = [
+                        (b"UTF8", 1),
+                        (b"UTF-8", 1),
+                        (b"UTF-16le", 2),
+                        (b"UTF-16be", 3),
+                        (b"UTF16le", 2),
+                        (b"UTF16be", 3),
+                        (b"UTF-16", 0),
+                        (b"UTF16", 0),
+                    ];
+                    match NAMES.iter().find(|(n, _)| str_icmp(n, z) == 0) {
+                        Some((_, e)) => {
+                            // SQLITE_UTF16NATIVE is little-endian here.
+                            let enc = if *e == 0 { 2 } else { *e };
+                            p.db.dbs[0].schema.enc = enc;
+                            p.db.set_text_encoding(enc);
+                        }
+                        None => {
+                            p.error_msg(format!("unsupported encoding: {}", bstr(z)));
+                        }
+                    }
+                }
+            }
+        },
+        typ::HEADER_VALUE => {
+            let i_cookie = pragma.arg as i32;
+            p.vdbe().uses_btree(i_db);
+            match zr {
+                Some(z) if pragma.flags & flg::READ_ONLY == 0 => {
+                    let defensive = p.db.flags & flags::DEFENSIVE != 0;
+                    let v = p.vdbe();
+                    v.add_op2(op::TRANSACTION, d, 1);
+                    let a = v.add_op3(op::SET_COOKIE, d, i_cookie, atoi(z));
+                    v.change_p5(1);
+                    if i_cookie == crate::btree::meta::SCHEMA_VERSION as i32 && defensive {
+                        v.change_opcode(a, op::NOOP);
+                    }
+                }
+                _ => {
+                    let v = p.vdbe();
+                    v.add_op2(op::TRANSACTION, d, 0);
+                    v.add_op3(op::READ_COOKIE, d, 1, i_cookie);
+                    v.add_op2(op::RESULT_ROW, 1, 1);
+                    v.reusable();
+                }
+            }
+        }
+        typ::WAL_CHECKPOINT => {
+            let i_bt = if id2.z.is_some() { d } else { MAX_DB };
+            let mut e_mode = 0; // SQLITE_CHECKPOINT_PASSIVE
+            if let Some(z) = zr {
+                for (name, m) in [
+                    (&b"full"[..], 1),
+                    (b"restart", 2),
+                    (b"truncate", 3),
+                    (b"noop", -1),
+                ] {
+                    if str_icmp(z, name) == 0 {
+                        e_mode = m;
+                        break;
+                    }
+                }
+            }
+            p.n_mem = 3;
+            let v = p.vdbe();
+            v.add_op3(op::CHECKPOINT, i_bt, e_mode, 1);
+            v.add_op2(op::RESULT_ROW, 1, 3);
+        }
+        typ::WAL_AUTOCHECKPOINT => {
+            if let Some(z) = zr {
+                // sqlite3_wal_autocheckpoint
+                let n = atoi(z);
+                p.db.wal_autocheckpoint = n.max(0);
+            }
+            let n = p.db.wal_autocheckpoint;
+            return_single_int(p, i64::from(n));
+        }
+        typ::SHRINK_MEMORY => {
+            // (sqlite3_db_release_memory: each pager lets go of the pages
+            // it can.)
+            for db in &mut p.db.dbs {
+                if let Some(b) = db.bt.as_mut() {
+                    b.pager_mut().shrink();
+                }
+            }
+        }
+        typ::SOFT_HEAP_LIMIT => {
+            if let Some(z) = zr {
+                let (n, st) = dec_or_hex_to_i64(z);
+                if st == AtoiStatus::Ok {
+                    crate::malloc::soft_heap_limit64(n);
+                }
+            }
+            let n = crate::malloc::soft_heap_limit64(-1);
+            return_single_int(p, n);
+        }
+        typ::HARD_HEAP_LIMIT => {
+            if let Some(z) = zr {
+                let (n, st) = dec_or_hex_to_i64(z);
+                if st == AtoiStatus::Ok {
+                    let prior = crate::malloc::hard_heap_limit64(-1);
+                    if n > 0 && (prior == 0 || prior > n) {
+                        crate::malloc::hard_heap_limit64(n);
+                    }
+                }
+            }
+            let n = crate::malloc::hard_heap_limit64(-1);
+            return_single_int(p, n);
+        }
+        typ::THREADS => {
+            if let Some(z) = zr {
+                let (n, st) = dec_or_hex_to_i64(z);
+                if st == AtoiStatus::Ok && n >= 0 {
+                    p.db.set_limit(limit::WORKER_THREADS, (n & 0x7fff_ffff) as i32);
+                }
+            }
+            let n = p.limit(limit::WORKER_THREADS);
+            return_single_int(p, i64::from(n));
+        }
+        typ::ANALYSIS_LIMIT => {
+            if let Some(z) = zr {
+                let (n, st) = dec_or_hex_to_i64(z);
+                if st == AtoiStatus::Ok && n >= 0 {
+                    p.db.n_analysis_limit = (n & 0x7fff_ffff) as i32;
+                }
+            }
+            let n = p.db.n_analysis_limit;
+            return_single_int(p, i64::from(n));
+        }
+        typ::BUSY_TIMEOUT => {
+            if let Some(n) = zr.and_then(get_int32) {
+                // sqlite3_busy_timeout
+                p.db.busy_timeout = n.max(0);
+            }
+            let n = p.db.busy_timeout;
+            return_single_int(p, i64::from(n));
+        }
+        // (TABLE_LIST and DATABASE_LIST need the b-trees' file names and
+        // view column counts compiled at prepare time, COLLATION_LIST,
+        // FUNCTION_LIST and MODULE_LIST the registries of Phase 7 and 8,
+        // COMPILE_OPTIONS the compile-time options, LOCK_STATUS the file
+        // locks, TEMP_STORE_DIRECTORY a writable directory; FOREIGN_KEY_CHECK,
+        // INTEGRITY_CHECK and OPTIMIZE come next.)
+        _ => {
+            p.not_yet("PRAGMA");
+        }
+    }
+}
+
+/// `changeTempStorage` (and `invalidateTempStorage`).
+fn change_temp_storage(p: &mut Parse, z: &[u8]) {
+    let ts = get_temp_store(z);
+    if p.db.temp_store == ts {
+        return;
+    }
+    if p.db.dbs.get(1).is_some_and(Db::has_bt) {
+        if !p.db.auto_commit {
+            p.error_msg("temporary storage cannot be changed from within a transaction");
+            return;
+        }
+        // (The TEMP database is closed and the schemas forgotten.)
+        p.db.dbs[1].bt = None;
+        p.db.dbs[1].bt_stand_in = false;
+        p.db.reset_all_schemas();
+    }
+    p.db.temp_store = ts;
+}
+
+/// PRAGMA table_info and table_xinfo.
+fn table_info(p: &mut Parse, pragma: &PragmaName, z: &[u8], z_db: Option<&[u8]>) {
+    code_verify_named_schema(p, z_db);
+    let saved = p.suppress_err;
+    let found = locate_table(p, super::build::LOCATE_NOERR, z, z_db);
+    p.suppress_err = saved;
+    let Some((i_db, name)) = found else { return };
+    p.n_mem = 7;
+    let tref = super::ast::TabRef::Schema {
+        i_db,
+        name: name.clone(),
+    };
+    super::select_prep::view_get_column_names(p, &tref);
+    let Some(t) = p.db.dbs[i_db].schema.tbl_hash.find(&name).cloned() else {
+        return;
+    };
+    let pk = t.primary_key_index().map(|k| t.indexes[k].clone());
+    let mut n_hidden = 0;
+    for (i, c) in t.cols.iter().enumerate() {
+        let mut is_hidden = 0;
+        if c.col_flags & colflag::NOINSERT != 0 {
+            if pragma.arg == 0 {
+                n_hidden += 1;
+                continue;
+            }
+            is_hidden = if c.col_flags & colflag::VIRTUAL != 0 {
+                2
+            } else if c.col_flags & colflag::STORED != 0 {
+                3
+            } else {
+                1
+            };
+        }
+        let k = if c.col_flags & colflag::PRIMKEY == 0 {
+            0
+        } else if let Some(pk) = &pk {
+            let mut k = 1;
+            while k <= t.cols.len() && pk.ai_column.get(k - 1).copied() != Some(i as i16) {
+                k += 1;
+            }
+            k as i32
+        } else {
+            1
+        };
+        let dflt = if is_hidden >= 2 {
+            None
+        } else {
+            t.column_expr(i).and_then(|e| e.token.clone())
+        };
+        let mut vals = vec![
+            Ml::I(i as i32 - n_hidden),
+            Ml::S(Some(c.name.clone())),
+            Ml::S(Some(column_type(c, b"").to_vec())),
+            Ml::I(i32::from(c.not_null != 0)),
+            Ml::S(dflt),
+            Ml::I(k),
+        ];
+        if pragma.arg != 0 {
+            vals.push(Ml::I(is_hidden));
+        }
+        multi_load(p, 1, vals, false);
+    }
+}
+
+/// PRAGMA index_info and index_xinfo.
+fn index_info(p: &mut Parse, pragma: &PragmaName, z: &[u8], z_db: Option<&[u8]>) {
+    let mut found = find_index(p.db, z, z_db).map(|(_, t, x)| (t.clone(), x.clone()));
+    if found.is_none() {
+        let saved = p.suppress_err;
+        let loc = locate_table(p, super::build::LOCATE_NOERR, z, z_db);
+        p.suppress_err = saved;
+        if let Some((d, name)) = loc {
+            if let Some(t) = p.db.dbs[d].schema.tbl_hash.find(&name) {
+                if !t.has_rowid() {
+                    if let Some(k) = t.primary_key_index() {
+                        found = Some((t.clone(), t.indexes[k].clone()));
+                    }
+                }
+            }
+        }
+    }
+    let Some((t, x)) = found else { return };
+    let mx = if pragma.arg != 0 {
+        p.n_mem = 6;
+        usize::from(x.n_column)
+    } else {
+        p.n_mem = 3;
+        usize::from(x.n_key_col)
+    };
+    p.code_verify_schema(x.i_db);
+    for i in 0..mx {
+        let cnum = x.ai_column[i];
+        let cname = (cnum >= 0).then(|| t.cols[cnum as usize].name.clone());
+        multi_load(
+            p,
+            1,
+            vec![Ml::I(i as i32), Ml::I(i32::from(cnum)), Ml::S(cname)],
+            true,
+        );
+        if pragma.arg != 0 {
+            multi_load(
+                p,
+                4,
+                vec![
+                    Ml::I(i32::from(x.sort_order[i])),
+                    Ml::S(Some(x.coll[i].clone())),
+                    Ml::I(i32::from(i < usize::from(x.n_key_col))),
+                ],
+                true,
+            );
+        }
+        let n = p.n_mem;
+        p.vdbe().add_op2(op::RESULT_ROW, 1, n);
+    }
+}

@@ -186,6 +186,9 @@ fn programs_match_c() {
         let (mut col_flags, mut like_builtin) = (0u64, true);
         let mut db_enc = Encoding::Utf8;
         let mut auto_commit = true;
+        let mut conn_settings: Vec<i64> = Vec::new();
+        let mut pager_settings: Vec<Option<sqlite3::connection::PagerSettings>> = Vec::new();
+        let mut cache_sizes: Vec<Option<(u8, i32)>> = Vec::new();
         while i < lines.len()
             && matches!(lines[i].as_bytes().first(), Some(b'F' | b'B' | b'r' | b'a'))
         {
@@ -200,6 +203,7 @@ fn programs_match_c() {
                         _ => Encoding::Utf8,
                     };
                     auto_commit = g.get(4).copied() != Some("0");
+                    conn_settings = g[5..].iter().map(|x| x.parse().unwrap()).collect();
                 }
                 "B" => {
                     let src = (g[3] == "1").then(|| SchemaRows {
@@ -209,6 +213,24 @@ fn programs_match_c() {
                     let name = String::from_utf8(unhex(g[2])).unwrap();
                     dbs.push((name, g[4].parse().unwrap(), src));
                     sharable.push(g.get(6).copied() == Some("1"));
+                    if g.len() > 16 {
+                        let n = |k: usize| g[k].parse::<i64>().unwrap();
+                        pager_settings.push(Some(sqlite3::connection::PagerSettings {
+                            page_size: n(7) as i32,
+                            secure_delete: n(8) as i32,
+                            locking_mode: n(9) as i32,
+                            journal_size_limit: n(10),
+                            auto_vacuum: n(11) as i32,
+                            spill_size: n(12) as i32,
+                            mmap: (n(13) as i32, n(14)),
+                            fixed_locking: n(17) != 0 || n(18) != 0,
+                            page_size_fixed: n(19) != 0,
+                        }));
+                        cache_sizes.push(Some((n(15) as u8, n(16) as i32)));
+                    } else {
+                        pager_settings.push(None);
+                        cache_sizes.push(None);
+                    }
                 }
                 "r" => {
                     let r = rows[&g[1].parse::<usize>().unwrap()].clone();
@@ -254,6 +276,16 @@ fn programs_match_c() {
         let mut db = Connection::new(db_enc);
         db.flags = (db.flags
             & !(flags::FULL_COL_NAMES
+                | flags::FULL_FSYNC
+                | flags::CKPT_FULL_FSYNC
+                | flags::CACHE_SPILL
+                | flags::NULL_CALLBACK
+                | flags::CELL_SIZE_CK
+                | flags::IGNORE_CHECKS
+                | flags::LEGACY_ALTER
+                | flags::QUERY_ONLY
+                | flags::READ_UNCOMMIT
+                | flags::NO_SCHEMA_ERROR
                 | flags::SHORT_COL_NAMES
                 | flags::AUTO_INDEX
                 | flags::REVERSE_ORDER
@@ -294,6 +326,28 @@ fn programs_match_c() {
         }
         for (d, s) in db.dbs.iter_mut().zip(&sharable) {
             d.sharable = *s;
+        }
+        // The pager and b-tree settings, and the connection's (step 8f).
+        for ((d, ps), cs) in db.dbs.iter_mut().zip(&pager_settings).zip(&cache_sizes) {
+            if let Some(ps) = ps {
+                d.stand_in = ps.clone();
+            }
+            if let Some((safety, cache)) = cs {
+                d.safety_level = *safety;
+                d.cache_size = *cache;
+            }
+        }
+        if conn_settings.len() >= 9 {
+            let c = &conn_settings;
+            db.temp_store = c[0] as u8;
+            db.dflt_lock_mode = c[1] as u8;
+            db.n_analysis_limit = c[2] as i32;
+            db.busy_timeout = c[3] as i32;
+            db.sz_mmap = c[4];
+            db.limits[sqlite3::connection::limit::WORKER_THREADS] = c[5] as i32;
+            db.wal_autocheckpoint = c[6] as i32;
+            sqlite3::malloc::soft_heap_limit64(c[7]);
+            sqlite3::malloc::hard_heap_limit64(c[8]);
         }
         sqlite3::os::set_prng_seed(1);
         sqlite3::random::randomness(&mut []);

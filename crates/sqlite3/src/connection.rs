@@ -85,8 +85,11 @@ pub struct Db {
     /// `pBt`: the b-tree, or `None` (an unopened TEMP database).
     pub bt: Option<Btree>,
     /// The database's schema was given as rows (the golden tests), standing
-    /// in for an open b-tree: [`Db::has_bt`] is true.
+    /// in for an open b-tree: [`Db::has_bt`] is true, and the settings of
+    /// [`Db::stand_in`] are those of the b-tree and pager.
     pub bt_stand_in: bool,
+    /// The b-tree and pager settings of a stand-in b-tree.
+    pub stand_in: PagerSettings,
     /// `safety_level`: `PAGER_SYNCHRONOUS_*`.
     pub safety_level: u8,
     /// `pSchema->schema_cookie`
@@ -123,6 +126,7 @@ impl Db {
             name: name.into(),
             bt,
             bt_stand_in: false,
+            stand_in: PagerSettings::default(),
             safety_level: 3,
             schema_cookie: 0,
             generation: 0,
@@ -175,6 +179,32 @@ pub const DBFLAG_INTERNAL_FUNC: u32 = 0x0020;
 /// `DBFLAG_EncodingFixed`: the text encoding can no longer change.
 pub const DBFLAG_ENCODING_FIXED: u32 = 0x0040;
 
+/// The settings of a b-tree and its pager that pragmas read and set, kept
+/// for a database whose b-tree is a stand-in ([`Db::bt_stand_in`]).
+#[derive(Debug, Clone, Default)]
+pub struct PagerSettings {
+    /// `sqlite3BtreeGetPageSize`
+    pub page_size: i32,
+    /// `sqlite3BtreeSecureDelete(pBt, -1)`
+    pub secure_delete: i32,
+    /// `sqlite3PagerLockingMode(pPager, QUERY)`
+    pub locking_mode: i32,
+    /// `sqlite3PagerJournalSizeLimit(pPager, -2)`
+    pub journal_size_limit: i64,
+    /// `sqlite3BtreeGetAutoVacuum`
+    pub auto_vacuum: i32,
+    /// `sqlite3BtreeSetSpillSize(pBt, 0)`
+    pub spill_size: i32,
+    /// The result of `SQLITE_FCNTL_MMAP_SIZE` and the size it gives.
+    pub mmap: (i32, i64),
+    /// The pager's `tempFile`, and whether its WAL is in heap memory: the
+    /// locking mode cannot change then.
+    pub fixed_locking: bool,
+    /// `BTS_PAGESIZE_FIXED`: the page size (and whether there is
+    /// auto-vacuum) can no longer change.
+    pub page_size_fixed: bool,
+}
+
 /// `db->init`: the state of reading a schema (`sqlite3InitOne`).
 #[derive(Debug, Clone, Default)]
 pub struct InitState {
@@ -196,6 +226,12 @@ pub struct InitState {
 pub mod flags {
     #![allow(missing_docs)]
     pub const COUNT_ROWS: u64 = 0x0001 << 32;
+    pub const FULL_FSYNC: u64 = 0x0000_0008;
+    pub const CKPT_FULL_FSYNC: u64 = 0x0000_0010;
+    pub const CACHE_SPILL: u64 = 0x0000_0020;
+    pub const NULL_CALLBACK: u64 = 0x0000_0100;
+    pub const CELL_SIZE_CK: u64 = 0x0020_0000;
+    pub const LEGACY_ALTER: u64 = 0x0400_0000;
     pub const READ_UNCOMMIT: u64 = 0x0004 << 32;
     pub const QUERY_ONLY: u64 = 0x0010_0000;
     pub const DEFER_FKS: u64 = 0x0008_0000;
@@ -246,8 +282,26 @@ pub struct Connection {
     pub m_db_flags: u32,
     /// `dbOptFlags`: the optimizations turned off (`SQLITE_TESTCTRL_OPTIMIZATIONS`).
     pub db_opt_flags: u32,
+    /// `PRAGMA case_sensitive_like` (C registers the LIKE and GLOB
+    /// functions again, `sqlite3RegisterLikeFunctions`).
+    pub case_sensitive_like: bool,
     /// `nAnalysisLimit`: `PRAGMA analysis_limit`, 0 for none.
     pub n_analysis_limit: i32,
+    /// `temp_store`: 1 for files, 2 for memory, 0 for the default.
+    pub temp_store: u8,
+    /// `dfltLockMode`: the locking mode of databases attached later.
+    pub dflt_lock_mode: u8,
+    /// `busyTimeout`: milliseconds (`PRAGMA busy_timeout`).
+    pub busy_timeout: i32,
+    /// `szMmap`: the mmap size of databases attached later.
+    pub sz_mmap: i64,
+    /// The frames after which the default WAL hook checkpoints, or 0 if
+    /// another hook is set (`db->pWalArg` with `sqlite3WalDefaultHook`).
+    pub wal_autocheckpoint: i32,
+    /// `nextAutovac`: the auto-vacuum setting of a database made next.
+    pub next_autovac: i8,
+    /// `nextPagesize`: the page size of a database made next.
+    pub next_pagesize: i32,
     /// `nVdbeRead`: running statements that read.
     pub n_vdbe_read: i32,
     /// `nVdbeWrite`: running statements that write.
@@ -360,7 +414,15 @@ impl Connection {
             n_deferred_imm_cons: 0,
             m_db_flags: 0,
             db_opt_flags: 0,
+            case_sensitive_like: false,
             n_analysis_limit: 0,
+            temp_store: 0,
+            dflt_lock_mode: 0,
+            busy_timeout: 0,
+            sz_mmap: 0,
+            wal_autocheckpoint: 1000,
+            next_autovac: -1,
+            next_pagesize: 0,
             n_vdbe_read: 0,
             n_vdbe_write: 0,
             n_v_destroy: 0,
@@ -396,6 +458,31 @@ impl Connection {
     /// `db->aLimit[i]`
     pub fn limit(&self, i: usize) -> i32 {
         self.limits[i]
+    }
+
+    /// `sqlite3_limit` with a new value: set limit `i` to `n`, at most its
+    /// hard limit (which for the worker threads is
+    /// `SQLITE_MAX_WORKER_THREADS`, 8); the old value.
+    pub fn set_limit(&mut self, i: usize, n: i32) -> i32 {
+        let old = self.limits[i];
+        if n >= 0 {
+            let hard = if i == limit::WORKER_THREADS {
+                8
+            } else {
+                DEFAULT_LIMITS[i]
+            };
+            self.limits[i] = n.min(hard);
+        }
+        old
+    }
+
+    /// `sqlite3SetTextEncoding`: the connection's text encoding.
+    pub fn set_text_encoding(&mut self, enc: u8) {
+        self.enc = match enc {
+            2 => Encoding::Utf16le,
+            3 => Encoding::Utf16be,
+            _ => Encoding::Utf8,
+        };
     }
 }
 

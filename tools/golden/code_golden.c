@@ -146,8 +146,33 @@ static char *snapshot(sqlite3 *db){
       }
       sqlite3_finalize(pStmt);
       sqlite3_free(zSql);
-      fprintf(f, " %d %d %d\n", db->aDb[i].pSchema->file_format, mx,
-              sqlite3BtreeSharable(pBt));
+      {
+        /* The pager and b-tree settings pragmas read (step 8f): page size,
+        ** secure_delete, locking mode, journal size limit, auto_vacuum,
+        ** spill size, the mmap size file-control's result and value,
+        ** safety level and cache size. */
+        Pager *pPager = sqlite3BtreePager(pBt);
+        sqlite3_int64 sz = -1;
+        int rcMmap = sqlite3_file_control(db, zDb, SQLITE_FCNTL_MMAP_SIZE, &sz);
+        int pgsz, secdel, lockmode, av, spill;
+        i64 jsl;
+        sqlite3_mutex_enter(db->mutex);
+        sqlite3BtreeEnter(pBt);
+        pgsz = sqlite3BtreeGetPageSize(pBt);
+        secdel = sqlite3BtreeSecureDelete(pBt, -1);
+        lockmode = sqlite3PagerLockingMode(pPager, PAGER_LOCKINGMODE_QUERY);
+        jsl = sqlite3PagerJournalSizeLimit(pPager, -2);
+        av = sqlite3BtreeGetAutoVacuum(pBt);
+        spill = sqlite3BtreeSetSpillSize(pBt, 0);
+        sqlite3BtreeLeave(pBt);
+        sqlite3_mutex_leave(db->mutex);
+        fprintf(f, " %d %d %d %d %d %d %lld %d %d %d %lld %d %d %d %d %d\n",
+                db->aDb[i].pSchema->file_format, mx, sqlite3BtreeSharable(pBt),
+                pgsz, secdel, lockmode, (long long)jsl, av, spill, rcMmap, (long long)sz, db->aDb[i].safety_level,
+                db->aDb[i].pSchema->cache_size, pPager->tempFile,
+                pagerUseWal(pPager) && sqlite3WalHeapMemory(pPager->pWal),
+                (pBt->pBt->btsFlags & BTS_PAGESIZE_FIXED)!=0);
+      }
       zSql = sqlite3_mprintf(
           "SELECT type,name,tbl_name,rootpage,sql FROM \"%w\".%s ORDER BY rowid",
           zDb, i==1 ? "sqlite_temp_master" : "sqlite_master");
@@ -239,15 +264,26 @@ static void doStatement(sqlite3 *db, const char *zSql, int nSql){
   zSnap = snapshot(db);
   {
     FuncDef *pLike = sqlite3FindFunction(db, "like", 2, SQLITE_UTF8, 0);
-    char *zF = sqlite3_mprintf("F %llx %d %d %d\n",
+    /* The connection flags the code generator and the pragmas read, and
+    ** (step 8f) the connection settings pragmas report. */
+    char *zF = sqlite3_mprintf("F %llx %d %d %d %d %d %d %d %lld %d %d %lld %lld\n",
         (unsigned long long)(db->flags & (SQLITE_FullColNames|SQLITE_ShortColNames
                                           |SQLITE_AutoIndex|SQLITE_ReverseOrder
                                           |SQLITE_WriteSchema|SQLITE_Defensive
                                           |SQLITE_CountRows|SQLITE_ForeignKeys
                                           |SQLITE_DeferFKs|SQLITE_RecTriggers
-                                          |SQLITE_EnableTrigger|SQLITE_TrustedSchema)),
+                                          |SQLITE_EnableTrigger|SQLITE_TrustedSchema
+                                          |SQLITE_FullFSync|SQLITE_CkptFullFSync
+                                          |SQLITE_CacheSpill|SQLITE_NullCallback
+                                          |SQLITE_CellSizeCk|SQLITE_IgnoreChecks
+                                          |SQLITE_LegacyAlter|SQLITE_QueryOnly
+                                          |SQLITE_ReadUncommit|SQLITE_NoSchemaError)),
         pLike ? (pLike->funcFlags & SQLITE_FUNC_CONSTANT)!=0 : 1, ENC(db),
-        db->autoCommit);
+        db->autoCommit, db->temp_store, db->dfltLockMode, db->nAnalysisLimit,
+        db->busyTimeout, (long long)db->szMmap,
+        db->aLimit[SQLITE_LIMIT_WORKER_THREADS],
+        db->xWalCallback==sqlite3WalDefaultHook ? SQLITE_PTR_TO_INT(db->pWalArg) : 0,
+        (long long)sqlite3_soft_heap_limit64(-1), (long long)sqlite3_hard_heap_limit64(-1));
     char *zNew = sqlite3_mprintf("%s%s", zF, zSnap);
     sqlite3_free(zF);
     free(zSnap);
