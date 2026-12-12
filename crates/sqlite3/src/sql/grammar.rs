@@ -847,7 +847,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             95 /* oneselect ::= mvalues */ => {
                 let mut s = r[0].minor.select();
                 if let Some(s) = &mut s {
-                    multi_values_end(s);
+                    multi_values_end(self.p, s);
                 }
                 Minor::Select(s)
             }

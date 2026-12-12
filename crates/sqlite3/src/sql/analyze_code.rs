@@ -249,7 +249,17 @@ fn analyze_one_table(
         return;
     }
     let i_db = tab.i_db;
-    // (Authorization comes with the authorizer.)
+    let z_db = p.db.dbs[i_db].name.clone().into_bytes();
+    if super::auth::auth_check(
+        p,
+        super::auth::action::ANALYZE,
+        Some(&tab.name),
+        None,
+        Some(&z_db),
+    ) != super::auth::OK
+    {
+        return;
+    }
     p.table_lock(i_db, tab.tnum, false, &tab.name);
     let i_tab_cur = i_tab;
     let i_idx_cur = i_tab + 1;

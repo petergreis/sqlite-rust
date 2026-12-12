@@ -472,34 +472,147 @@ pub fn add_expr_id_list_term(
     l
 }
 
-/// `sqlite3MultiValues`: add a row to a multi-row VALUES.
+/// `exprListIsNoAffinity`: whether `row` is constant and none of its
+/// terms has an affinity.
+fn expr_list_is_no_affinity(p: &mut Parse, row: Option<&mut ExprList>) -> bool {
+    let Some(row) = row else { return true };
+    if !expr_list_is_constant(p, row, false) {
+        return false;
+    }
+    row.a.iter().all(|it| {
+        it.expr
+            .as_deref()
+            .map_or(true, |e| super::exprinfo::expr_affinity(p.db, e) == 0)
+    })
+}
+
+/// `sqlite3ExprListIsConstant`: whether every term of `l` is constant
+/// (`no_is`: and not an IS operator).
+fn expr_list_is_constant(p: &mut Parse, l: &mut ExprList, no_is: bool) -> bool {
+    let code = if no_is { 6 } else { 1 };
+    l.a.iter_mut().all(|it| {
+        it.expr.as_deref_mut().map_or(true, |e| {
+            super::expr::expr_is_const_code(Some(&*p), e, code)
+        })
+    })
+}
+
+/// `sqlite3MultiValues`: add the row `row` to the multi-row VALUES `left`.
 ///
-/// C builds a VALUES of constant rows as a co-routine, coding each row as
-/// it is parsed.  Until the code generator is ported, every VALUES is
-/// built the other way C has, as a compound SELECT (`UNION ALL`) of
+/// When the rows are constants (and not in a WITH statement, a schema
+/// being read or a special parse), the VALUES becomes a co-routine whose
+/// rows are coded as they are parsed: `left` becomes `SELECT * FROM
+/// (co-routine)`.  Otherwise it is a compound SELECT (`UNION ALL`) of
 /// one-row VALUES.
 pub fn multi_values(
     p: &mut Parse,
     mut left: Box<Select>,
     row: Option<Box<ExprList>>,
 ) -> Box<Select> {
-    let mut f = sf::VALUES | sf::MULTI_VALUE;
-    if left.src.as_ref().is_some_and(|s| !s.a.is_empty()) {
-        multi_values_end(&mut left);
-        f = sf::VALUES;
-    } else if left.prior.is_some() {
-        f &= left.sel_flags;
+    let Some(mut row) = row else { return left };
+    let use_compound = p.b_has_with
+        || p.db.init.busy != 0
+        || !expr_list_is_constant(p, &mut row, true)
+        || (left.src.as_ref().map_or(true, |s| s.a.is_empty())
+            && !expr_list_is_no_affinity(p, left.e_list.as_deref_mut()))
+        || p.e_parse_mode != 0
+        || p.db.multi_values_compound;
+    if use_compound {
+        // The co-routine method cannot be used: UNION ALL.
+        let mut f = sf::VALUES | sf::MULTI_VALUE;
+        if left.src.as_ref().is_some_and(|s| !s.a.is_empty()) {
+            multi_values_end(p, &mut left);
+            f = sf::VALUES;
+        } else if left.prior.is_some() {
+            f &= left.sel_flags;
+        }
+        let mut s = select_new(p, Some(row), None, None, None, None, None, f, None);
+        left.sel_flags &= !sf::MULTI_VALUE;
+        s.op = tk::ALL;
+        s.prior = Some(left);
+        return s;
     }
-    let mut s = select_new(p, row, None, None, None, None, None, f, None);
-    left.sel_flags &= !sf::MULTI_VALUE;
-    s.op = tk::ALL;
-    s.prior = Some(left);
-    s
+    if left.src.as_ref().map_or(true, |s| s.a.is_empty()) {
+        // Start the co-routine, and make the SELECT that reads it.
+        p.vdbe();
+        let mut ret = select_new(p, None, None, None, None, None, None, 0, None);
+        // Read the schema now, for the right text encoding.
+        if p.db.m_db_flags & crate::connection::DBFLAG_SCHEMA_KNOWN_OK == 0 {
+            super::prepare::read_schema(p);
+        }
+        ret.prior = left.prior.take();
+        ret.op = left.op;
+        if ret.prior.is_some() {
+            ret.sel_flags |= sf::VALUES;
+        }
+        left.op = tk::SELECT;
+        let src = ret.src.get_or_insert_with(Default::default);
+        src.a.push(SrcItem::default());
+        src.n_alloc = src.n_alloc.max(1);
+        let item = &mut src.a[0];
+        item.fg.via_coroutine = true;
+        item.i_cursor = -1;
+        item.u1 = SrcU1::NRow(2);
+        let n_expr = left.e_list.as_ref().map_or(0, |l| l.a.len()) as i32;
+        attach_subquery(item, left);
+        let SrcU4::Subq(q) = &mut item.u4 else {
+            unreachable!()
+        };
+        q.addr_fill_sub = p.current_addr() + 1;
+        p.n_mem += 1;
+        q.reg_return = p.n_mem;
+        p.vdbe().add_op3(
+            crate::vdbe::opcodes::op::INIT_COROUTINE,
+            q.reg_return,
+            0,
+            q.addr_fill_sub,
+        );
+        let mut dest =
+            super::selectcode::SelectDest::new(super::selectcode::srt::COROUTINE, q.reg_return);
+        // Two unused registers before the co-routine's output, which
+        // sqlite3Insert uses directly.
+        dest.i_sdst = p.n_mem + 3;
+        dest.n_sdst = n_expr;
+        p.n_mem += 2 + n_expr;
+        q.select.sel_flags |= sf::MULTI_VALUE;
+        super::selectcode::select_code(p, &mut q.select, &mut dest);
+        q.reg_result = dest.i_sdst;
+        left = ret;
+    } else {
+        let item = &mut left.src.as_mut().expect("a FROM clause").a[0];
+        if let SrcU1::NRow(n) = &mut item.u1 {
+            *n += 1;
+        }
+    }
+    if p.n_err == 0 {
+        let item = &left.src.as_ref().expect("a FROM clause").a[0];
+        let SrcU4::Subq(q) = &item.u4 else {
+            return left;
+        };
+        let n = q.select.e_list.as_ref().map_or(0, |l| l.a.len());
+        if n != row.a.len() {
+            super::resolve::wrong_num_terms_error(p, q.select.sel_flags, q.select.op);
+        } else {
+            let (reg_result, reg_return) = (q.reg_result, q.reg_return);
+            super::exprcode::expr_code_expr_list(p, &mut row, reg_result, 0, 0);
+            p.vdbe()
+                .add_op1(crate::vdbe::opcodes::op::YIELD, reg_return);
+        }
+    }
+    left
 }
 
-/// `sqlite3MultiValuesEnd`: finish a co-routine VALUES (there are none
-/// yet; see [`multi_values`]).
-pub fn multi_values_end(_s: &mut Select) {}
+/// `sqlite3MultiValuesEnd`: finish the co-routine of a multi-row VALUES.
+pub fn multi_values_end(p: &mut Parse, s: &mut Select) {
+    let Some(item) = s.src.as_ref().and_then(|l| l.a.first()) else {
+        return;
+    };
+    if let SrcU4::Subq(q) = &item.u4 {
+        let (reg_return, addr) = (q.reg_return, q.addr_fill_sub);
+        p.vdbe().end_coroutine(reg_return);
+        p.vdbe().jump_here(addr - 1);
+    }
+}
 
 /// `sqlite3ExprListToValues`: the right-hand side of `(a, b) IN ((1, 2),
 /// (3, 4))` as a VALUES.

@@ -2582,9 +2582,8 @@ pub fn column_default(p: &mut Parse, tab: &super::schema::Table, i: usize, i_reg
     let c = &tab.cols[i];
     if c.i_dflt != 0 {
         let enc = p.db.enc;
-        if let Some(v) = tab
-            .column_expr(i)
-            .and_then(|e| value_from_expr_top(e, enc, c.affinity))
+        if let Some(v) = super::auth::column_expr_auth(p, tab, i)
+            .and_then(|e| value_from_expr_top(&e, enc, c.affinity))
         {
             p.vdbe().append_p4(P4::Mem(Box::new(v)));
         }

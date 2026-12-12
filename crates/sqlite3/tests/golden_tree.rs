@@ -165,6 +165,9 @@ fn trees_match_c() {
     let full = full_trees();
     let lines: Vec<&str> = golden.lines().collect();
     let mut db = Connection::new(Encoding::Utf8);
+    // (tools/golden/tree_patch.py makes C build every multi-row VALUES
+    // as a compound.)
+    db.multi_values_compound = true;
     let (mut n, mut n_strict, mut n_trees) = (0, 0, 0);
     let mut failures = Vec::new();
     let mut i = 0;

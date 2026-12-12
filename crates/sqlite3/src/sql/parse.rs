@@ -94,6 +94,9 @@ pub struct Parse<'a> {
     pub new_index: Vec<Box<super::schema::Index>>,
     /// `eParseMode`: [`parse_mode`].
     pub e_parse_mode: u8,
+    /// `zAuthContext`: the trigger or view being coded, for the
+    /// authorizer.
+    pub auth_context: Option<Vec<u8>>,
     /// `pRename`: in a rename parse, which token each name or expression
     /// came from (the newest first).  The keys are the addresses of the
     /// objects (see [`super::rename`]), as C uses its pointers.
@@ -379,6 +382,7 @@ impl<'a> Parse<'a> {
             unsupported: None,
             new_index: Vec::new(),
             e_parse_mode: 0,
+            auth_context: None,
             rename: Vec::new(),
         }
     }

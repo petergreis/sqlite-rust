@@ -1,0 +1,355 @@
+> CREATE TABLE t(a INTEGER PRIMARY KEY, b, c DEFAULT (upper('x')))
+  A 18 sqlite_master - main -
+  A 2 t - main -
+  A 31 - upper - -
+  A 23 sqlite_master type main -
+  A 23 sqlite_master name main -
+  A 23 sqlite_master tbl_name main -
+  A 23 sqlite_master rootpage main -
+  A 23 sqlite_master sql main -
+  A 20 sqlite_master ROWID main -
+> CREATE TABLE p(k PRIMARY KEY); CREATE TABLE ch(x REFERENCES p(k))
+  A 18 sqlite_master - main -
+  A 2 p - main -
+  A 18 sqlite_master - main -
+  A 1 sqlite_autoindex_p_1 p main -
+  A 20 p k main -
+  A 18 sqlite_master - main -
+  A 23 sqlite_master type main -
+  A 23 sqlite_master name main -
+  A 23 sqlite_master tbl_name main -
+  A 23 sqlite_master rootpage main -
+  A 23 sqlite_master sql main -
+  A 20 sqlite_master ROWID main -
+  A 18 sqlite_master - main -
+  A 2 ch - main -
+  A 23 sqlite_master type main -
+  A 23 sqlite_master name main -
+  A 23 sqlite_master tbl_name main -
+  A 23 sqlite_master rootpage main -
+  A 23 sqlite_master sql main -
+  A 20 sqlite_master ROWID main -
+> PRAGMA foreign_keys=ON
+  A 19 foreign_keys ON - -
+> INSERT INTO t(b) VALUES(1),(2)
+  A 21 - - - -
+  A 18 t - main -
+  A 31 - upper - -
+> INSERT INTO p VALUES(1); INSERT INTO ch VALUES(1)
+  A 18 p - main -
+  A 18 ch - main -
+  A 20 p k main -
+> SELECT a, b, c FROM t WHERE b>0 ORDER BY a
+  A 21 - - - -
+  A 20 t a main -
+  A 20 t b main -
+  A 20 t c main -
+  A 20 t b main -
+  A 20 t a main -
+  A 31 - upper - -
+1|1|X
+2|2|X
+> SELECT count(*) FROM t
+  A 21 - - - -
+  A 31 - count - -
+  A 20 t  - -
+2
+> CREATE VIEW v AS SELECT a, b+1 AS bb FROM t
+  A 18 sqlite_master - main -
+  A 8 v - main -
+  A 23 sqlite_master type main -
+  A 23 sqlite_master name main -
+  A 23 sqlite_master tbl_name main -
+  A 23 sqlite_master rootpage main -
+  A 23 sqlite_master sql main -
+  A 20 sqlite_master ROWID main -
+> SELECT * FROM v
+  A 21 - - - -
+  A 20 t a main v
+  A 20 t b main v
+  A 20 v a main -
+  A 20 v bb main -
+  A 21 - - - v
+1|2
+2|3
+> SELECT * FROM (SELECT b FROM t) AS sq
+  A 21 - - - -
+  A 20 t b main -
+  A 21 - - - -
+1
+2
+> UPDATE t SET b=b+1 WHERE a=1
+  A 20 t b main -
+  A 23 t b main -
+  A 20 t a main -
+  A 31 - upper - -
+> CREATE TEMP TRIGGER tr AFTER UPDATE ON t BEGIN INSERT INTO p VALUES(new.b*100); END
+  A 5 tr t temp -
+  A 18 sqlite_master - main -
+  A 18 sqlite_temp_master - temp -
+> UPDATE t SET b=5 WHERE a=2
+  A 23 t b main -
+  A 20 t a main -
+  A 18 p - main tr
+  A 20 t b main tr
+  A 20 ch x main tr
+  A 31 - upper - -
+> DELETE FROM t WHERE a=1
+  A 9 t - main -
+  A 20 t a main -
+> CREATE INDEX tb ON t(b); DROP INDEX tb
+  A 18 sqlite_master - main -
+  A 1 tb t main -
+  A 20 t b main -
+  A 18 sqlite_master - main -
+  A 27 tb - main -
+  A 9 sqlite_master - main -
+  A 10 tb t main -
+  A 9 sqlite_master - main -
+  A 20 sqlite_master name main -
+  A 20 sqlite_master type main -
+  A 23 sqlite_master rootpage main -
+  A 20 sqlite_master rootpage main -
+> WITH RECURSIVE r(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM r WHERE i<3) SELECT * FROM r
+  A 21 - - - -
+  A 21 - - - r
+  A 33 - - - r
+  A 21 - - - r
+  A 21 - - - r
+1
+2
+3
+> BEGIN; SAVEPOINT s; RELEASE s; COMMIT
+  A 22 BEGIN - - -
+  A 32 BEGIN s - -
+  A 32 RELEASE s - -
+  A 22 COMMIT - - -
+> ATTACH ':memory:' AS aux; DETACH aux
+  A 24 :memory: - - -
+  A 25 aux - - -
+> ANALYZE; REINDEX t
+  A 18 sqlite_master - main -
+  A 2 sqlite_stat1 - main -
+  A 23 sqlite_master type main -
+  A 23 sqlite_master name main -
+  A 23 sqlite_master tbl_name main -
+  A 23 sqlite_master rootpage main -
+  A 23 sqlite_master sql main -
+  A 20 sqlite_master ROWID main -
+  A 28 p - main -
+  A 28 t - main -
+  A 28 ch - main -
+  A 21 - - - -
+  A 20 sqlite_stat1 tbl main -
+  A 20 sqlite_stat1 idx main -
+  A 20 sqlite_stat1 stat main -
+> ALTER TABLE t ADD COLUMN d; ALTER TABLE t RENAME COLUMN d TO e; ALTER TABLE t DROP COLUMN e
+  A 26 main t - -
+  A 31 - printf - -
+  A 20 sqlite_master sql main -
+  A 31 - substr - -
+  A 20 sqlite_master sql main -
+  A 31 - length - -
+  A 31 - printf - -
+  A 20 sqlite_master sql main -
+  A 23 sqlite_master sql main -
+  A 20 sqlite_master type main -
+  A 20 sqlite_master name main -
+  A 26 main t - -
+  A 21 - - - -
+  A 31 - like - -
+  A 20 sqlite_master name main -
+  A 31 - like - -
+  A 20 sqlite_master sql main -
+  A 31 - sqlite_rename_test - -
+  A 20 sqlite_master sql main -
+  A 20 sqlite_master type main -
+  A 20 sqlite_master name main -
+  A 21 - - - -
+  A 31 - like - -
+  A 20 sqlite_temp_master name temp -
+  A 31 - like - -
+  A 20 sqlite_temp_master sql temp -
+  A 31 - sqlite_rename_test - -
+  A 20 sqlite_temp_master sql temp -
+  A 20 sqlite_temp_master type temp -
+  A 20 sqlite_temp_master name temp -
+  A 31 - sqlite_rename_quotefix - -
+  A 20 sqlite_master sql main -
+  A 23 sqlite_master sql main -
+  A 31 - like - -
+  A 20 sqlite_master name main -
+  A 31 - like - -
+  A 20 sqlite_master sql main -
+  A 31 - sqlite_rename_quotefix - -
+  A 20 sqlite_temp_master sql temp -
+  A 23 sqlite_temp_master sql temp -
+  A 31 - like - -
+  A 20 sqlite_temp_master name temp -
+  A 31 - like - -
+  A 20 sqlite_temp_master sql temp -
+  A 31 - sqlite_rename_column - -
+  A 20 sqlite_master sql main -
+  A 20 sqlite_master type main -
+  A 20 sqlite_master name main -
+  A 23 sqlite_master sql main -
+  A 31 - like - -
+  A 20 sqlite_master name main -
+  A 20 sqlite_master type main -
+  A 20 sqlite_master tbl_name main -
+  A 31 - sqlite_rename_column - -
+  A 20 sqlite_temp_master sql temp -
+  A 20 sqlite_temp_master type temp -
+  A 20 sqlite_temp_master name temp -
+  A 23 sqlite_temp_master sql temp -
+  A 20 sqlite_temp_master type temp -
+  A 21 - - - -
+  A 31 - like - -
+  A 20 sqlite_master name main -
+  A 31 - like - -
+  A 20 sqlite_master sql main -
+  A 31 - sqlite_rename_test - -
+  A 20 sqlite_master sql main -
+  A 20 sqlite_master type main -
+  A 20 sqlite_master name main -
+  A 21 - - - -
+  A 31 - like - -
+  A 20 sqlite_temp_master name temp -
+  A 31 - like - -
+  A 20 sqlite_temp_master sql temp -
+  A 31 - sqlite_rename_test - -
+  A 20 sqlite_temp_master sql temp -
+  A 20 sqlite_temp_master type temp -
+  A 20 sqlite_temp_master name temp -
+  A 26 main t e -
+  A 21 - - - -
+  A 31 - like - -
+  A 20 sqlite_master name main -
+  A 31 - like - -
+  A 20 sqlite_master sql main -
+  A 31 - sqlite_rename_test - -
+  A 20 sqlite_master sql main -
+  A 20 sqlite_master type main -
+  A 20 sqlite_master name main -
+  A 21 - - - -
+  A 31 - like - -
+  A 20 sqlite_temp_master name temp -
+  A 31 - like - -
+  A 20 sqlite_temp_master sql temp -
+  A 31 - sqlite_rename_test - -
+  A 20 sqlite_temp_master sql temp -
+  A 20 sqlite_temp_master type temp -
+  A 20 sqlite_temp_master name temp -
+  A 31 - sqlite_rename_quotefix - -
+  A 20 sqlite_master sql main -
+  A 23 sqlite_master sql main -
+  A 31 - like - -
+  A 20 sqlite_master name main -
+  A 31 - like - -
+  A 20 sqlite_master sql main -
+  A 31 - sqlite_rename_quotefix - -
+  A 20 sqlite_temp_master sql temp -
+  A 23 sqlite_temp_master sql temp -
+  A 31 - like - -
+  A 20 sqlite_temp_master name temp -
+  A 31 - like - -
+  A 20 sqlite_temp_master sql temp -
+  A 31 - sqlite_drop_column - -
+  A 20 sqlite_master sql main -
+  A 23 sqlite_master sql main -
+  A 20 sqlite_master type main -
+  A 20 sqlite_master tbl_name main -
+  A 21 - - - -
+  A 31 - like - -
+  A 20 sqlite_master name main -
+  A 31 - like - -
+  A 20 sqlite_master sql main -
+  A 31 - sqlite_rename_test - -
+  A 20 sqlite_master sql main -
+  A 20 sqlite_master type main -
+  A 20 sqlite_master name main -
+  A 21 - - - -
+  A 31 - like - -
+  A 20 sqlite_temp_master name temp -
+  A 31 - like - -
+  A 20 sqlite_temp_master sql temp -
+  A 31 - sqlite_rename_test - -
+  A 20 sqlite_temp_master sql temp -
+  A 20 sqlite_temp_master type temp -
+  A 20 sqlite_temp_master name temp -
+  A 31 - upper - -
+> PRAGMA user_version
+  A 19 user_version - - -
+0
+> CREATE TABLE t2(x); INSERT INTO t2 SELECT * FROM p
+  A 18 sqlite_master - main -
+  A 2 t2 - main -
+  A 23 sqlite_master type main -
+  A 23 sqlite_master name main -
+  A 23 sqlite_master tbl_name main -
+  A 23 sqlite_master rootpage main -
+  A 23 sqlite_master sql main -
+  A 20 sqlite_master ROWID main -
+  A 18 t2 - main -
+  A 21 - - - -
+  A 20 p k main -
+> DROP TRIGGER tr; DROP VIEW v; DROP TABLE t2
+  A 14 tr t temp -
+  A 9 sqlite_temp_master - temp -
+  A 9 sqlite_temp_master - temp -
+  A 20 sqlite_temp_master name temp -
+  A 20 sqlite_temp_master type temp -
+  A 9 sqlite_master - main -
+  A 17 v - main -
+  A 9 v - main -
+  A 9 sqlite_master - main -
+  A 20 sqlite_master tbl_name main -
+  A 20 sqlite_master type main -
+  A 9 sqlite_master - main -
+  A 11 t2 - main -
+  A 9 t2 - main -
+  A 9 sqlite_stat1 - main -
+  A 20 sqlite_stat1 tbl main -
+  A 9 sqlite_master - main -
+  A 20 sqlite_master tbl_name main -
+  A 20 sqlite_master type main -
+  A 23 sqlite_master rootpage main -
+  A 20 sqlite_master rootpage main -
+> SELECT a, b FROM t
+2|NULL
+> SELECT a, b FROM t
+ERR 23 access to t.b is prohibited
+> DELETE FROM t; SELECT count(*) FROM t
+0
+> INSERT INTO t(b) VALUES(9)
+ERR 23 not authorized
+> UPDATE t SET b=77; SELECT b FROM t
+> SELECT upper('a')
+ERR 1 not authorized to use function: upper
+> INSERT INTO t(b) VALUES(3)
+ERR 1 not authorized to use function: upper
+> SELECT lower('A')
+NULL
+> SELECT 1
+ERR 23 not authorized
+> PRAGMA user_version=3
+ERR 23 not authorized
+> BEGIN
+ERR 23 not authorized
+> CREATE TABLE z(y)
+ERR 23 not authorized
+> DROP TABLE ch
+ERR 23 not authorized
+> ALTER TABLE t RENAME TO t9
+ERR 23 not authorized
+> WITH RECURSIVE r(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM r WHERE i<3) SELECT * FROM r
+ERR 23 not authorized
+> INSERT INTO ch VALUES(1)
+ERR 787 FOREIGN KEY constraint failed
+> SELECT a FROM t
+ERR 1 authorizer malfunction
+> CREATE INDEX ti ON t(b)
+ERR 23 not authorized
+> ATTACH 'x.db' AS x
+ERR 23 not authorized
+> SELECT a, b FROM t

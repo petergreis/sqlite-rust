@@ -145,6 +145,9 @@ fn schemas_match_c() {
             n_err += 1;
         }
         let mut db = Connection::new(Encoding::Utf8);
+        // (tools/golden/tree_patch.py makes C build every multi-row VALUES
+        // as a compound.)
+        db.multi_values_compound = true;
         db.dbs.clear();
         let mut srcs = Vec::new();
         for (name, fmt, src) in dbs {

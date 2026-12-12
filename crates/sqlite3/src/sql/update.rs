@@ -1,8 +1,6 @@
 //! UPDATE (`update.c`): `sqlite3Update`.
 //!
-//! Not yet (Phase 6 step 7): UPDATE ... FROM, triggers, foreign keys,
-//! RETURNING, UPSERT and virtual tables.  There is no authorizer callback
-//! yet, so `sqlite3AuthCheck` always allows.
+//! Not yet: virtual tables (Phase 8).
 
 use super::ast::{ep, oe, sf, Expr, ExprList, SrcList};
 use super::delete::{
@@ -121,9 +119,51 @@ fn select_column_subquery(e: &Expr) -> Option<u32> {
     }
 }
 
-/// `sqlite3Update` (without FROM, triggers, foreign keys or UPSERT).
-#[allow(clippy::too_many_lines)]
+/// `sqlite3Update`
 pub fn update(
+    p: &mut Parse,
+    src: Option<Box<SrcList>>,
+    changes: Option<Box<ExprList>>,
+    where_: Option<Box<Expr>>,
+    on_error: u8,
+    upsert: Option<&UpsertUpd>,
+) {
+    // (sqlite3AuthContextPush for a view; Pop at update_cleanup.)
+    let saved = p.auth_context.clone();
+    update_body(p, src, changes, where_, on_error, upsert);
+    p.auth_context = saved;
+}
+
+/// The `SQLITE_UPDATE` authorization of column `j` (`None`: the rowid) of
+/// `tab`: whether it was refused.  If the authorizer says to ignore it,
+/// the column is left unchanged.
+fn update_auth(p: &mut Parse, tab: &Table, j: Option<usize>, xref: &mut [i32]) -> bool {
+    let z_db = p.db.dbs[tab.i_db].name.clone().into_bytes();
+    let z_col: &[u8] = match j {
+        Some(j) => &tab.cols[j].name,
+        None => b"ROWID",
+    };
+    let rc = super::auth::auth_check(
+        p,
+        super::auth::action::UPDATE,
+        Some(&tab.name),
+        Some(z_col),
+        Some(&z_db),
+    );
+    if rc == super::auth::DENY {
+        return true;
+    }
+    if rc == super::auth::IGNORE {
+        // (C writes aXRef[-1] for the rowid, which changes nothing.)
+        if let Some(j) = j {
+            xref[j] = -1;
+        }
+    }
+    false
+}
+
+#[allow(clippy::too_many_lines)]
+fn update_body(
     p: &mut Parse,
     src: Option<Box<SrcList>>,
     changes: Option<Box<ExprList>>,
@@ -255,9 +295,15 @@ pub fn update(
                 return;
             }
             xref[j] = i as i32;
+            if update_auth(r.p, &tab, Some(j), &mut xref) {
+                return;
+            }
         } else if pk.is_none() && super::resolve::is_rowid(&name) {
             chng_rowid = true;
             i_rowid_expr = Some(i);
+            if update_auth(r.p, &tab, None, &mut xref) {
+                return;
+            }
         } else {
             r.p.error_msg(format!("no such column: {}", bstr(&name)));
             r.p.check_schema = true;
@@ -343,6 +389,9 @@ pub fn update(
     }
     let reg_new = p.n_mem + 1;
     p.n_mem += n_col as i32;
+    if is_view {
+        p.auth_context = Some(tab.name.clone());
+    }
 
     if n_change_from == 0 && is_view {
         super::delete::materialize_view(p, &tab, where_.as_deref(), i_data_cur);

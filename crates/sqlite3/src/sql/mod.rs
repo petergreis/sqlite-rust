@@ -13,6 +13,7 @@ pub mod analyze;
 pub mod analyze_code;
 pub mod ast;
 pub mod attach;
+pub mod auth;
 pub mod build;
 pub mod builtins;
 pub mod callback;

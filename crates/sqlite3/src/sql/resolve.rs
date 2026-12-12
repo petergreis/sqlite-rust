@@ -286,6 +286,33 @@ impl Resolver<'_, '_> {
         }
     }
 
+    /// `sqlite3AuthRead`: may the column `e` reads be read?  If the
+    /// authorizer says to ignore it, `e` becomes NULL.  (Columns of
+    /// subqueries are not asked about.)
+    fn auth_read(&mut self, k: usize, e: &mut Expr) {
+        let ExprY::Tab(t) = &e.y else { return };
+        let t = t.clone();
+        let Some(i_db) = self.tab_info(k, &t).i_db else {
+            return;
+        };
+        let i_col = e.i_column;
+        let Some((z_tab, z_col)) = self.with_table(k, &t, |tb| {
+            let z_col = if i_col >= 0 {
+                tb.cols[i_col as usize].name.clone()
+            } else if tb.i_pkey >= 0 {
+                tb.cols[tb.i_pkey as usize].name.clone()
+            } else {
+                b"ROWID".to_vec()
+            };
+            (tb.name.clone(), z_col)
+        }) else {
+            return;
+        };
+        if super::auth::auth_read_col(self.p, &z_tab, &z_col, i_db) == super::auth::IGNORE {
+            e.op = tk::NULL;
+        }
+    }
+
     fn tab_info(&self, k: usize, t: &TabRef) -> TabInfo {
         let i_db = match t {
             TabRef::Schema { i_db, .. } => Some(*i_db),
@@ -782,6 +809,13 @@ impl Resolver<'_, '_> {
                     list = l2.expect("the list");
                     e.op = tk::FUNCTION;
                     e.token = Some(b"coalesce".to_vec());
+                    if self.p.db.auth_cb.is_some() {
+                        for it in &mut list.a {
+                            if let Some(x) = it.expr.as_deref_mut() {
+                                self.auth_read(k, x);
+                            }
+                        }
+                    }
                     e.x = ExprX::List(list);
                     e.aff_expr = AFF_DEFER;
                     for c in &mut self.stack[k..] {
@@ -834,7 +868,9 @@ impl Resolver<'_, '_> {
         }
         e.op = e_new_op;
         if cnt == 1 {
-            // (The authorizer comes with Phase 7.)
+            if self.p.db.auth_cb.is_some() && (e.op == tk::COLUMN || e.op == tk::TRIGGER) {
+                self.auth_read(k, e);
+            }
             for c in &mut self.stack[k..] {
                 c.n_ref += 1;
             }
@@ -892,6 +928,22 @@ impl Resolver<'_, '_> {
                             125_829_120
                         };
                     }
+                }
+                let auth = super::auth::auth_check(
+                    self.p,
+                    super::auth::action::FUNCTION,
+                    None,
+                    Some(d.name.as_bytes()),
+                    None,
+                );
+                if auth != super::auth::OK {
+                    if auth == super::auth::DENY {
+                        self.p
+                            .error_msg(format!("not authorized to use function: {}", fname()));
+                        self.top().n_nc_err += 1;
+                    }
+                    e.op = tk::NULL;
+                    return Wrc::Prune;
                 }
                 if d.flags & func::SUBTYPE != 0 || e.has(ep::SUBT_ARG) {
                     if let ExprX::List(l) = &mut e.x {
@@ -1537,9 +1589,14 @@ impl Resolver<'_, '_> {
                 if let SrcU4::Subq(q) = &mut it.u4 {
                     if q.select.sel_flags & sf::RESOLVED == 0 {
                         let n_ref = self.stack.last().map_or(0, |c| c.n_ref);
+                        let saved_context = self.p.auth_context.clone();
+                        if let Some(n) = &it.z_name {
+                            self.p.auth_context = Some(n.clone());
+                        }
                         let mut stack = std::mem::take(&mut self.stack);
                         resolve_select_names(self.p, &mut q.select, &mut stack);
                         self.stack = stack;
+                        self.p.auth_context = saved_context;
                         if self.p.n_err > 0 {
                             return true;
                         }
@@ -1718,7 +1775,7 @@ pub fn ordinal(i: usize) -> String {
 }
 
 /// `sqlite3SelectWrongNumTermsError` for the part with `flags` and `op`.
-fn wrong_num_terms_error(p: &mut Parse, flags: u32, op: u8) {
+pub(crate) fn wrong_num_terms_error(p: &mut Parse, flags: u32, op: u8) {
     if flags & sf::VALUES != 0 {
         p.error_msg("all VALUES must have the same number of terms");
     } else {

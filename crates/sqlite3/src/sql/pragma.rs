@@ -349,9 +349,17 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
         None => None,
     };
     let z_db: Option<Vec<u8>> = (id2.n > 0).then(|| p.db.dbs[i_db].name.clone().into_bytes());
-    // (Authorization comes with the authorizer.  SQLITE_FCNTL_PRAGMA: no
-    // VFS of this port claims a pragma, so the file control says
-    // SQLITE_NOTFOUND.)
+    if super::auth::denied(
+        p,
+        super::auth::action::PRAGMA,
+        Some(&z_left),
+        z_right.as_deref(),
+        z_db.as_deref(),
+    ) {
+        return;
+    }
+    // (SQLITE_FCNTL_PRAGMA: no VFS of this port claims a pragma, so the
+    // file control says SQLITE_NOTFOUND.)
     let Some(pragma) = pragma_locate(&z_left, p.explain_always) else {
         return;
     };
@@ -1804,9 +1812,9 @@ fn integrity_check(
                     p3 = 3;
                 } else {
                     if c.i_dflt != 0 {
-                        if let Some(e) = t.column_expr(j) {
+                        if let Some(e) = super::auth::column_expr_auth(p, t, j) {
                             if let Some(m) =
-                                super::exprcode::value_from_expr(e, p.db.enc, c.affinity)
+                                super::exprcode::value_from_expr(&e, p.db.enc, c.affinity)
                             {
                                 p4 = m.value_type();
                             }

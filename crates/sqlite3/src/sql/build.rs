@@ -262,8 +262,29 @@ pub fn start_table(
         p.check_schema = true;
         return;
     }
-    // (Authorization comes with the authorizer.)
     let z_db = p.db.dbs[i_db].name.clone().into_bytes();
+    {
+        use super::auth::{action, denied, schema_table_name};
+        let is_temp = is_temp || i_db == 1;
+        if denied(
+            p,
+            action::INSERT,
+            Some(schema_table_name(usize::from(is_temp))),
+            None,
+            Some(&z_db),
+        ) {
+            return;
+        }
+        let code = match (is_temp, is_view) {
+            (false, false) => action::CREATE_TABLE,
+            (true, false) => action::CREATE_TEMP_TABLE,
+            (false, true) => action::CREATE_VIEW,
+            (true, true) => action::CREATE_TEMP_VIEW,
+        };
+        if !is_virtual && denied(p, code, Some(&name), None, Some(&z_db)) {
+            return;
+        }
+    }
     // (A rename or vtab-declaring parse makes no such checks.)
     let special = p.e_parse_mode != 0;
     if !special && super::prepare::read_schema(p) != ErrorCode::OK {
@@ -359,6 +380,16 @@ const MAX_FILE_FORMAT: i32 = 4;
 /// of a new index, or negative for an existing one, which is cleared
 /// first.
 pub fn refill_index(p: &mut Parse, tab: &Table, ix: &Index, mem_root_page: i32) {
+    let z_db = p.db.dbs[ix.i_db].name.clone().into_bytes();
+    if super::auth::denied(
+        p,
+        super::auth::action::REINDEX,
+        Some(&ix.name),
+        None,
+        Some(&z_db),
+    ) {
+        return;
+    }
     let i_tab = p.n_tab;
     let i_idx = p.n_tab + 1;
     p.n_tab += 2;
@@ -604,7 +635,31 @@ pub fn drop_table(p: &mut Parse, name: &SrcList, is_view: bool, no_err: bool) {
         p.not_yet("a virtual table");
         return;
     }
-    // (Authorization comes with the authorizer.)
+    {
+        use super::auth::{action, denied, schema_table_name};
+        let z_db = p.db.dbs[i_db].name.clone().into_bytes();
+        if denied(
+            p,
+            action::DELETE,
+            Some(schema_table_name(i_db)),
+            None,
+            Some(&z_db),
+        ) {
+            return;
+        }
+        // (DROP_VTABLE, with the module's name, comes with Phase 8.)
+        let code = match (is_view, i_db == 1) {
+            (true, true) => action::DROP_TEMP_VIEW,
+            (true, false) => action::DROP_VIEW,
+            (false, true) => action::DROP_TEMP_TABLE,
+            (false, false) => action::DROP_TABLE,
+        };
+        if denied(p, code, Some(&tab.name), None, Some(&z_db))
+            || denied(p, action::DELETE, Some(&tab.name), None, Some(&z_db))
+        {
+            return;
+        }
+    }
     if table_may_not_be_dropped(&tab) {
         p.error_msg(format!("table {} may not be dropped", bstr(&tab.name)));
         return;
@@ -641,8 +696,8 @@ pub fn drop_index(p: &mut Parse, name: &SrcList, if_exists: bool) {
     };
     let iname = it.z_name.clone().unwrap_or_default();
     let found = find_index(p.db, &iname, z_db.as_deref())
-        .map(|(d, _, x)| (d, x.name.clone(), x.idx_type, x.tnum));
-    let Some((i_db, xname, idx_type, tnum)) = found else {
+        .map(|(d, t, x)| (d, x.name.clone(), x.idx_type, x.tnum, t.name.clone()));
+    let Some((i_db, xname, idx_type, tnum, tab_name)) = found else {
         if !if_exists {
             let n = super::select::src_item_name(it);
             p.error_msg(format!("no such index: {}", bstr(&n)));
@@ -657,7 +712,27 @@ pub fn drop_index(p: &mut Parse, name: &SrcList, if_exists: bool) {
         p.error_msg("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped");
         return;
     }
-    // (Authorization comes with the authorizer.)
+    {
+        use super::auth::{action, denied, schema_table_name};
+        let z_db = p.db.dbs[i_db].name.clone().into_bytes();
+        if denied(
+            p,
+            action::DELETE,
+            Some(schema_table_name(i_db)),
+            None,
+            Some(&z_db),
+        ) {
+            return;
+        }
+        let code = if i_db == 1 {
+            action::DROP_TEMP_INDEX
+        } else {
+            action::DROP_INDEX
+        };
+        if denied(p, code, Some(&xname), Some(&tab_name), Some(&z_db)) {
+            return;
+        }
+    }
     p.vdbe();
     super::delete::begin_write_operation(p, true, i_db);
     let db_name = p.db.dbs[i_db].name.clone();
@@ -1062,8 +1137,11 @@ pub fn add_default_value(p: &mut Parse, e: PExpr, start: usize, end: usize) {
         let d = expr_dup_flags(Some(&x), true);
         let t = p.new_table.as_deref_mut().expect("the new table");
         column_set_expr(t, i, d);
-        // (DEFAULT clauses are authorized when not reading a schema.)
         e = x.left.take().expect("the default");
+        // Reject unauthorized functions from DEFAULT clauses.
+        if p.db.init.busy == 0 && p.db.auth_cb.is_some() {
+            super::auth::func_auth(p, &e);
+        }
     }
     if p.in_rename_object() {
         super::rename::expr_unmap(p, Some(&mut e));
@@ -2251,7 +2329,26 @@ fn create_index_inner(
         z.extend_from_slice(format!("_{n}").as_bytes());
         z_name = z;
     }
-    // (Authorization comes with the authorizer.)
+    if !p.in_rename_object() {
+        use super::auth::{action, denied, schema_table_name};
+        if denied(
+            p,
+            action::INSERT,
+            Some(schema_table_name(i_db)),
+            None,
+            Some(&z_db_name),
+        ) {
+            return;
+        }
+        let code = if i_db == 1 {
+            action::CREATE_TEMP_INDEX
+        } else {
+            action::CREATE_INDEX
+        };
+        if denied(p, code, Some(&z_name), Some(&tab.name), Some(&z_db_name)) {
+            return;
+        }
+    }
     let mut list = match list {
         None => {
             let i = tab.n_col() - 1;

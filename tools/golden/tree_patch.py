@@ -27,12 +27,17 @@ last token it fed the parser) in sqlite3TreeHarnessLastTok.
 One change in behaviour: sqlite3MultiValues always builds a multi-row
 VALUES as a compound SELECT (UNION ALL), never as a co-routine.  The
 co-routine form codes the first rows as the parser goes, so its tree is
-not a parse tree; the port builds it once the code generator exists.
+not a parse tree (the port's tree tests set `multi_values_compound` to do
+the same).  With --keep-multivalues the change is left out: the build the
+code tests compare programs with (code.txt) codes VALUES as C does.
 
 Everything else is unchanged.
 """
 import re
 import sys
+
+KEEP_MV = '--keep-multivalues' in sys.argv
+sys.argv = [a for a in sys.argv if a != '--keep-multivalues']
 
 s = open(sys.argv[1], encoding='latin-1').read()
 
@@ -224,7 +229,8 @@ sub1('''  pEngine = sqlite3ParserAlloc(sqlite3Malloc, pParse);
     return SQLITE_NOMEM_BKPT;''', 'sqlite3RunParser (alloc)')
 
 # --- sqlite3MultiValues: always the compound form --------------------------
-sub1('''   || IN_SPECIAL_PARSE
+if not KEEP_MV:
+  sub1('''   || IN_SPECIAL_PARSE
   ){
     /* The co-routine method cannot be used. Fall back to UNION ALL. */''',
      '''   || IN_SPECIAL_PARSE

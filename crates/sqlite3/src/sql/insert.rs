@@ -2,9 +2,7 @@
 //! row insertion that UPDATE uses too, the transfer optimization and
 //! AUTOINCREMENT.
 //!
-//! Not yet (Phase 6 step 7): triggers, foreign keys, RETURNING, UPSERT
-//! and virtual tables.  There is no authorizer callback yet, so
-//! `sqlite3AuthCheck` always allows.
+//! Not yet: virtual tables (Phase 8).
 
 use super::ast::{ep, oe, sf, Expr, IdList, Select, SrcItem, SrcList, TabRef, Upsert};
 use super::codegen::JUMPIFNULL;
@@ -565,8 +563,8 @@ pub fn expr_references_updated_column(e: &Expr, ai_chng: &[i32], chng_rowid: boo
 /// (`sqlite3ExprCodeFactorable(sqlite3ColumnExprAuth(...))`); with no
 /// default, a NULL.
 fn code_column_default(p: &mut Parse, tab: &Table, i: usize, target: i32) {
-    let mut e = match tab.column_expr(i) {
-        Some(e) => e.clone(),
+    let mut e = match super::auth::column_expr_auth(p, tab, i) {
+        Some(e) => e,
         // (C codes the missing expression as a NULL, which is constant.)
         None => Expr::new(tk::NULL),
     };
@@ -657,9 +655,7 @@ pub fn generate_constraint_checks(p: &mut Parse, tab: &Table, c: &ConstraintChec
                     oe::REPLACE => {
                         let a1 = p.vdbe().add_op1(op::NOT_NULL, i_reg);
                         n_seen_replace += 1;
-                        let e = tab
-                            .column_expr(i)
-                            .cloned()
+                        let e = super::auth::column_expr_auth(p, tab, i)
                             .unwrap_or_else(|| Expr::new(tk::NULL));
                         expr_code_copy(p, &e, i_reg);
                         p.vdbe().jump_here(a1);
@@ -1467,6 +1463,17 @@ fn xfer_optimization(
     if p.db.flags & cflags::COUNT_ROWS != 0 {
         return false;
     }
+    if p.db.auth_cb.is_some() {
+        use super::auth::{action, auth_read_col, denied};
+        if denied(p, action::SELECT, None, None, None) {
+            return false;
+        }
+        for c in &src.cols {
+            if auth_read_col(p, &src.name, &c.name, i_db_src) != super::auth::OK {
+                return false;
+            }
+        }
+    }
 
     // The transfer.
     let vacuum = super::build::in_vacuum(p.db);
@@ -1610,6 +1617,16 @@ pub fn insert(
         return;
     };
     let i_db = tab.i_db;
+    let z_db = p.db.dbs[i_db].name.clone().into_bytes();
+    if super::auth::denied(
+        p,
+        super::auth::action::INSERT,
+        Some(&tab.name),
+        None,
+        Some(&z_db),
+    ) {
+        return;
+    }
     let without_rowid = !tab.has_rowid();
     let (trig, tmask) = triggers_exist(p, &tab, tk::INSERT, None);
     let is_view = tab.is_view();
@@ -1648,10 +1665,10 @@ pub fn insert(
     }
     let reg_autoinc = autoinc_begin(p, i_db, &tab);
     let n_col = tab.cols.len();
-    let reg_ins = p.n_mem + 1;
-    let reg_rowid = reg_ins;
+    let mut reg_ins = p.n_mem + 1;
+    let mut reg_rowid = reg_ins;
     p.n_mem += n_col as i32 + 1;
-    let reg_data = reg_rowid + 1;
+    let mut reg_data = reg_rowid + 1;
     let mut ipk_column: i32 = -1;
     let mut in_order = tab.tab_flags & (tf::OOO_HIDDEN | tf::HAS_STORED) == 0;
     let mut tab_col_map = vec![0usize; n_col];
@@ -1695,22 +1712,49 @@ pub fn insert(
     let mut reg_from_select = 0;
     let mut reg_yield = 0;
     if let Some(s) = select.as_deref_mut() {
-        p.n_mem += 1;
-        reg_yield = p.n_mem;
-        let addr_top = p.current_addr() + 1;
-        p.vdbe().add_op3(op::INIT_COROUTINE, reg_yield, 0, addr_top);
-        let mut dest = SelectDest::new(srt::COROUTINE, reg_yield);
-        dest.i_sdst = if in_order { reg_data } else { 0 };
-        dest.n_sdst = n_col as i32;
-        let rc = select_code(p, s, &mut dest);
-        reg_from_select = dest.i_sdst;
-        if rc || p.n_err > 0 {
-            return;
+        // A multi-row VALUES already coded as a co-routine.
+        let coroutine = match s.src.as_deref() {
+            Some(l) if l.a.len() == 1 && l.a[0].fg.via_coroutine && s.prior.is_none() => {
+                match &l.a[0].u4 {
+                    super::ast::SrcU4::Subq(q) => Some((
+                        q.reg_return,
+                        q.reg_result,
+                        q.select.e_list.as_ref().map_or(0, |e| e.a.len()),
+                        item_name(&l.a[0]),
+                    )),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some((reg_return, reg_result, n, name)) = coroutine {
+            reg_yield = reg_return;
+            reg_from_select = reg_result;
+            n_column = n;
+            p.explain_qp(false, format!("SCAN {name}"));
+            if in_order && n_column == n_col {
+                reg_data = reg_from_select;
+                reg_rowid = reg_data - 1;
+                reg_ins = reg_rowid - i32::from(tab.is_virtual());
+            }
+        } else {
+            p.n_mem += 1;
+            reg_yield = p.n_mem;
+            let addr_top = p.current_addr() + 1;
+            p.vdbe().add_op3(op::INIT_COROUTINE, reg_yield, 0, addr_top);
+            let mut dest = SelectDest::new(srt::COROUTINE, reg_yield);
+            dest.i_sdst = if in_order { reg_data } else { 0 };
+            dest.n_sdst = n_col as i32;
+            let rc = select_code(p, s, &mut dest);
+            reg_from_select = dest.i_sdst;
+            if rc || p.n_err > 0 {
+                return;
+            }
+            p.vdbe().end_coroutine(reg_yield);
+            p.clear_temp_reg_cache();
+            p.vdbe().jump_here(addr_top - 1);
+            n_column = s.e_list.as_ref().map_or(0, |l| l.a.len());
         }
-        p.vdbe().end_coroutine(reg_yield);
-        p.clear_temp_reg_cache();
-        p.vdbe().jump_here(addr_top - 1);
-        n_column = s.e_list.as_ref().map_or(0, |l| l.a.len());
         if !trig.is_empty() || reads_table(p, i_db, &tab) {
             use_temp_table = true;
         }

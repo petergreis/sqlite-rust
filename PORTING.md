@@ -889,7 +889,7 @@ statements see the tables earlier ones made), run in order.  The steps:
 | `parse.y` (the rule actions and helpers), `tokenize.c` (`sqlite3RunParser`'s ending) | `sql/grammar.rs`, `sql/tk.rs` | ✅ | The 348 actions, matched by rule number, with C's value semantics (a rule without an action passes on the value of its first symbol).  The actions that would hand a tree to code not yet ported (`sqlite3Select`, `sqlite3Insert`/`Update`/`DeleteFrom`, the DDL of `build.c`, `alter.c`, `attach.c`, `vacuum.c`, `pragma.c`, `trigger.c`, transactions, virtual tables) print it to `Parse::tree_trace` when that is set, and drop it.  Two things they do are kept: `sqlite3BeginTrigger` marks a trigger as open (RETURNING is refused inside one), and `sqlite3TriggerUpdateStep` takes a SELECT number for an UPDATE step's FROM clause.  While a schema is read, the CREATE TABLE, INDEX, VIEW and TRIGGER actions call `build.rs` and `trigger.rs` (step 3a). |
 | `expr.c` (the constructors), `walker.c` (for `sqlite3ExprIsConstant`) | `sql/expr.rs` | ✅ | `sqlite3Expr`, `ExprAlloc`, `PExpr`, `ExprAnd`, `ExprFunction`, `ExprAddFunctionOrderBy`, the list builders (`ExprListAppend`, `AppendVector`, `SetSortOrder`, `SetName`, `SetSpan`, `CheckLength`), `ExprAddCollateToken`, `ExprIdToTrueFalse`, heights and flags, `ExprAssignVarNumber`, `DequoteNumber`, `ExprDup`/`ExprListDup` (`Clone`, with C's flag clean-up), `ExprIsConstant` (on its own walker).  A vector assigned from a subquery (`(a, b) = (SELECT ...)`) gives each field a copy of the subquery; the first field owns it, as in C. |
 | `expr.c` (what a resolved expression is) | `sql/exprinfo.rs` | ✅ | `sqlite3ExprAffinity`, `ExprDataType`, `ExprCollSeq`, `ExprIsInteger`, `ExprCanBeNull`, `ExprCompare`, `ExprListCompare`, `sqlite3WindowCompare`, `ReferencesSrcList`, `gatherSelectWindows` (for `sqlite3SelectDup`), and the lookups of a column's table through its `TabRef`. |
-| `select.c`, `build.c`, `upsert.c`, `insert.c`, `trigger.c` (the tree builders) | `sql/select.rs` | ✅ | `sqlite3SelectNew`, `SelectOpName`, `JoinType`, the `SrcList` builders (`Append`, `Enlarge`, `AppendFromTerm`, `IndexedBy`, `FuncArgs`, `ShiftJoinType`, `AppendList`, `SrcItemAttachSubquery`), `IdListAppend`, `NameFromToken`, `CteNew`, `WithAdd`, `WithPush`, `UpsertNew`, `AddReturning`, `ExprListToValues`, `MultiValues`, and `parse.y`'s `parserDoubleLinkSelect`, `attachWithToSelect`, `parserAddExprIdListTerm`.  A multi-row VALUES is always built as a compound SELECT of one-row VALUES: C builds a constant one as a co-routine, coding its rows as they are parsed, which waits for the code generator (step 5). |
+| `select.c`, `build.c`, `upsert.c`, `insert.c`, `trigger.c` (the tree builders) | `sql/select.rs` | ✅ | `sqlite3SelectNew`, `SelectOpName`, `JoinType`, the `SrcList` builders (`Append`, `Enlarge`, `AppendFromTerm`, `IndexedBy`, `FuncArgs`, `ShiftJoinType`, `AppendList`, `SrcItemAttachSubquery`), `IdListAppend`, `NameFromToken`, `CteNew`, `WithAdd`, `WithPush`, `UpsertNew`, `AddReturning`, `ExprListToValues`, `MultiValues`, and `parse.y`'s `parserDoubleLinkSelect`, `attachWithToSelect`, `parserAddExprIdListTerm`.  A multi-row VALUES of constants is a co-routine whose rows are coded as they are parsed, as in C (since Phase 7; before, always a compound SELECT of one-row VALUES, which the tree tests still ask for with `multi_values_compound`). |
 | `window.c` (the tree builders) | `sql/window.rs` | ✅ | `sqlite3WindowAlloc`, `WindowAssemble`, `WindowChain`, `WindowAttach`, `windowFind`, `WindowOffsetExpr`. |
 | `window.c` (the rewrite and the code) | `sql/window_code.rs` | 8a ✅ | See step 8 above. |
 | `build.c` (transactions and savepoints) | `sql/trans.rs` | 8b ✅ | See step 8 above.  The authorizer comes with Phase 7. |
@@ -965,7 +965,9 @@ Checks for step 2:
   the error is one the grammar raises, the port must raise it, with the
   same message, at the same token, with the same trees (14,734
   statements compared in full).  Everything matches.  The patch also
-  makes C build every multi-row VALUES as a compound (see above).
+  makes C build every multi-row VALUES as a compound (see above); the
+  port's tree tests set `Connection::multi_values_compound` to match, and
+  the code tests (`code.txt`) use a build without that change.
 * Planted bugs: 36 of 45 caught.  Of the 9 survivors, 5 cannot change a
   parse tree (an `SF_MultiValue` cleared from a SELECT that never has it,
   a flag kept from a value that equals it, a check of `isSubquery` that
@@ -1411,6 +1413,25 @@ Steps:
    `sqlite3_exec` as `sqlite3AnalysisLoad` does, so `OP_LoadAnalysis`
    neither traced it nor reported its errors.  `tests/api_trace.rs`
    matches `tools/golden/api_trace.c`.
+   Then the authorizer (`sql/auth.rs`, `auth.c`): `set_authorizer`, and
+   every `sqlite3AuthCheck`, `sqlite3AuthReadCol` and `sqlite3AuthRead`
+   of C's code generator (CREATE/DROP TABLE, VIEW, INDEX and TRIGGER,
+   ALTER TABLE, ANALYZE, REINDEX, ATTACH/DETACH, PRAGMA, transactions and
+   savepoints, INSERT, UPDATE (an ignored column keeps its value),
+   DELETE (an ignored DELETE loses the truncate optimization), SELECT,
+   column reads (an ignored column reads NULL; a parent key read for a
+   foreign key check), functions (also in DEFAULT expressions, via
+   `sqlite3ColumnExprAuth`), recursive CTEs and the transfer
+   optimization), with the trigger or view being coded as the context,
+   and the authorizer switched off where C switches it off (a view's
+   column names, ALTER TABLE's re-parsing of the schema, `OP_SqlExec`).
+   `tests/api_auth.rs` gives the same 355 lines of output as
+   `tools/golden/api_auth.c`.  That test found that C codes a multi-row
+   VALUES of constants as a co-routine while parsing (the code test's C
+   build had been patched not to): `sqlite3MultiValues`,
+   `sqlite3MultiValuesEnd` and `sqlite3Insert`'s use of the co-routine's
+   registers are ported now, and `code.txt` was regenerated from a build
+   without that patch (still 0 mismatches).
    The last pragmas: `database_list`, `table_list` (with C's way of
    filling in view column counts, which stops at the first view that
    cannot be), `collation_list`, `function_list` (C's registry order is

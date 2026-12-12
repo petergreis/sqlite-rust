@@ -141,6 +141,9 @@ pub fn rename_table(p: &mut Parse, src: &SrcList, name: &Token) {
         p.error_msg(format!("view {} may not be altered", bstr(&tab.name)));
         return;
     }
+    if alter_auth(p, &z_db, &tab.name, None) {
+        return;
+    }
     // (Virtual tables, and their xRename, come with Phase 8.)
     if tab.is_virtual() {
         p.not_yet("ALTER TABLE of a virtual table");
@@ -299,6 +302,9 @@ pub fn finish_add_column(p: &mut Parse, col_def: &Token) {
     let tab = find_table(p.db, &z_tab, Some(&z_db))
         .cloned()
         .expect("the table altered");
+    if alter_auth(p, &z_db, &tab.name, None) {
+        return;
+    }
     if col.col_flags & colflag::PRIMKEY != 0 {
         p.error_msg("Cannot add a PRIMARY KEY column");
         return;
@@ -429,6 +435,9 @@ pub fn rename_column(p: &mut Parse, src: &SrcList, old: &Token, new: &Token) {
         return;
     }
     let z_db = p.db.dbs[i_schema].name.clone().into_bytes();
+    if alter_auth(p, &z_db, &tab.name, None) {
+        return;
+    }
     let Some(z_old) = name_from_token(p, Some(old)) else {
         return;
     };
@@ -516,6 +525,9 @@ pub fn drop_column(p: &mut Parse, src: &SrcList, name: &Token) {
         return;
     }
     let z_db = p.db.dbs[i_db].name.clone().into_bytes();
+    if alter_auth(p, &z_db, &tab.name, Some(&z_col)) {
+        return;
+    }
     rename_test_schema(p, &z_db, i_db == 1, "", false);
     rename_fix_quotes(p, &z_db, i_db == 1);
     nested_parse(
@@ -611,17 +623,38 @@ pub fn drop_column(p: &mut Parse, src: &SrcList, name: &Token) {
 fn alter_find_col(p: &mut Parse, tab: &Table, col: &Token) -> Option<usize> {
     let z = name_from_token(p, Some(col))?;
     let i = tab.column_index(&z);
-    if i.is_none() {
-        p.error_msg(format!("no such column: {}", bstr(&z)));
+    match i {
+        None => p.error_msg(format!("no such column: {}", bstr(&z))),
+        Some(i) => {
+            // (A refusal leaves its error, which stops the nested parse.)
+            let z_db = p.db.dbs[tab.i_db].name.clone().into_bytes();
+            let z_col = tab.cols[i].name.clone();
+            alter_auth(p, &z_db, &tab.name, Some(&z_col));
+        }
     }
     i
 }
 
+/// The `SQLITE_ALTER_TABLE` authorization: whether it was refused.
+fn alter_auth(p: &mut Parse, z_db: &[u8], z_tab: &[u8], z_col: Option<&[u8]>) -> bool {
+    super::auth::auth_check(
+        p,
+        super::auth::action::ALTER_TABLE,
+        Some(z_db),
+        Some(z_tab),
+        z_col,
+    ) != super::auth::OK
+}
+
 /// `alterFindTable`: the table `src` names, if its constraints may be
 /// edited.
-fn alter_find_table(p: &mut Parse, src: &SrcList) -> Option<(usize, Table)> {
+fn alter_find_table(p: &mut Parse, src: &SrcList, b_auth: bool) -> Option<(usize, Table)> {
     let (i_db, tab) = locate(p, &src.a[0])?;
     if is_real_table(p, &tab, 2) || is_alterable_table(p, &tab) {
+        return None;
+    }
+    let z_db = p.db.dbs[i_db].name.clone().into_bytes();
+    if b_auth && alter_auth(p, &z_db, &tab.name, None) {
         return None;
     }
     Some((i_db, tab))
@@ -630,7 +663,7 @@ fn alter_find_table(p: &mut Parse, src: &SrcList) -> Option<(usize, Table)> {
 /// `sqlite3AlterDropConstraint`: ALTER TABLE `src` DROP CONSTRAINT `cons`,
 /// or (with `col`) ALTER COLUMN `col` DROP NOT NULL.
 pub fn drop_constraint(p: &mut Parse, src: &SrcList, cons: Option<&Token>, col: Option<&Token>) {
-    let Some((i_db, tab)) = alter_find_table(p, src) else {
+    let Some((i_db, tab)) = alter_find_table(p, src, cons.is_some()) else {
         return;
     };
     let z_db = p.db.dbs[i_db].name.clone().into_bytes();
@@ -687,7 +720,7 @@ fn constraint_text(p: &Parse, first: &Token) -> Vec<u8> {
 /// `sqlite3AlterSetNotNull`: ALTER TABLE `src` ALTER COLUMN `col` SET NOT
 /// NULL, whose constraint starts at `first`.
 pub fn set_not_null(p: &mut Parse, src: &SrcList, col: &Token, first: &Token) {
-    let Some((i_db, tab)) = alter_find_table(p, src) else {
+    let Some((i_db, tab)) = alter_find_table(p, src, false) else {
         return;
     };
     let Some(i_col) = alter_find_col(p, &tab, col) else {
@@ -733,7 +766,7 @@ pub fn add_constraint(
     z_expr: (usize, usize),
     mut expr: Option<Box<Expr>>,
 ) {
-    let Some((i_db, tab)) = alter_find_table(p, src) else {
+    let Some((i_db, tab)) = alter_find_table(p, src, true) else {
         return;
     };
     if resolve_self_reference(p, Some(&tab), ncf::IS_CHECK, expr.as_deref_mut(), None) {

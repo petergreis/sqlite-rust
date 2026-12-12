@@ -2883,6 +2883,11 @@ impl Vdbe {
                         };
                         let saved_limit = db.n_analysis_limit;
                         let saved_trace = db.m_trace;
+                        let saved_auth = if p1 & 0x0001 != 0 {
+                            db.auth_cb.take()
+                        } else {
+                            None
+                        };
                         if p1 & 0x0001 != 0 {
                             db.m_trace = 0;
                         }
@@ -2893,6 +2898,9 @@ impl Vdbe {
                         let r = db.exec(&sql, None);
                         db.n_sql_exec -= 1;
                         db.m_trace = saved_trace;
+                        if p1 & 0x0001 != 0 {
+                            db.auth_cb = saved_auth;
+                        }
                         db.n_analysis_limit = saved_limit;
                         if let Err((rc, msg)) = r {
                             self.set_error(msg);

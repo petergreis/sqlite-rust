@@ -230,7 +230,28 @@ fn code_attach(
     {
         return;
     }
-    // (Authorization comes with the authorizer.)
+    // The argument the authorizer sees: the file name of ATTACH, the
+    // name of DETACH (if a string).
+    let auth_arg = if attach {
+        filename.as_deref()
+    } else {
+        key.as_deref()
+    };
+    if let Some(e) = auth_arg {
+        let z = if e.op == super::tk::STRING {
+            e.token.clone()
+        } else {
+            None
+        };
+        let code = if attach {
+            super::auth::action::ATTACH
+        } else {
+            super::auth::action::DETACH
+        };
+        if super::auth::auth_check(p, code, z.as_deref(), None, None) != super::auth::OK {
+            return;
+        }
+    }
     p.vdbe();
     let reg_args = p.get_temp_range(4);
     for (k, e) in [filename, dbname, key].into_iter().enumerate() {

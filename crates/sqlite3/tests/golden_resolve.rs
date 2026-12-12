@@ -171,6 +171,9 @@ fn resolved_trees_match_c() {
             continue;
         }
         let mut db = Connection::new(Encoding::Utf8);
+        // (tools/golden/tree_patch.py makes C build every multi-row VALUES
+        // as a compound.)
+        db.multi_values_compound = true;
         db.flags = (db.flags & !(flags::FULL_COL_NAMES | flags::SHORT_COL_NAMES)) | col_flags;
         db.dbs.clear();
         let mut srcs = Vec::new();

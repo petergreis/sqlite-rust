@@ -930,7 +930,9 @@ pub fn view_get_column_names(p: &mut Parse, tref: &TabRef) -> bool {
             assign_cursors(p, src);
         }
         with_tab_mut(p.db, tref, |t| t.n_col_busy = true);
+        let saved_auth = p.db.auth_cb.take();
         let sel_tab = result_set_of_select(p, &mut sel, aff::NONE);
+        p.db.auth_cb = saved_auth;
         p.n_tab = n_tab;
         p.n_select = n_select;
         p.e_parse_mode = e_parse_mode;

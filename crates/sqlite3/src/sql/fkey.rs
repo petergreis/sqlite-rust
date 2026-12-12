@@ -480,9 +480,21 @@ pub fn fk_check(
         };
         let to = to.expect("the parent");
         let mut ai_col: Vec<i32> = ai_free.unwrap_or_else(|| vec![fk.cols[0].0]);
-        for c in ai_col.iter_mut() {
+        let mut b_ignore = false;
+        for (i, c) in ai_col.iter_mut().enumerate() {
             if *c == i32::from(tab.i_pkey) {
                 *c = -1;
+            }
+            // Permission to read the parent key columns: SQLITE_IGNORE
+            // reads them as NULL.
+            if p.db.auth_cb.is_some() {
+                let j = match idx {
+                    Some(x) => to.indexes[x].ai_column[i],
+                    None => to.i_pkey,
+                };
+                let z_col = to.cols[j as usize].name.clone();
+                let rc = super::auth::auth_read_col(p, &to.name, &z_col, i_db);
+                b_ignore = rc == super::auth::IGNORE;
             }
         }
         p.table_lock(i_db, to.tnum, false, &to.name);
@@ -493,10 +505,10 @@ pub fn fk_check(
             .position(|x| std::ptr::eq(x, fk))
             .expect("the key");
         if reg_old != 0 {
-            lookup_parent(p, i_db, &to, idx, fk, tab, &ai_col, reg_old, -1, false);
+            lookup_parent(p, i_db, &to, idx, fk, tab, &ai_col, reg_old, -1, b_ignore);
         }
         if reg_new != 0 && !is_set_null_action(p, &tab.name, pos, fk) {
-            lookup_parent(p, i_db, &to, idx, fk, tab, &ai_col, reg_new, 1, false);
+            lookup_parent(p, i_db, &to, idx, fk, tab, &ai_col, reg_new, 1, b_ignore);
         }
     }
     // The foreign keys of which tab is the parent.
@@ -670,7 +682,7 @@ fn action_trigger(
                 let d = if col.col_flags & colflag::GENERATED != 0 {
                     None
                 } else {
-                    child.column_expr(i_from as usize).cloned()
+                    super::auth::column_expr_auth(p, child, i_from as usize)
                 };
                 match d {
                     Some(d) => Box::new(d),

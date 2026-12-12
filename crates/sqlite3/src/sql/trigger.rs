@@ -147,7 +147,31 @@ pub fn begin_trigger(
         orphan(p);
         return;
     }
-    // (Authorization comes with the authorizer.)
+    if !p.in_rename_object() {
+        use super::auth::{action, denied, schema_table_name};
+        let z_db = p.db.dbs[i_tab_db].name.clone().into_bytes();
+        let z_db_trig = if is_temp {
+            p.db.dbs[1].name.clone().into_bytes()
+        } else {
+            z_db.clone()
+        };
+        let code = if i_tab_db == 1 || is_temp {
+            action::CREATE_TEMP_TRIGGER
+        } else {
+            action::CREATE_TRIGGER
+        };
+        if denied(p, code, Some(&z_name), Some(&tab.name), Some(&z_db_trig))
+            || denied(
+                p,
+                action::INSERT,
+                Some(schema_table_name(i_tab_db)),
+                None,
+                Some(&z_db),
+            )
+        {
+            return;
+        }
+    }
     let tr_tm = if tr_tm == tk::INSTEAD {
         tk::BEFORE
     } else {
@@ -404,7 +428,32 @@ pub fn delete_step(
 /// `sqlite3DropTriggerPtr`: the code to drop trigger `trig`.
 pub fn drop_trigger_ptr(p: &mut Parse, trig: &Trigger) {
     let i_db = trig.i_db;
-    // (Authorization comes with the authorizer.)
+    // tableOfTrigger
+    let tab_name = p.db.dbs[trig.i_tab_db]
+        .schema
+        .tbl_hash
+        .find(&trig.table)
+        .map(|t| t.name.clone());
+    if let Some(tab_name) = tab_name {
+        use super::auth::{action, denied, schema_table_name};
+        let z_db = p.db.dbs[i_db].name.clone().into_bytes();
+        let code = if i_db == 1 {
+            action::DROP_TEMP_TRIGGER
+        } else {
+            action::DROP_TRIGGER
+        };
+        if denied(p, code, Some(&trig.name), Some(&tab_name), Some(&z_db))
+            || denied(
+                p,
+                action::DELETE,
+                Some(schema_table_name(i_db)),
+                None,
+                Some(&z_db),
+            )
+        {
+            return;
+        }
+    }
     p.vdbe();
     let db_name = p.db.dbs[i_db].name.clone();
     super::build::nested_parse(

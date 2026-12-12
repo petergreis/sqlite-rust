@@ -303,6 +303,7 @@ fn code_row_trigger_prg(p: &mut Parse, t: &Trigger, tab: &Table, orconf: u8) -> 
     sub.explain_always = p.explain_always;
     sub.n_query_loop = p.n_query_loop;
     sub.trigger_tab = Some(Box::new(tab.clone()));
+    sub.auth_context = Some(t.name.clone());
     sub.e_trigger_op = t.op;
 
     sub.vdbe();

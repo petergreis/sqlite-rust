@@ -1,8 +1,7 @@
 //! BEGIN, COMMIT, ROLLBACK and savepoints (`build.c`:
 //! `sqlite3BeginTransaction`, `sqlite3EndTransaction`, `sqlite3Savepoint`).
 //!
-//! The authorizer (`sqlite3AuthCheck`) comes with Phase 7; until then every
-//! statement is allowed, as it is when no authorizer is set.
+//! Each statement asks the authorizer (`sqlite3AuthCheck`) first.
 
 use super::ast::Token;
 use super::parse::Parse;
@@ -21,6 +20,15 @@ pub const SAVEPOINT_ROLLBACK: i32 = 2;
 /// `sqlite3BeginTransaction`: `ty` is `TK_DEFERRED`, `TK_IMMEDIATE` or
 /// `TK_EXCLUSIVE`.
 pub fn begin_transaction(p: &mut Parse, ty: u8) {
+    if super::auth::denied(
+        p,
+        super::auth::action::TRANSACTION,
+        Some(b"BEGIN"),
+        None,
+        None,
+    ) {
+        return;
+    }
     if ty != tk::DEFERRED {
         let n_db = p.db.dbs.len();
         for i in 0..n_db {
@@ -44,12 +52,31 @@ pub fn begin_transaction(p: &mut Parse, ty: u8) {
 /// `TK_ROLLBACK`.
 pub fn end_transaction(p: &mut Parse, ty: u8) {
     let is_rollback = i32::from(ty == tk::ROLLBACK);
+    let z: &[u8] = if is_rollback != 0 {
+        b"ROLLBACK"
+    } else {
+        b"COMMIT"
+    };
+    if super::auth::denied(p, super::auth::action::TRANSACTION, Some(z), None, None) {
+        return;
+    }
     p.vdbe().add_op2(op::AUTO_COMMIT, 1, is_rollback);
 }
 
 /// `sqlite3Savepoint`: `op_` is one of the `SAVEPOINT_*` operations.
 pub fn savepoint(p: &mut Parse, op_: i32, name: &Token) {
     if let Some(z) = name_from_token(p, Some(name)) {
+        p.vdbe();
+        let az: [&[u8]; 3] = [b"BEGIN", b"RELEASE", b"ROLLBACK"];
+        if super::auth::denied(
+            p,
+            super::auth::action::SAVEPOINT,
+            Some(az[op_ as usize]),
+            Some(&z),
+            None,
+        ) {
+            return;
+        }
         p.vdbe().add_op4(op::SAVEPOINT, op_, 0, 0, P4::Str(z));
     }
 }

@@ -1,8 +1,7 @@
 //! DELETE (`delete.c`): `sqlite3DeleteFrom` and the code that removes a
 //! row and its index entries, which INSERT and UPDATE use too.
 //!
-//! Not yet (Phase 6 step 7): foreign keys, RETURNING and virtual tables.  There is no authorizer callback yet, so
-//! `sqlite3AuthCheck` always allows.
+//! Not yet: virtual tables (Phase 8).
 
 use super::ast::oe;
 use super::ast::{Expr, SrcList, TabRef};
@@ -160,8 +159,15 @@ pub fn multi_write(p: &mut Parse) {
 }
 
 /// `sqlite3DeleteFrom`
-#[allow(clippy::too_many_lines)]
 pub fn delete_from(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<Expr>>) {
+    // (sqlite3AuthContextPush for a view; Pop at delete_from_cleanup.)
+    let saved = p.auth_context.clone();
+    delete_from_body(p, src, where_);
+    p.auth_context = saved;
+}
+
+#[allow(clippy::too_many_lines)]
+fn delete_from_body(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<Expr>>) {
     if p.n_err > 0 {
         return;
     }
@@ -190,9 +196,23 @@ pub fn delete_from(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<
         return;
     }
     let i_db = tab.i_db;
+    let z_db = p.db.dbs[i_db].name.clone().into_bytes();
+    let rcauth = super::auth::auth_check(
+        p,
+        super::auth::action::DELETE,
+        Some(&tab.name),
+        None,
+        Some(&z_db),
+    );
+    if rcauth == super::auth::DENY {
+        return;
+    }
     let i_tab_cur = p.n_tab;
     src.a[0].i_cursor = i_tab_cur;
     p.n_tab += 1 + tab.indexes.len() as i32;
+    if is_view {
+        p.auth_context = Some(tab.name.clone());
+    }
     p.vdbe();
     if p.nested == 0 {
         p.vdbe().change_cnt_on = true;
@@ -225,8 +245,9 @@ pub fn delete_from(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box<
         mem_cnt = p.n_mem;
         p.vdbe().add_op2(op::INTEGER, 0, mem_cnt);
     }
-    if where_.is_none() && !b_complex {
-        // The truncate optimization.
+    if rcauth == super::auth::OK && where_.is_none() && !b_complex {
+        // The truncate optimization (not when the authorizer said to
+        // ignore the DELETE: then the rows go one by one).
         p.table_lock(i_db, tab.tnum, true, &tab.name);
         let cnt = if mem_cnt != 0 { mem_cnt } else { -1 };
         if tab.has_rowid() {

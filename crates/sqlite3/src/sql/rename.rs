@@ -704,6 +704,11 @@ fn walk_column_exprs(w: &mut RenameWalk<'_, '_, '_>, t: &mut Table) {
 /// `renameColumnFunc`: `sqlite_rename_column(SQL, TYPE, NAME, DB, TABLE,
 /// ICOL, NEW, QUOTE, TEMP)`: SQL with column ICOL of TABLE renamed NEW.
 pub fn rename_column_func(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
+    // (No authorizer while the schema's SQL is parsed again.)
+    without_auth(db, |db| rename_column_func_body(db, argv))
+}
+
+fn rename_column_func_body(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
     let z_sql = arg_text(&mut argv[0]);
     let z_type = arg_text(&mut argv[1]).unwrap_or_default();
     let z_name = arg_text(&mut argv[2]).unwrap_or_default();
@@ -884,6 +889,11 @@ pub fn rename_column_func(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
 /// `renameTableFunc`: `sqlite_rename_table(DB, TYPE, NAME, SQL, OLD, NEW,
 /// TEMP)`: SQL with table OLD renamed NEW.
 pub fn rename_table_func(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
+    // (No authorizer while the schema's SQL is parsed again.)
+    without_auth(db, |db| rename_table_func_body(db, argv))
+}
+
+fn rename_table_func_body(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
     let z_db = arg_text(&mut argv[0]).unwrap_or_default();
     let z_type = arg_text(&mut argv[1]).unwrap_or_default();
     let z_name = arg_text(&mut argv[2]).unwrap_or_default();
@@ -1014,6 +1024,11 @@ pub fn rename_table_func(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
 /// `renameQuotefixFunc`: `sqlite_rename_quotefix(DB, SQL)`: SQL with its
 /// double-quoted strings made single-quoted.
 pub fn rename_quotefix_func(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
+    // (No authorizer while the schema's SQL is parsed again.)
+    without_auth(db, |db| rename_quotefix_func_body(db, argv))
+}
+
+fn rename_quotefix_func_body(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
     let (Some(z_db), Some(z_input)) = (arg_text(&mut argv[0]), arg_text(&mut argv[1])) else {
         return Ok(Mem::null());
     };
@@ -1089,6 +1104,11 @@ pub fn rename_quotefix_func(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
 /// NODQS)`: an error if SQL no longer parses and resolves (A); 1 for a
 /// trigger in database DB (B); otherwise NULL.
 pub fn rename_test_func(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
+    // (No authorizer while the schema's SQL is parsed again.)
+    without_auth(db, |db| rename_test_func_body(db, argv))
+}
+
+fn rename_test_func_body(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
     let z_db = arg_text(&mut argv[0]);
     let z_input = arg_text(&mut argv[1]);
     let z_type = arg_text(&mut argv[2]).unwrap_or_default();
@@ -1145,6 +1165,11 @@ pub fn rename_test_func(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
 /// `dropColumnFunc`: `sqlite_drop_column(IDB, SQL, ICOL)`: the CREATE
 /// TABLE text SQL without column ICOL.
 pub fn drop_column_func(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
+    // (No authorizer while the schema's SQL is parsed again.)
+    without_auth(db, |db| drop_column_func_body(db, argv))
+}
+
+fn drop_column_func_body(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
     use super::alter::get_constraint_token;
     let i_schema = argv[0].int_value() as usize;
     let z_sql = arg_text(&mut argv[1]).unwrap_or_default();
@@ -1212,4 +1237,13 @@ pub fn drop_column_func(db: &mut Connection, argv: &mut [Mem]) -> FnResult {
     let mut out = z_sql[..start.min(z_sql.len())].to_vec();
     out.extend_from_slice(z_sql.get(end..).unwrap_or_default());
     text_result(&out)
+}
+
+/// Run `f` with the connection's authorizer switched off (C's
+/// `xAuth = db->xAuth; db->xAuth = 0; ...; db->xAuth = xAuth`).
+pub(crate) fn without_auth<R>(db: &mut Connection, f: impl FnOnce(&mut Connection) -> R) -> R {
+    let saved = db.auth_cb.take();
+    let r = f(db);
+    db.auth_cb = saved;
+    r
 }

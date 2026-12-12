@@ -284,10 +284,7 @@ type Stat1Row = [Option<Vec<u8>>; 3];
 /// reads them: `sqlite3_exec` of `SELECT tbl,idx,stat FROM %Q.sqlite_stat1`.
 /// The rows read before an error are kept; the error, if any, is the
 /// second value.
-fn exec_stat1(
-    db: &mut Connection,
-    i_db: usize,
-) -> (Vec<Stat1Row>, Option<(ErrorCode, Vec<u8>)>) {
+fn exec_stat1(db: &mut Connection, i_db: usize) -> (Vec<Stat1Row>, Option<(ErrorCode, Vec<u8>)>) {
     let z_db = db.dbs[i_db].name.clone();
     let sql = crate::printf::mprintf(
         b"SELECT tbl,idx,stat FROM %Q.sqlite_stat1",

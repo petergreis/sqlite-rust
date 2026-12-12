@@ -935,6 +935,9 @@ fn select_code_inner(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_n
     if p.n_err > 0 {
         return true;
     }
+    if super::auth::denied(p, super::auth::action::SELECT, None, None, None) {
+        return true;
+    }
     let saved_ob = s.order_by.clone();
     let rc = select_code_body(p, s, dest, has_next);
     // (A compound keeps the ORDER BY that multiSelect gave it, as in C.)
@@ -3512,6 +3515,16 @@ fn flatten_subquery(p: &mut Parse, s: &mut Select, i_from: usize, is_agg: bool) 
     } else {
         None
     };
+    // Flattening is permitted.  Authorize the subquery (a refusal leaves
+    // its error, but the flattening goes on, as in C).
+    if p.db.auth_cb.is_some() {
+        let saved = p.auth_context.clone();
+        p.auth_context = s.src.as_deref().expect("a FROM clause").a[i_from]
+            .z_name
+            .clone();
+        super::auth::auth_check(p, super::auth::action::SELECT, None, None, None);
+        p.auth_context = saved;
+    }
     // Detach the subquery.
     let (i_parent, jointype0, sub1) = {
         let it = &mut s.src.as_deref_mut().expect("a FROM clause").a[i_from];
@@ -3786,6 +3799,27 @@ fn code_from_subqueries(p: &mut Parse, s: &mut Select) -> bool {
     for i in 0..n_src {
         let sel_flags = s.sel_flags;
         {
+            // A term none of whose columns is used is still read: the
+            // authorizer is told of a read of its "" column.
+            let it = &s.src.as_deref().expect("a FROM clause").a[i];
+            if it.col_used == 0 && p.db.auth_cb.is_some() {
+                if let Some(z_name) = it.z_name.clone() {
+                    let z_db = match &it.u4 {
+                        SrcU4::Schema(d) => Some(p.db.dbs[*d].name.clone().into_bytes()),
+                        SrcU4::Database(d) => Some(d.clone()),
+                        _ => None,
+                    };
+                    super::auth::auth_check(
+                        p,
+                        super::auth::action::READ,
+                        Some(&z_name),
+                        Some(b""),
+                        z_db.as_deref(),
+                    );
+                }
+            }
+        }
+        {
             let src = s.src.as_deref().expect("a FROM clause");
             match &src.a[i].u4 {
                 SrcU4::Subq(q) if q.addr_fill_sub == 0 => {}
@@ -3825,6 +3859,7 @@ fn code_from_subqueries(p: &mut Parse, s: &mut Select) -> bool {
         let i_cursor = it.i_cursor;
         let correlated = it.fg.is_correlated;
         let tref = it.tab.clone();
+        let saved_auth_context = std::mem::replace(&mut p.auth_context, it.z_name.clone());
         let SrcU4::Subq(q) = &mut it.u4 else {
             unreachable!()
         };
@@ -3937,6 +3972,7 @@ fn code_from_subqueries(p: &mut Parse, s: &mut Select) -> bool {
                 }
             }
         }
+        p.auth_context = saved_auth_context;
         if p.n_err > 0 {
             return true;
         }
@@ -4148,6 +4184,9 @@ fn has_anchor(s: &Select) -> bool {
 fn generate_with_recursive_query(p: &mut Parse, s: &mut Select, dest: &mut SelectDest) {
     if !s.win.is_empty() {
         p.error_msg("cannot use window functions in recursive queries");
+        return;
+    }
+    if super::auth::denied(p, super::auth::action::RECURSIVE, None, None, None) {
         return;
     }
     let mut n_col = s.e_list.as_ref().map_or(0, |l| l.a.len()) as i32;

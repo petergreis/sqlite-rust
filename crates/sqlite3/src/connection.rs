@@ -394,6 +394,12 @@ pub struct Connection {
     pub m_trace: u32,
     /// `trace`: the trace callback.
     pub trace_cb: Option<crate::vdbe::trace::TraceCb>,
+    /// For tests that compare parse trees with C's: build every multi-row
+    /// VALUES as a compound SELECT, as `tools/golden/tree_patch.py` makes
+    /// C do (`sqlite3MultiValues` never makes a co-routine).
+    pub multi_values_compound: bool,
+    /// `xAuth`
+    pub auth_cb: Option<crate::hooks::Hook<crate::sql::auth::AuthFn>>,
     /// `xProfile`
     pub profile_cb: Option<crate::hooks::Hook<crate::vdbe::trace::ProfileFn>>,
     /// `openFlags`: the `SQLITE_OPEN_*` flags the connection was opened
@@ -514,6 +520,8 @@ impl Connection {
             m_trace: 0,
             trace_cb: None,
             profile_cb: None,
+            auth_cb: None,
+            multi_values_compound: false,
             open_flags: 0x06,
         };
         crate::sql::callback::register_builtin_collations(&mut db);

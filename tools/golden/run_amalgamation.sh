@@ -151,8 +151,12 @@ if [ -n "${src:-}" ] || [ -n "${SQLITE_TESTS:-}" ]; then
     python3 "$here/resolve_extra.py" "$here/resolve_extra.sql" >> "$work/rcorpus.txt"
     "$work/resolve_golden" "$work/rcorpus.txt" "$work/scratch12" > "$data/resolve.txt"
     echo "code.txt (the test scripts of parser.txt and code_extra.sql) ..."
-    mkdir "$work/scratch13"
-    $cc -O1 -w -I"$work/schema" -DSQLITE_DEBUG -DSQLITE_ENABLE_TREETRACE \
+    mkdir "$work/scratch13" "$work/code"
+    # (The schema build, but coding multi-row VALUES as C does.)
+    python3 "$here/tree_patch.py" --keep-multivalues "$amal/sqlite3.c" "$work/code/tree.c"
+    python3 "$here/schema_patch.py" "$work/code/tree.c" "$work/code/sqlite3.c"
+    cp "$amal/sqlite3.h" "$work/code/"
+    $cc -O1 -w -I"$work/code" -DSQLITE_DEBUG -DSQLITE_ENABLE_TREETRACE \
         "$here/code_golden.c" -o "$work/code_golden" -lm -lpthread
     cp "$work/corpus.txt" "$work/ccorpus.txt"
     python3 "$here/code_extra.py" "$here/code_extra.sql" >> "$work/ccorpus.txt"
