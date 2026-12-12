@@ -16,7 +16,12 @@ use super::tk;
 pub fn with_tab<R>(db: &Connection, t: &TabRef, f: impl FnOnce(&Table) -> R) -> Option<R> {
     match t {
         TabRef::Owner => None,
-        TabRef::Schema { i_db, name } => db.dbs.get(*i_db)?.schema.tbl_hash.find(name).map(f),
+        TabRef::Schema { i_db, name } => match db.dbs.get(*i_db)?.schema.tbl_hash.find(name) {
+            Some(t) => Some(f(t)),
+            // An eponymous virtual table.
+            None if *i_db == 0 => db.epo_tabs.find(name).map(f),
+            None => None,
+        },
         TabRef::Eph(s) => Some(f(&s.lock())),
     }
 }
@@ -30,7 +35,13 @@ pub fn with_tab_mut<R>(
     match t {
         TabRef::Owner => None,
         TabRef::Schema { i_db, name } => {
-            db.dbs.get_mut(*i_db)?.schema.tbl_hash.find_mut(name).map(f)
+            if db.dbs.get(*i_db)?.schema.tbl_hash.find(name).is_some() {
+                db.dbs[*i_db].schema.tbl_hash.find_mut(name).map(f)
+            } else if *i_db == 0 {
+                db.epo_tabs.find_mut(name).map(f)
+            } else {
+                None
+            }
         }
         TabRef::Eph(s) => Some(f(&mut s.lock())),
     }

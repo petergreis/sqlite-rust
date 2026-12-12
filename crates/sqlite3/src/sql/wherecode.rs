@@ -160,6 +160,15 @@ fn explain_text(wi: &WhereInfo, i_level: usize, wctrl: u16) -> Vec<u8> {
         };
         s.push(c);
         s.extend_from_slice(b"?)");
+    } else if flags & ws::VIRTUALTABLE != 0 {
+        s.extend_from_slice(b" VIRTUAL TABLE INDEX ");
+        let vl = l.vtab.as_deref().cloned().unwrap_or_default();
+        if vl.b_idx_num_hex {
+            s.extend_from_slice(format!("0x{:x}:", vl.idx_num).as_bytes());
+        } else {
+            s.extend_from_slice(format!("{}:", vl.idx_num).as_bytes());
+        }
+        s.extend_from_slice(vl.idx_str.as_deref().unwrap_or(b""));
     }
     if it.fg.jointype & jt::LEFT != 0 {
         s.extend_from_slice(b" LEFT-JOIN");
@@ -1011,7 +1020,7 @@ pub fn code_one_loop_start(
         lv.p2 = a;
         lv.op = op::GOTO;
     } else if flags & ws::VIRTUALTABLE != 0 {
-        p.not_yet("a virtual table");
+        code_vtab_loop(p, wi, i_level, i_cur, b_rev);
     } else if flags & ws::IPK != 0 && flags & (ws::COLUMN_IN | ws::COLUMN_EQ) != 0 {
         let t = lterm(wi, i_level, 0);
         p.n_mem += 1;
@@ -2077,4 +2086,97 @@ pub fn right_join_loop(p: &mut Parse, wi: &mut WhereInfo, i_level: usize) {
     }
     p.explain_pop();
     p.within_rj_subrtn -= 1;
+}
+
+/// The virtual-table case of `sqlite3WhereCodeOneLoopStart`: the
+/// constraints into registers, `OP_VFilter`, and the checks of the `IN`
+/// constraints the table does not handle.
+fn code_vtab_loop(p: &mut Parse, wi: &mut WhereInfo, i_level: usize, i_cur: i32, b_rev: bool) {
+    use crate::vtab::constraint_op as cop;
+    let n_constraint = wi.levels[i_level].wloop.l_term.len();
+    let vl = wi.levels[i_level].wloop.vtab.clone().unwrap_or_default();
+    let i_reg = p.get_temp_range(n_constraint as i32 + 2);
+    let mut addr_not_found = wi.levels[i_level].addr_brk;
+    for j in 0..n_constraint {
+        let i_target = i_reg + j as i32 + 2;
+        let t = lterm(wi, i_level, j);
+        if wi.ctx.wc.a[t].e_operator & wo::IN != 0 {
+            // (Handing xFilter the whole list, sqlite3_vtab_in(), is not
+            // offered: the values come one by one.)
+            code_equality_term(p, wi, i_level, t, j, b_rev, i_target);
+            addr_not_found = wi.levels[i_level].addr_nxt;
+        } else {
+            with_term_expr(wi, t, |e| {
+                code_expr_or_vector(p, e.right.as_deref_mut().expect("an operand"), i_target, 1);
+            });
+            if wi.ctx.wc.a[t].e_match_op == cop::OFFSET && vl.b_omit_offset {
+                p.vdbe().add_op2(op::INTEGER, 0, wi.i_offset);
+                p.vdbe().comment("Zero OFFSET counter");
+            }
+        }
+    }
+    p.vdbe().add_op2(op::INTEGER, vl.idx_num, i_reg);
+    p.vdbe()
+        .add_op2(op::INTEGER, n_constraint as i32, i_reg + 1);
+    let p4 = match &vl.idx_str {
+        Some(z) => crate::vdbe::program::P4::Str(z.clone()),
+        None => crate::vdbe::program::P4::NotUsed,
+    };
+    p.vdbe()
+        .add_op4(op::V_FILTER, i_cur, addr_not_found, i_reg, p4);
+    let a = p.vdbe().current_addr();
+    let lv = &mut wi.levels[i_level];
+    lv.p1 = i_cur;
+    lv.op = if wi.e_one_pass != 0 {
+        op::NOOP
+    } else {
+        op::V_NEXT
+    };
+    lv.p2 = a;
+    for j in 0..n_constraint {
+        let t = lterm(wi, i_level, j);
+        if j < 16 && (vl.omit_mask >> j) & 1 != 0 {
+            disable_term(wi, i_level, t);
+            continue;
+        }
+        if wi.ctx.wc.a[t].e_operator & wo::IN != 0 && (j >= 32 || (1u32 << j) & vl.m_handle_in == 0)
+        {
+            let target = i_reg + j as i32 + 2;
+            let tops: Vec<i32> = wi.levels[i_level]
+                .in_loops
+                .iter()
+                .map(|x| x.addr_in_top)
+                .collect();
+            for top in tops {
+                let o = p.vdbe().get_op(top).clone();
+                if (o.opcode == op::COLUMN && o.p3 == target)
+                    || (o.opcode == op::ROWID && o.p2 == target)
+                {
+                    p.vdbe().add_op3(o.opcode, o.p1, o.p2, o.p3);
+                    break;
+                }
+            }
+            let i_fld = wi.ctx.wc.a[t].i_field;
+            let left = wi.ctx.wc.a[t].expr.left.as_deref().expect("an operand");
+            let left = if i_fld > 0 {
+                match &left.x {
+                    ExprX::List(l) => l.a[(i_fld - 1) as usize]
+                        .expr
+                        .as_deref()
+                        .expect("a field")
+                        .clone(),
+                    _ => left.clone(),
+                }
+            } else {
+                left.clone()
+            };
+            let mut rhs = Expr::new(tk::REGISTER);
+            rhs.i_table = target;
+            let mut cmp = Expr::new(tk::EQ);
+            cmp.left = Some(Box::new(left));
+            cmp.right = Some(Box::new(rhs));
+            let cont = wi.levels[i_level].addr_cont;
+            if_false(p, &mut cmp, cont, JUMPIFNULL);
+        }
+    }
 }

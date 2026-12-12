@@ -200,6 +200,7 @@ impl Parse<'_> {
             let j = i32::from(may_abort && self.is_multi_write);
             self.vdbe().comment(format!("usesStmtJournal={j}"));
         }
+        super::vtab::code_vtab_locks(self);
         // codeTableLocks
         for (i_db, i_tab, w, name) in std::mem::take(&mut self.table_locks) {
             self.vdbe().add_op4(

@@ -47,6 +47,9 @@ pub enum CurKind {
     Pseudo,
     /// `CURTYPE_SORTER`: sorter `k` of the statement (`Vdbe::sorters`).
     Sorter(usize),
+    /// `CURTYPE_VTAB`: virtual-table cursor `k` of the statement
+    /// (`Vdbe::vcursors`).
+    Vtab(usize),
 }
 
 /// An ephemeral b-tree and the number of cursors on it.
@@ -161,7 +164,7 @@ impl VdbeCursor {
     pub fn bt_cursor(&self) -> Option<(BtSrc, CursorId)> {
         match self.kind {
             CurKind::Btree { src, cur } => Some((src, cur)),
-            CurKind::Pseudo | CurKind::Sorter(_) => None,
+            CurKind::Pseudo | CurKind::Sorter(_) | CurKind::Vtab(_) => None,
         }
     }
 }

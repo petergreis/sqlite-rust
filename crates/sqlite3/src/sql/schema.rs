@@ -576,6 +576,8 @@ pub struct Schema {
     pub enc: u8,
     /// `schemaFlags`
     pub schema_flags: u16,
+    /// `u.vtab.p` of the virtual tables: the connected ones, by name.
+    pub vtabs: Hash<std::sync::Arc<crate::vtab::VTable>>,
 }
 
 impl Schema {
@@ -586,6 +588,7 @@ impl Schema {
         self.tbl_hash.clear();
         self.fkey_hash.clear();
         self.seq_tab = None;
+        self.vtabs.clear();
     }
 
     /// The index called `name` (`sqlite3HashFind(&idxHash, name)`), and

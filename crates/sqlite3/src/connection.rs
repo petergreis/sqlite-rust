@@ -411,6 +411,20 @@ pub struct Connection {
     /// `openFlags`: the `SQLITE_OPEN_*` flags the connection was opened
     /// with (ATTACH opens its databases with them).
     pub open_flags: u32,
+    /// `aModule`: the virtual-table modules.
+    pub modules: crate::hash::Hash<Arc<crate::vtab::ModuleEntry>>,
+    /// `pEpoTab` of each module that has made one: the eponymous virtual
+    /// tables, by module name.
+    pub epo_tabs: crate::hash::Hash<crate::sql::schema::Table>,
+    /// The connected objects of the eponymous tables.
+    pub epo_vtabs: crate::hash::Hash<Arc<crate::vtab::VTable>>,
+    /// `pVtabCtx`: the virtual-table constructors running, innermost last.
+    pub vtab_ctx: Vec<crate::vtab::VtabCtx>,
+    /// `aVTrans`: the virtual tables in the transaction; `None` while
+    /// `xSync` methods run (`sqlite3VtabInSync`).
+    pub v_trans: Option<Vec<Arc<crate::vtab::VTable>>>,
+    /// `vtabOnConflict`
+    pub vtab_on_conflict: u8,
 }
 
 /// A function the application defined on the connection.
@@ -531,6 +545,12 @@ impl Connection {
             n_fp_digit: 17,
             multi_values_compound: false,
             open_flags: 0x06,
+            modules: crate::hash::Hash::new(),
+            epo_tabs: crate::hash::Hash::new(),
+            epo_vtabs: crate::hash::Hash::new(),
+            vtab_ctx: Vec::new(),
+            v_trans: Some(Vec::new()),
+            vtab_on_conflict: 0,
         };
         crate::sql::callback::register_builtin_collations(&mut db);
         db
@@ -592,6 +612,7 @@ impl Connection {
                 let _ = bt.rollback(trip, !schema_change);
             }
         }
+        crate::sql::vtab::rollback(self);
         if schema_change {
             self.expire_prepared_statements(0);
             self.reset_all_schemas();

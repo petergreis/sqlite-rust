@@ -108,6 +108,8 @@ pub struct WhereLoop {
     pub n_skip: u16,
     /// `aLTerm[0..nLTerm]`
     pub l_term: Vec<Option<TermRef>>,
+    /// `u.vtab`, for a virtual-table loop.
+    pub vtab: Option<Box<super::where_vtab::VtabLoop>>,
 }
 
 impl WhereLoop {
@@ -801,6 +803,9 @@ pub struct Planner<'r, 'a, 'w> {
     pub plan_limit: u32,
     /// `bldFlags1`
     pub bld_flags1: u8,
+    /// `mUnusable` of the table whose loops are being added (for the
+    /// virtual tables in OR clauses).
+    pub m_unusable: Bitmask,
 }
 
 /// `SQLITE_BLDF1_INDEXED`
@@ -818,7 +823,7 @@ impl std::fmt::Debug for Planner<'_, '_, '_> {
 
 impl<'w> Planner<'_, '_, 'w> {
     /// `whereLoopInsert`
-    fn insert(&mut self, tmpl: &mut WhereLoop, or_set: Option<&mut WhereOrSet>) -> bool {
+    pub(super) fn insert(&mut self, tmpl: &mut WhereLoop, or_set: Option<&mut WhereOrSet>) -> bool {
         if self.plan_limit == 0 {
             if let Some(s) = or_set {
                 s.a.clear();
@@ -941,7 +946,7 @@ impl<'w> Planner<'_, '_, 'w> {
 const LIKE_OP: u8 = 65;
 
 /// `sqlite3ExprIsLikeOperator`
-fn like_operator(name: &[u8]) -> u8 {
+pub(super) fn like_operator(name: &[u8]) -> u8 {
     for (z, op) in [
         (&b"match"[..], 64u8),
         (b"glob", 66),
@@ -1988,7 +1993,12 @@ impl<'w> Planner<'_, '_, 'w> {
                 }
                 sub_chain.extend_from_slice(chain);
                 let mut cur = WhereOrSet::default();
-                let mut r = self.add_btree(&sub_chain, Some(&mut cur), new, m_prereq);
+                let mut r = if ctx.tabs[usize::from(new.i_tab)].is_virtual() {
+                    let m_unusable = self.m_unusable;
+                    self.add_virtual(&sub_chain, Some(&mut cur), new, m_prereq, m_unusable)
+                } else {
+                    self.add_btree(&sub_chain, Some(&mut cur), new, m_prereq)
+                };
                 if r {
                     r = self.add_or(&sub_chain, Some(&mut cur), new, m_prereq);
                 }
@@ -2065,7 +2075,19 @@ impl<'w> Planner<'_, '_, 'w> {
             } else if !has_right_cross_join {
                 m_prereq = 0;
             }
-            let mut ok = self.add_btree(&chain, None, &mut new, m_prereq);
+            let mut ok = if ctx.tabs[i_tab].is_virtual() {
+                let mut m_unusable: Bitmask = 0;
+                for p2 in ctx.src.a.iter().take(ctx.n_level).skip(i_tab + 1) {
+                    if m_unusable != 0 || p2.fg.jointype & (jt::OUTER | jt::CROSS) != 0 {
+                        m_unusable |= ctx.mask.get_mask(p2.i_cursor);
+                    }
+                }
+                self.m_unusable = m_unusable;
+                self.add_virtual(&chain, None, &mut new, m_prereq, m_unusable)
+            } else {
+                self.m_unusable = 0;
+                self.add_btree(&chain, None, &mut new, m_prereq)
+            };
             if ok && ctx.wc.has_or {
                 ok = self.add_or(&chain, None, &mut new, m_prereq);
             }
@@ -2221,6 +2243,16 @@ impl Planner<'_, '_, '_> {
             };
             prev = Some(li);
             let l = self.loops[li].clone();
+            if l.flags() & ws::VIRTUALTABLE != 0 {
+                // (The result set is the list only for DISTINCT.)
+                let is_ob = wctrl & wf::DISTINCTBY == 0;
+                if l.vtab.as_ref().is_some_and(|v| v.is_ordered != 0) && is_ob {
+                    ob_sat = ob_done;
+                } else {
+                    is_order_distinct = false;
+                }
+                break;
+            }
             let i_tab = usize::from(l.i_tab);
             let i_cur = ctx.src.a[i_tab].i_cursor;
             let tab = &ctx.tabs[i_tab];
@@ -3077,6 +3109,8 @@ pub struct WhereInfo {
     pub rev_mask: Bitmask,
     /// `a[0..nLevel]`
     pub levels: Vec<WhereLevel>,
+    /// `pSelect->iOffset` (for a virtual table's OFFSET constraint).
+    pub i_offset: i32,
 }
 
 impl WhereInfo {
@@ -3322,6 +3356,7 @@ pub fn where_begin(
     wi.ctx.i_limit = aux as LogEst;
     wi.saved_n_query_loop = p.n_query_loop;
     if let Some(s) = select {
+        wi.i_offset = s.i_offset;
         wi.ctx.has_select = true;
         wi.ctx.n_result = s.e_list.as_ref().map_or(0, |l| l.a.len());
         let mut v: Vec<Expr> = Vec::new();
@@ -3349,11 +3384,11 @@ pub fn where_begin(
             p.explain_qp(false, "SCAN CONSTANT ROW");
         }
     } else {
-        for it in &wi.ctx.src.a {
+        for ii in 0..wi.ctx.src.a.len() {
+            let it = &wi.ctx.src.a[ii];
             wi.ctx.mask.create_mask(it.i_cursor);
-            if it.fg.is_tab_func && !item_table(p, it).is_virtual() {
-                let n = crate::util::bstr::bstr(it.z_name.as_deref().unwrap_or_default());
-                p.error_msg(format!("'{n}' is not a function"));
+            if it.fg.is_tab_func {
+                tab_func_args(p, &mut wi.ctx, ii);
             }
         }
     }
@@ -3368,7 +3403,9 @@ pub fn where_begin(
         super::whereexpr::where_expr_analyze(&mut a, &mut wc);
         ctx.wc = wc;
     }
-    // (sqlite3WhereAddLimit is for virtual tables.)
+    if let Some(s) = select.filter(|s| s.limit.is_some()) {
+        add_limit(p, &mut wi.ctx, s);
+    }
     if p.n_err > 0 {
         return Err(std::mem::take(&mut wi.ctx.src));
     }
@@ -3409,6 +3446,7 @@ pub fn where_begin(
             loops: Vec::new(),
             plan_limit: 0,
             bld_flags1: 0,
+            m_unusable: 0,
         };
         if n_tab_list != 1 || !pl.short_cut(&mut sol) {
             pl.add_all();
@@ -3521,8 +3559,18 @@ pub fn where_begin(
         };
         if tab.tab_flags & super::schema::tf::EPHEMERAL != 0 || tab.is_view() {
             // Nothing to open.
-        } else if flags & ws::VIRTUALTABLE != 0 || tab.is_virtual() {
-            p.not_yet("a virtual table");
+        } else if flags & ws::VIRTUALTABLE != 0 {
+            match super::vtab::get_vtable(p.db, &tab) {
+                Some(vt) => {
+                    p.vdbe().add_op4(op::V_OPEN, i_cursor, 0, 0, P4::Vtab(vt));
+                }
+                None => p.error_msg(format!(
+                    "no such table: {}",
+                    crate::util::bstr::bstr(&tab.name)
+                )),
+            }
+        } else if tab.is_virtual() {
+            // (Nothing to open.)
         } else if (flags & ws::IDX_ONLY == 0 && wctrl & wf2::OR_SUBCLAUSE == 0)
             || jointype & (jt::LTORJ | jt::RIGHT) != 0
         {
@@ -4000,3 +4048,124 @@ pub fn storage_column_to_table(tab: &Table, i_col: i32) -> i32 {
 
 use crate::vdbe::opcodes::op;
 use crate::vdbe::program::P4;
+
+/// `sqlite3WhereTabFuncArgs`: the arguments of the table-valued function
+/// of FROM item `ii`, as equality constraints on its hidden columns.
+fn tab_func_args(p: &mut Parse, ctx: &mut WhereCtx, ii: usize) {
+    let tab = &ctx.tabs[ii];
+    let it = &ctx.src.a[ii];
+    if !tab.is_virtual() {
+        let n = crate::util::bstr::bstr(it.z_name.as_deref().unwrap_or_default());
+        p.error_msg(format!("'{n}' is not a function"));
+        return;
+    }
+    let args = match &it.u1 {
+        super::ast::SrcU1::FuncArg(Some(l)) => l.clone(),
+        _ => return,
+    };
+    let (i_cursor, jointype) = (it.i_cursor, it.fg.jointype);
+    let tref = it.tab.clone();
+    let mut k = 0;
+    for (j, a) in args.a.iter().enumerate() {
+        let tab = &ctx.tabs[ii];
+        while k < tab.cols.len() && tab.cols[k].col_flags & super::schema::colflag::HIDDEN == 0 {
+            k += 1;
+        }
+        if k >= tab.cols.len() {
+            let n = crate::util::bstr::bstr(&tab.name);
+            p.error_msg(format!("too many arguments on {n}() - max {j}"));
+            return;
+        }
+        let mut col = Expr::new(tk::COLUMN);
+        col.i_table = i_cursor;
+        col.i_column = k as i16;
+        if let Some(t) = &tref {
+            col.y = super::ast::ExprY::Tab(t.clone());
+        }
+        ctx.src.a[ii].col_used |= maskbit((k as i32).min(BMS - 1));
+        k += 1;
+        let arg = a.expr.as_deref().map(|e| Box::new(e.clone()));
+        let rhs = super::expr::p_expr(p, tk::UPLUS, arg, None);
+        let mut e = super::expr::p_expr(p, tk::EQ, Some(Box::new(col)), Some(rhs));
+        let join_type = if jointype & (jt::LEFT | jt::RIGHT) != 0 {
+            ep::OUTER_ON
+        } else {
+            ep::INNER_ON
+        };
+        super::select_prep::set_join_expr(Some(&mut e), i_cursor, join_type);
+        super::whereexpr::clause_insert(&mut ctx.wc, e, term::DYNAMIC, None);
+    }
+}
+
+/// `sqlite3WhereAddLimit`: LIMIT and OFFSET as constraints a lone virtual
+/// table can use.
+fn add_limit(p: &mut Parse, ctx: &mut WhereCtx, s: &super::ast::Select) {
+    use super::ast::sf;
+    if s.group_by.is_some()
+        || s.sel_flags & (sf::DISTINCT | sf::AGGREGATE) != 0
+        || ctx.src.a.len() != 1
+        || !ctx.tabs[0].is_virtual()
+    {
+        return;
+    }
+    let i_csr = ctx.src.a[0].i_cursor;
+    let wc = &ctx.wc;
+    for t in &wc.a {
+        if t.flags() & term::CODED != 0 || t.n_child > 0 {
+            continue;
+        }
+        if t.left_cursor == i_csr && t.prereq_right == 0 {
+            continue;
+        }
+        if t.i_parent >= 0 {
+            let par = &wc.a[t.i_parent as usize];
+            if par.left_cursor == i_csr && par.prereq_right == 0 && par.n_child == 1 {
+                continue;
+            }
+        }
+        return;
+    }
+    if let Some(ob) = &s.order_by {
+        for it in &ob.a {
+            let Some(e) = it.expr.as_deref() else {
+                return;
+            };
+            if e.op != tk::COLUMN
+                || e.i_table != i_csr
+                || it.sort_flags & KEYINFO_ORDER_BIGNULL != 0
+            {
+                return;
+            }
+        }
+    }
+    let lim = s.limit.as_deref().expect("a LIMIT");
+    use crate::vtab::constraint_op as cop;
+    if s.i_offset != 0 && s.sel_flags & sf::COMPOUND == 0 {
+        if let Some(r) = lim.right.as_deref() {
+            add_limit_expr(p, &mut ctx.wc, s.i_offset, r, i_csr, cop::OFFSET);
+        }
+    }
+    if s.i_offset == 0 || s.sel_flags & sf::COMPOUND == 0 {
+        if let Some(l) = lim.left.as_deref() {
+            add_limit_expr(p, &mut ctx.wc, s.i_limit, l, i_csr, cop::LIMIT);
+        }
+    }
+}
+
+/// `whereAddLimitExpr`
+fn add_limit_expr(p: &mut Parse, wc: &mut WhereClause, i_reg: i32, e: &Expr, i_csr: i32, op2: u8) {
+    let val = match super::exprinfo::expr_is_integer(e) {
+        Some(v) if v >= 0 => super::expr::expr_int32(v),
+        _ => {
+            let mut r = Expr::new(tk::REGISTER);
+            r.i_table = i_reg;
+            Box::new(r)
+        }
+    };
+    let new = super::expr::p_expr(p, tk::MATCH, None, Some(val));
+    let idx = super::whereexpr::clause_insert(wc, new, term::DYNAMIC | term::VIRTUAL, None);
+    let t = &mut wc.a[idx];
+    t.left_cursor = i_csr;
+    t.e_operator = wo::AUX;
+    t.e_match_op = op2;
+}

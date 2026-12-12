@@ -18,6 +18,7 @@ pub mod program;
 pub mod record;
 pub mod sort;
 pub mod trace;
+pub mod vtab;
 
 pub use api::Statement;
 pub use blob::{Blob, BlobTable};

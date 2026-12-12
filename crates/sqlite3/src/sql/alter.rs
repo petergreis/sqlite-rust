@@ -41,14 +41,17 @@ const INITFLAG_ALTER_DROP_CONS: u16 = 0x0004;
 /// The table `item` names, with its database, cloned out of the schema.
 fn locate(p: &mut Parse, item: &SrcItem) -> Option<(usize, Table)> {
     let (d, name) = locate_table_item(p, 0, item)?;
-    let t = p.db.dbs[d].schema.tbl_hash.find(&name)?.clone();
+    let t = p.db.located_table(d, &name)?.clone();
     Some((d, t))
 }
 
 /// `isAlterableTable`: system tables may not be altered.  True on error.
-/// (Eponymous and read-only shadow tables come with Phase 8.)
 fn is_alterable_table(p: &mut Parse, tab: &Table) -> bool {
-    if strnicmp(Some(&tab.name), Some(b"sqlite_"), 7) == 0 {
+    use super::schema::tf;
+    if strnicmp(Some(&tab.name), Some(b"sqlite_"), 7) == 0
+        || tab.tab_flags & tf::EPONYMOUS != 0
+        || (tab.tab_flags & tf::SHADOW != 0 && super::vtab::read_only_shadow_tables(p.db))
+    {
         p.error_msg(format!("table {} may not be altered", bstr(&tab.name)));
         return true;
     }
@@ -124,9 +127,9 @@ pub fn rename_table(p: &mut Parse, src: &SrcList, name: &Token) {
     let Some(z_name) = name_from_token(p, Some(name)) else {
         return;
     };
-    // (sqlite3IsShadowTableOf: shadow tables come with Phase 8.)
     if find_table(p.db, &z_name, Some(&z_db)).is_some()
         || find_index(p.db, &z_name, Some(&z_db)).is_some()
+        || super::vtab::is_shadow_table_of(p.db, &tab, &z_name)
     {
         p.error_msg(format!(
             "there is already another table or index with this name: {}",

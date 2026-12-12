@@ -1,0 +1,257 @@
+> CREATE VIRTUAL TABLE t1 USING tab(x, 'y z', (1,2))
+create tab main t1 x 'y z' (1,2)
+> SELECT * FROM t1
+BI d0
+F 0 i0
+1|2|r1
+2|4|r2
+3|1|r3
+4|3|r4
+5|0|r5
+6|2|r6
+7|4|r7
+8|1|r8
+9|3|r9
+10|0|r10
+> SELECT * FROM t1 WHERE a=3
+BI 0:2u d0
+F 1 i1 3
+3|1|r3
+> SELECT a,c FROM t1 WHERE b=2 ORDER BY a
+BI 1:2u ob0a d0
+F 2 i2 2
+1|r1
+6|r6
+> SELECT a FROM t1 WHERE a>7
+BI 0:4u d0
+F 8 i8 7
+8
+9
+10
+> SELECT a FROM t1 WHERE a IN (2,5,9)
+BI 0:2u d0
+BI 0:2 d0
+F 1 i1 2
+2
+F 1 i1 5
+5
+F 1 i1 9
+9
+> SELECT a FROM t1 ORDER BY a DESC LIMIT 3
+BI 0:73u ob0d d0
+F 4 i4 3
+3
+2
+1
+> SELECT a FROM t1 LIMIT 3
+BI 0:73u d0
+F 4 i4 3
+1
+2
+3
+> SELECT a FROM t1 LIMIT 2 OFFSET 3
+BI 0:74u 0:73u d0
+BI 0:74 0:73 d0
+F 0 i0
+4
+5
+> SELECT a FROM t1 WHERE c='r4' LIMIT 3
+BI 2:2u 0:73u d0
+BI 2:2u 0:73 d0
+F 0 i0
+4
+> SELECT rowid, a FROM t1 WHERE rowid=4
+BI -1:2u d0
+F 0 i0
+4|4
+> SELECT a FROM t1 WHERE b!=3 AND c IS NOT NULL
+BI 2:70u 1:68u d0
+F 0 i0
+1
+2
+3
+5
+6
+7
+8
+10
+> SELECT a FROM t1 WHERE c LIKE 'r1%' AND b IS NOT 4
+BI 1:69u 2:32u 2:16u 2:65u d0
+F 0 i0
+1
+10
+> SELECT a FROM t1 WHERE c MATCH 'x'
+BI 2:64u d0
+F 0 i0
+ERR 1 unable to use function MATCH in the requested context
+> SELECT x.a, y.a FROM t1 x, t1 y WHERE x.a=y.b AND x.a<3
+BI 0:2u 0:16u d0
+BI 0:2 0:16u d0
+BI 1:2u d0
+BI 1:2 d0
+F 0 i0
+F 1 i1 2
+2|1
+F 1 i1 4
+F 1 i1 1
+1|3
+F 1 i1 3
+F 1 i1 0
+F 1 i1 2
+2|6
+F 1 i1 4
+F 1 i1 1
+1|8
+F 1 i1 3
+F 1 i1 0
+> SELECT DISTINCT b FROM t1
+BI ob1a d2
+F 0 i0
+2
+4
+1
+3
+0
+> SELECT b, count(*) FROM t1 GROUP BY b
+BI ob1a d1
+F 0 i0
+0|2
+1|2
+2|2
+3|2
+4|2
+> SELECT count(*) FROM t1 WHERE a=99
+BI 0:2u d0
+F 1 i1 99
+89
+> SELECT * FROM seq
+seq connect 3
+SBI
+SF 0 1 5
+1
+2
+3
+4
+5
+> SELECT * FROM seq(2,4)
+SBI 1:2u 2:2u
+SF 3 2 4
+2
+3
+4
+> SELECT value, start FROM seq(3)
+SBI 1:2u
+SF 1 3 5
+3|3
+4|3
+5|3
+> SELECT * FROM seq(1,2,3)
+ERR 1 too many arguments on seq() - max 2
+> SELECT * FROM t1(1)
+ERR 1 too many arguments on t1() - max 0
+> SELECT s.value, t1.c FROM seq(1,3) s JOIN t1 ON t1.a=s.value
+SBI 1:2u 2:2u 0:2u
+BI 0:2u d0
+BI 0:2 d0
+SF 3 1 3
+F 1 i1 1
+1|r1
+F 1 i1 2
+2|r2
+F 1 i1 3
+3|r3
+> SELECT t1.a, s.value FROM t1, seq(t1.b, 2) s WHERE t1.a<4
+BI 0:16u d0
+SBI 1:2u 2:2u
+SBI 1:2 2:2u
+F 0 i0
+SF 3 2 2
+1|2
+SF 3 4 2
+SF 3 1 2
+3|1
+3|2
+> SELECT * FROM seq WHERE stop=2
+SBI 2:2u
+SF 2 1 2
+1
+2
+> SELECT sql FROM sqlite_master
+CREATE VIRTUAL TABLE t1 USING tab(x, 'y z', (1,2))
+> PRAGMA table_info(t1)
+0|a|INTEGER|0|NULL|0
+1|b|INTEGER|0|NULL|0
+2|c|TEXT|0|NULL|0
+> PRAGMA table_xinfo(seq)
+0|value||0|NULL|0|0
+1|start||0|NULL|0|1
+2|stop||0|NULL|0|1
+> EXPLAIN QUERY PLAN SELECT * FROM t1 WHERE a=3
+BI 0:2u d0
+2|0|0|SCAN t1 VIRTUAL TABLE INDEX 1:i1
+> EXPLAIN QUERY PLAN SELECT * FROM t1 x, seq(x.a)
+BI d0
+SBI 1:2u
+SBI 1:2
+3|0|66|SCAN x VIRTUAL TABLE INDEX 0:i0
+7|0|33|SCAN seq VIRTUAL TABLE INDEX 1:
+> CREATE VIRTUAL TABLE t2 USING nosuch
+ERR 1 no such module: nosuch
+> CREATE VIRTUAL TABLE seq2 USING seq
+ERR 1 no such module: seq
+> CREATE VIRTUAL TABLE t4 USING tab(fail)
+create tab main t4 fail
+ERR 1 tab: told to fail
+> CREATE VIRTUAL TABLE t5 USING tab(nodecl)
+create tab main t5 nodecl
+ERR 1 vtable constructor did not declare schema: t5
+> SELECT name FROM sqlite_master
+t1
+> CREATE INDEX i ON t1(a)
+ERR 1 virtual tables may not be indexed
+> CREATE TRIGGER tr AFTER INSERT ON t1 BEGIN SELECT 1; END
+ERR 1 cannot create triggers on virtual tables
+> INSERT INTO t1 VALUES(1,2,3)
+connect tab main t1 x 'y z' (1,2)
+ERR 1 table t1 may not be modified
+> CREATE VIRTUAL TABLE t1 USING tab
+ERR 1 table t1 already exists
+> CREATE VIRTUAL TABLE IF NOT EXISTS t1 USING tab
+> CREATE VIRTUAL TABLE temp.t3 USING tab
+create tab temp t3
+> SELECT count(*) FROM t3
+BI d0
+F 0 i0
+10
+> DROP TABLE seq
+ERR 1 table seq may not be dropped
+> DROP TABLE t1
+destroy
+> SELECT * FROM t1
+ERR 1 no such table: t1
+> SELECT name FROM sqlite_master
+> CREATE TABLE n(x); CREATE VIRTUAL TABLE v USING tab(1)
+create tab main v 1
+> SELECT count(*) FROM n
+0
+> SELECT count(*) FROM v
+ERR 1 no such module: tab
+> SELECT a FROM v WHERE a=2
+connect tab main v 1
+BI 0:2u d0
+F 1 i1 2
+2
+> SELECT a FROM v WHERE a=3
+BI 0:2u d0
+F 1 i1 3
+3
+> SELECT a FROM v WHERE a=2
+BI 0:2u d0
+F 1 i1 2
+2
+> DROP TABLE v
+destroy
+> DROP TABLE v
+ERR 1 no such table: v
+> SELECT name FROM sqlite_master
+n

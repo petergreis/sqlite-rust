@@ -611,6 +611,7 @@ pub fn prepare(
     let busy = db.init.busy;
     let mut p = Parse::new(db, sql);
     p.code_select = true;
+    p.prep_flags = prep_flags;
     if let Some(o) = old {
         p.explain = o.explain;
     }

@@ -967,8 +967,38 @@ pub fn expr_analyze(a: &mut Analysis, wc: &mut WhereClause, idx_term: usize) {
             expr_analyze(a, wc, i_new);
             mark_term_as_child(wc, i_new, idx_term);
         }
+    } else if wc.op == tk::AND {
+        // A WO_AUX term for each "column OP expr" whose OP is one virtual
+        // tables are told of (MATCH, LIKE, GLOB, REGEXP, !=, IS NOT, NOT
+        // NULL, or a function the table overloads).
+        let (res, op2, left, right) = is_auxiliary_vtab_operator(a.p, &wc.a[idx_term].expr);
+        let (mut left, mut right) = (left, right);
+        for _ in 0..res {
+            let prereq_expr = expr_usage(a.mask, right.as_ref());
+            let prereq_column = expr_usage(a.mask, left.as_ref());
+            if prereq_expr & prereq_column == 0 {
+                let rd = right.as_ref().map(|r| Box::new(r.clone()));
+                let mut new = super::expr::p_expr(a.p, tk::MATCH, None, rd);
+                let base = &wc.a[idx_term].expr;
+                if base.has(ep::OUTER_ON) {
+                    new.flags |= ep::OUTER_ON;
+                    new.w = base.w;
+                }
+                let i_new = clause_insert(wc, new, term::VIRTUAL | term::DYNAMIC, None);
+                let l = left.as_ref().expect("a column");
+                let t = &mut wc.a[i_new];
+                t.prereq_right = prereq_expr | extra_right;
+                t.left_cursor = l.i_table;
+                t.left_column = i32::from(l.i_column);
+                t.e_operator = wo::AUX;
+                t.e_match_op = op2;
+                mark_term_as_child(wc, i_new, idx_term);
+                wc.a[idx_term].set_flags(term::COPIED);
+                wc.a[i_new].prereq_all = wc.a[idx_term].prereq_all;
+            }
+            std::mem::swap(&mut left, &mut right);
+        }
     }
-    // (Auxiliary operators of virtual tables come with Phase 8.)
     wc.a[idx_term].prereq_right |= extra_right;
 }
 
@@ -1069,5 +1099,71 @@ pub fn list_usage(m: &WhereMaskSet, l: Option<&ExprList>) -> Bitmask {
 pub fn where_expr_analyze(a: &mut Analysis, wc: &mut WhereClause) {
     for i in (0..wc.a.len()).rev() {
         expr_analyze(a, wc, i);
+    }
+}
+
+/// `ExprIsVtab`: a column of a virtual table.
+fn expr_is_vtab(p: &Parse, e: &Expr) -> bool {
+    e.op == tk::COLUMN
+        && match &e.y {
+            super::ast::ExprY::Tab(t) => with_tab(p.db, t, |t| t.is_virtual()).unwrap_or(false),
+            _ => false,
+        }
+}
+
+/// `isAuxiliaryVtabOperator`: how many auxiliary terms `e` makes (0, 1 or
+/// 2), with the operator and the column and value operands (swapped for
+/// the second).
+fn is_auxiliary_vtab_operator(p: &mut Parse, e: &Expr) -> (i32, u8, Option<Expr>, Option<Expr>) {
+    if e.op == tk::FUNCTION {
+        let Some(l) = e.list().filter(|l| l.a.len() == 2) else {
+            return (0, 0, None, None);
+        };
+        let a0 = l.a[0].expr.as_deref().expect("an argument");
+        let a1 = l.a[1].expr.as_deref().expect("an argument");
+        if expr_is_vtab(p, a1) {
+            let i = super::where_::like_operator(e.token.as_deref().unwrap_or(b""));
+            if i != 0 {
+                return (1, i, Some(a1.clone()), Some(a0.clone()));
+            }
+        }
+        if expr_is_vtab(p, a0) {
+            let vt = match &a0.y {
+                super::ast::ExprY::Tab(t) => {
+                    with_tab(p.db, t, |t| super::vtab::get_vtable(p.db, t)).flatten()
+                }
+                _ => None,
+            };
+            if let Some(vt) = vt {
+                let name = e.token.clone().unwrap_or_default().to_ascii_lowercase();
+                let found = vt.lock().ok().and_then(|v| v.find_function(2, &name));
+                if let Some((i, _)) = found {
+                    if i >= i32::from(crate::vtab::constraint_op::FUNCTION) {
+                        return (1, i as u8, Some(a0.clone()), Some(a1.clone()));
+                    }
+                }
+            }
+        }
+        (0, 0, None, None)
+    } else if e.op == tk::NE || e.op == tk::ISNOT || e.op == tk::NOTNULL {
+        let mut res = 0;
+        let mut left = e.left.as_deref().cloned();
+        let mut right = e.right.as_deref().cloned();
+        if left.as_ref().is_some_and(|l| expr_is_vtab(p, l)) {
+            res += 1;
+        }
+        if right.as_ref().is_some_and(|r| expr_is_vtab(p, r)) {
+            res += 1;
+            std::mem::swap(&mut left, &mut right);
+        }
+        use crate::vtab::constraint_op as cop;
+        let op2 = match e.op {
+            tk::NE => cop::NE,
+            tk::ISNOT => cop::ISNOT,
+            _ => cop::ISNOTNULL,
+        };
+        (res, op2, left, right)
+    } else {
+        (0, 0, None, None)
     }
 }

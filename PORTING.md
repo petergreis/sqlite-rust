@@ -1542,7 +1542,27 @@ Steps:
    authorizer), `sqlite3_table_column_metadata`, the backup API (on
    `btree::backup_step`), memdb, serialize.
 
-### Phase 8: extensions
+### Phase 8: virtual tables and extensions
+
+#### 8a: the virtual-table machinery ✅
+
+| C | Rust | Status | Notes |
+|---|---|---|---|
+| `sqlite3_module`, `sqlite3_vtab`, `sqlite3_vtab_cursor`, `sqlite3_index_info` (`sqlite.h`), `Module`, `VTable`, `VtabCtx` (`sqliteInt.h`) | `src/vtab.rs` | ✅ | Three traits in place of C's table of function pointers: a `Module` makes `VTab`s (`connect`, `create`, `create_kind` for C's `xCreate` being distinct, equal to `xConnect` or NULL, `shadow_name`), a `VTab` answers `best_index`, `open`, `destroy`, `update` (with `writable`), the transaction methods (with `transactional`), `find_function`, `rename` and `integrity`, and a `VTabCursor` does `filter`, `next`, `eof`, `column` (through a `FuncContext`) and `rowid`.  Optional methods default to what C does when the pointer is NULL.  The methods that may run SQL get the connection.  Errors are a `VtabError` (code and optional message, C's `zErrMsg`).  `IndexInfo` is `sqlite3_index_info` with `HiddenIndexInfo`: `collation`, `in_`, `rhs_value`, `distinct`. |
+| `vtab.c` | `sql/vtab.rs` | ✅ | `sqlite3_create_module_v2` (`Connection::create_module`, `None` to drop), `sqlite3_drop_modules`, CREATE VIRTUAL TABLE (`BeginParse`, `ArgInit`, `ArgExtend`, `FinishParse`, read from the schema too), `vtabCallConstructor` with the recursion check, the "did not declare schema" check and HIDDEN columns, `sqlite3VtabCallConnect` (from `sqlite3ViewGetColumnNames`), `CallCreate` (`OP_VCreate`), `CallDestroy` (`OP_VDestroy`), `sqlite3_declare_vtab` (a parse in `PARSE_MODE_DECLARE_VTAB`), `sqlite3_vtab_config`, `sqlite3_vtab_on_conflict`, the transaction list (`Sync`, `Commit`, `Rollback`, `Begin`, `Savepoint`), `MakeWritable`, eponymous tables, shadow tables (`sqlite3ShadowTableName`, `IsShadowTableOf`, `MarkAllShadowTablesOf`, `ReadOnlyShadowTables` and their uses in `build.c`, `alter.c`, `trigger.c`, `delete.c`).  A schema `Table` is copied freely, so its connected object (C's `pTab->u.vtab.p`) lives beside it, in `Schema::vtabs` by name, or `Connection::epo_vtabs` for an eponymous table; `get_vtable` finds it.  The object is shared (`Arc<VTable>`) with the programs that use it (`P4_VTAB`), as C counts references.  A method that reaches its own table again through SQL gets `SQLITE_LOCKED` rather than a deadlock.  Eponymous tables are in `Connection::epo_tabs`; a `TabRef` to one is `Schema { i_db: 0 }`, which `with_tab` falls back to. |
+| `where.c` (`allocateIndexInfo`, `vtabBestIndex`, `whereLoopAddVirtualOne`, `whereLoopAddVirtual`, `sqlite3_vtab_*`), `whereexpr.c` (`isAuxiliaryVtabOperator`, `sqlite3WhereAddLimit`, `sqlite3WhereTabFuncArgs`), `wherecode.c` (the virtual-table loop) | `sql/where_vtab.rs`, `sql/where_.rs`, `sql/whereexpr.rs`, `sql/wherecode.rs` | ✅ | The planner offers `xBestIndex` the same constraints, ORDER BY and DISTINCT as C, in the same order and with the same usable flags, retries without LIMIT and OFFSET and without IN, and orders the prerequisite masks as C does; MATCH, LIKE, GLOB, REGEXP, `!=`, IS NOT, NOT NULL and functions the table overloads become `WO_AUX` terms; LIMIT and OFFSET of a lone virtual table become constraints; table-valued function arguments constrain the HIDDEN columns.  Query plans show `VIRTUAL TABLE INDEX n:str`. |
+| `vdbe.c` (`OP_VBegin` ... `OP_VUpdate`, `OP_Rowid` on a virtual-table cursor) | `vdbe/vtab.rs`, `vdbe/exec.rs` | ✅ | The cursors are `CurKind::Vtab`, kept in `Vdbe::vcursors`.  `OP_VInitIn` is not coded (see below). |
+| `insert.c`, `update.c` (`updateVirtualTable`), `delete.c`, `build.c` (DROP TABLE) | | ✅ | INSERT, UPDATE (one-pass or through an ephemeral table, and UPDATE FROM) and DELETE through `xUpdate`; DROP of a virtual table; "UPSERT not implemented for virtual table"; `vtabIsReadOnly` with the "unsafe use of virtual table" check. |
+
+Not yet: `sqlite3_vtab_in` handing `xFilter` the whole list of an IN
+(`OP_VInitIn`, `sqlite3_vtab_in_first`/`_next`: `IndexInfo::in_` reports
+an IN but ignores the request, so the values come one by one, as when a
+table does not ask); `sqlite3_vtab_nochange` is there
+(`FuncContext::vtab_nochange`); `xFindFunction` overloading in the code
+generator; `xRename`, `xIntegrity` callers.  Tested by
+`tests/api_vtab.rs` against `tools/golden/api_vtab.c`.
+
+#### 8b and later
 
 * R-Tree and Geopoly: `ext/rtree/rtree.c`, `geopoly.c` (about 6,900 lines,
   27 test files).

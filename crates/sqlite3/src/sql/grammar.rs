@@ -272,15 +272,6 @@ fn th_returning(p: &Parse, tv: &mut TreeView) {
     }
 }
 
-/// What a command whose code is not generated yet is, by its rule (the
-/// rule that starts it, for the ones whose actions run as they parse).
-fn unported_command(rule: u16) -> Option<&'static str> {
-    Some(match rule {
-        302..=308 => "CREATE VIRTUAL TABLE",
-        _ => return None,
-    })
-}
-
 /// The WITH clause in scope for an INSERT, UPDATE or DELETE (C's
 /// `pParse->pWith`), and whether it has an outer one.
 fn with_of<'x>(p: &'x Parse) -> Option<(&'x With, bool)> {
@@ -293,11 +284,6 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
     // (Rule numbers are listed one by one, with their rules beside them.)
     #[allow(clippy::manual_range_patterns)]
     fn reduce(&mut self, rule: u16, r: &mut [Entry<Minor>], la: &Minor) -> Minor {
-        if self.p.code_select && !self.p.init_busy() {
-            if let Some(what) = unported_command(rule) {
-                self.p.not_yet(what);
-            }
-        }
         match rule {
             0 /* explain ::= EXPLAIN */ => {
                 self.p.explain = 1;
@@ -417,8 +403,42 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 }
                 Minor::None
             }
-            302..=308 /* CREATE VIRTUAL TABLE */ => {
-                // Code generation and the schema: not ported yet.
+            302 /* cmd ::= create_vtab */ => {
+                if self.builds() {
+                    super::vtab::finish_parse(self.p, None);
+                }
+                Minor::None
+            }
+            303 /* cmd ::= create_vtab LP vtabarglist RP */ => {
+                if self.builds() {
+                    super::vtab::finish_parse(self.p, Some(&r[3].minor.tok()));
+                }
+                Minor::None
+            }
+            304 /* create_vtab ::= createkw VIRTUAL TABLE ifnotexists nm dbnm USING nm */ => {
+                if self.builds() {
+                    let e = r[3].minor.int() != 0;
+                    let (x, y, z) = (r[4].minor.tok(), r[5].minor.tok(), r[7].minor.tok());
+                    super::vtab::begin_parse(self.p, &x, &y, &z, e);
+                }
+                Minor::None
+            }
+            305 /* vtabarg ::= */ => {
+                if self.builds() {
+                    super::vtab::arg_init(self.p);
+                }
+                Minor::None
+            }
+            306 /* vtabargtoken ::= ANY */ | 308 /* lp ::= LP */ => {
+                if self.builds() {
+                    super::vtab::arg_extend(self.p, &r[0].minor.tok());
+                }
+                Minor::None
+            }
+            307 /* vtabargtoken ::= lp anylist RP */ => {
+                if self.builds() {
+                    super::vtab::arg_extend(self.p, &r[2].minor.tok());
+                }
                 Minor::None
             }
             13 /* create_table ::= createkw temp TABLE ifnotexists nm dbnm */ => {

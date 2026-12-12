@@ -72,7 +72,11 @@ fn update_from_select(
     s.a[0].i_cursor = -1;
     s.a[0].tab = None;
     let mut list: Option<Box<ExprList>> = None;
-    let mut e_dest = srt::UPFROM;
+    let mut e_dest = if tab.is_virtual() {
+        srt::TABLE
+    } else {
+        srt::UPFROM
+    };
     if let Some(k) = pk {
         for i in 0..usize::from(k.n_key_col) {
             let e = expr_row_column(p, i32::from(k.ai_column[i]));
@@ -184,10 +188,6 @@ fn update_body(
     let (trig, tmask) = triggers_exist(p, &tab, tk::UPDATE, Some(&changes));
     let is_view = tab.is_view();
     let n_change_from = if src.a.len() > 1 { changes.a.len() } else { 0 };
-    if tab.is_virtual() {
-        p.not_yet("a virtual table");
-        return;
-    }
     let tref = src.a[0].tab.clone().expect("the table");
     if super::select_prep::view_get_column_names(p, &tref) {
         return;
@@ -375,20 +375,25 @@ fn update_body(
     }
     begin_write_operation(p, !trig.is_empty() || has_fk > 0, i_db);
     let reg_row_set = reg_idx[n_idx];
-    p.n_mem += 1;
-    let reg_old_rowid = p.n_mem;
-    let mut reg_new_rowid = reg_old_rowid;
+    let mut reg_old_rowid = 0;
+    let mut reg_new_rowid = 0;
     let mut reg_old = 0;
-    if chng_pk || !trig.is_empty() || has_fk > 0 {
-        reg_old = p.n_mem + 1;
+    let mut reg_new = 0;
+    if !tab.is_virtual() {
+        p.n_mem += 1;
+        reg_old_rowid = p.n_mem;
+        reg_new_rowid = reg_old_rowid;
+        if chng_pk || !trig.is_empty() || has_fk > 0 {
+            reg_old = p.n_mem + 1;
+            p.n_mem += n_col as i32;
+        }
+        if chng_key || !trig.is_empty() || has_fk > 0 {
+            p.n_mem += 1;
+            reg_new_rowid = p.n_mem;
+        }
+        reg_new = p.n_mem + 1;
         p.n_mem += n_col as i32;
     }
-    if chng_key || !trig.is_empty() || has_fk > 0 {
-        p.n_mem += 1;
-        reg_new_rowid = p.n_mem;
-    }
-    let reg_new = p.n_mem + 1;
-    p.n_mem += n_col as i32;
     if is_view {
         p.auth_context = Some(tab.name.clone());
     }
@@ -399,7 +404,7 @@ fn update_body(
     // Resolve the WHERE clause.
     let mut nc = nc;
     if let Some(s) = nc.src.as_deref_mut() {
-        s.a[0].col_used = 0;
+        s.a[0].col_used = if tab.is_virtual() { !0 } else { 0 };
     }
     let mut r = Resolver { p, stack: vec![nc] };
     if n_change_from == 0 && r.resolve_expr_names(where_.as_deref_mut()) {
@@ -408,6 +413,20 @@ fn update_body(
     let nc = r.stack.pop().expect("the context");
     let p = r.p;
     let src = nc.src.expect("the FROM clause");
+    if tab.is_virtual() {
+        let rowid_expr = i_rowid_expr.and_then(|i| changes.a[i].expr.as_deref());
+        update_virtual_table(
+            p,
+            &src,
+            &tab,
+            &changes,
+            rowid_expr,
+            &xref,
+            where_.as_deref(),
+            on_error,
+        );
+        return;
+    }
 
     let label_break = p.make_label();
     let mut label_continue = label_break;
@@ -862,5 +881,148 @@ fn update_body(
     }
     if reg_row_count != 0 {
         code_change_count(p, reg_row_count, "rows updated");
+    }
+}
+
+/// `updateVirtualTable`: UPDATE of a virtual table, which is an
+/// `xUpdate` for each row, with its old rowid, its new rowid and every
+/// column (those not changed read with `OPFLAG_NOCHNG`).
+#[allow(clippy::too_many_arguments)]
+fn update_virtual_table(
+    p: &mut Parse,
+    src: &SrcList,
+    tab: &Table,
+    changes: &ExprList,
+    rowid: Option<&Expr>,
+    xref: &[i32],
+    where_: Option<&Expr>,
+    on_error: u8,
+) {
+    let Some(vt) = super::vtab::get_vtable(p.db, tab) else {
+        return;
+    };
+    let n_col = tab.cols.len();
+    let n_arg = 2 + n_col as i32;
+    let i_csr = src.a[0].i_cursor;
+    let eph = p.n_tab;
+    p.n_tab += 1;
+    let addr = p.vdbe().add_op2(op::OPEN_EPHEMERAL, eph, n_arg);
+    let reg_arg = p.n_mem + 1;
+    p.n_mem += n_arg;
+    let pk = tab
+        .primary_key_index()
+        .map(|i| tab.indexes[i].clone())
+        .filter(|_| !tab.has_rowid());
+    let mut wi = None;
+    let e_one_pass;
+    if src.a.len() > 1 {
+        let row = if let Some(k) = &pk {
+            let i_pk = k.ai_column[0] as usize;
+            if xref[i_pk] >= 0 {
+                changes.a[xref[i_pk] as usize]
+                    .expr
+                    .clone()
+                    .expect("an expression")
+            } else {
+                expr_row_column(p, i_pk as i32)
+            }
+        } else if let Some(r) = rowid {
+            Box::new(r.clone())
+        } else {
+            super::expr::p_expr(p, tk::ROW, None, None)
+        };
+        let mut list = super::expr::list_append(None, Some(row));
+        for (i, &x) in xref.iter().enumerate().take(n_col) {
+            let e = if x >= 0 {
+                changes.a[x as usize].expr.clone().expect("an expression")
+            } else {
+                let mut e = expr_row_column(p, i as i32);
+                e.op2 = crate::vdbe::exec::OPFLAG_NOCHNG as u8;
+                e
+            };
+            list = super::expr::list_append(Some(list), Some(e));
+        }
+        update_from_select(p, eph, pk.as_ref(), tab, &list, src, where_);
+        e_one_pass = ONEPASS_OFF;
+    } else {
+        p.n_mem += 1;
+        let reg_rec = p.n_mem;
+        p.n_mem += 1;
+        let reg_rowid = p.n_mem;
+        let w = where_::where_begin(
+            p,
+            src.clone(),
+            where_,
+            None,
+            None,
+            None,
+            None,
+            wf2::ONEPASS_DESIRED,
+            0,
+        );
+        let Ok(w) = w else {
+            return;
+        };
+        for (i, &x) in xref.iter().enumerate().take(n_col) {
+            if x >= 0 {
+                let mut e = changes.a[x as usize].expr.clone().expect("an expression");
+                expr_code(p, &mut e, reg_arg + 2 + i as i32);
+            } else {
+                p.vdbe()
+                    .add_op3(op::V_COLUMN, i_csr, i as i32, reg_arg + 2 + i as i32);
+                p.vdbe().change_p5(crate::vdbe::exec::OPFLAG_NOCHNG);
+            }
+        }
+        if let Some(k) = &pk {
+            let i_pk = i32::from(k.ai_column[0]);
+            p.vdbe().add_op3(op::V_COLUMN, i_csr, i_pk, reg_arg);
+            p.vdbe()
+                .add_op2(op::S_COPY, reg_arg + 2 + i_pk, reg_arg + 1);
+        } else {
+            p.vdbe().add_op2(op::ROWID, i_csr, reg_arg);
+            if let Some(r) = rowid {
+                let mut r = Box::new(r.clone());
+                expr_code(p, &mut r, reg_arg + 1);
+            } else {
+                p.vdbe().add_op2(op::ROWID, i_csr, reg_arg + 1);
+            }
+        }
+        e_one_pass = w.e_one_pass;
+        if e_one_pass != ONEPASS_OFF {
+            p.vdbe().change_to_noop(addr);
+            p.vdbe().add_op1(op::CLOSE, i_csr);
+        } else {
+            multi_write(p);
+            p.vdbe().add_op3(op::MAKE_RECORD, reg_arg, n_arg, reg_rec);
+            p.vdbe().add_op2(op::NEW_ROWID, eph, reg_rowid);
+            p.vdbe().add_op3(op::INSERT, eph, reg_rec, reg_rowid);
+        }
+        wi = Some(w);
+    }
+    let mut addr_top = 0;
+    if e_one_pass == ONEPASS_OFF {
+        if let Some(w) = wi.take() {
+            where_::where_end(p, w);
+        }
+        addr_top = p.vdbe().add_op1(op::REWIND, eph);
+        for i in 0..n_arg {
+            p.vdbe().add_op3(op::COLUMN, eph, i, reg_arg + i);
+        }
+    }
+    super::vtab::make_writable(p, &vt);
+    p.vdbe()
+        .add_op4(op::V_UPDATE, 0, n_arg, reg_arg, P4::Vtab(vt));
+    p.vdbe().change_p5(u16::from(if on_error == oe::DEFAULT {
+        oe::ABORT
+    } else {
+        on_error
+    }));
+    p.may_abort();
+    if e_one_pass == ONEPASS_OFF {
+        p.vdbe().add_op2(op::NEXT, eph, addr_top + 1);
+        p.vdbe().jump_here(addr_top);
+        p.vdbe().add_op2(op::CLOSE, eph, 0);
+    } else if let Some(w) = wi.take() {
+        where_::where_end(p, w);
     }
 }

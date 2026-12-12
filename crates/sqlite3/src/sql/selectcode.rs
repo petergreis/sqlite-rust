@@ -161,9 +161,6 @@ pub fn needs_planner(s: &Select) -> Option<&'static str> {
                         return Some(w);
                     }
                 }
-                if it.fg.is_tab_func {
-                    return Some("a table-valued function");
-                }
             }
         }
         if let Some(w) = li(x.e_list.as_deref())

@@ -127,9 +127,19 @@ pub fn table_affinity(p: &mut Parse, tab: &Table, i_reg: i32) {
 /// `readsTable`: whether the program so far opens `tab` (or one of its
 /// indexes) of database `i_db` for reading.
 fn reads_table(p: &mut Parse, i_db: usize, tab: &Table) -> bool {
+    let vt = if tab.is_virtual() {
+        super::vtab::get_vtable(p.db, tab)
+    } else {
+        None
+    };
     let end = p.current_addr();
     for i in 1..end {
         let o = p.vdbe().get_op(i);
+        if let (Some(vt), crate::vdbe::program::P4::Vtab(x)) = (&vt, &o.p4) {
+            if o.opcode == op::V_OPEN && std::sync::Arc::ptr_eq(vt, x) {
+                return true;
+            }
+        }
         if o.opcode == op::OPEN_READ && o.p3 == i_db as i32 {
             let tnum = o.p2 as u32;
             if tnum == tab.tnum || tab.indexes.iter().any(|x| x.tnum == tnum) {
@@ -281,7 +291,7 @@ fn autoinc_begin(p: &mut Parse, i_db: usize, tab: &Table) -> i32 {
 /// The `sqlite_sequence` table of database `i_db`.
 fn seq_table(p: &Parse, i_db: usize) -> Option<Table> {
     let name = p.db.dbs[i_db].schema.seq_tab.clone()?;
-    p.db.dbs[i_db].schema.tbl_hash.find(&name).cloned()
+    p.db.located_table(i_db, &name).cloned()
 }
 
 /// `sqlite3AutoincrementBegin`: reads the largest rowids of the
@@ -1630,10 +1640,6 @@ pub fn insert(
     let without_rowid = !tab.has_rowid();
     let (trig, tmask) = triggers_exist(p, &tab, tk::INSERT, None);
     let is_view = tab.is_view();
-    if tab.is_virtual() {
-        p.not_yet("a virtual table");
-        return;
-    }
     let tref = TabRef::Schema {
         i_db,
         name: tab.name.clone(),
@@ -1668,6 +1674,10 @@ pub fn insert(
     let mut reg_ins = p.n_mem + 1;
     let mut reg_rowid = reg_ins;
     p.n_mem += n_col as i32 + 1;
+    if tab.is_virtual() {
+        reg_rowid += 1;
+        p.n_mem += 1;
+    }
     let mut reg_data = reg_rowid + 1;
     let mut ipk_column: i32 = -1;
     let mut in_order = tab.tab_flags & (tf::OOO_HIDDEN | tf::HAS_STORED) == 0;
@@ -1841,7 +1851,7 @@ pub fn insert(
         let (n_idx, d, x) = open_table_and_indices(p, &tab, op::OPEN_WRITE, 0, -1, None);
         (i_data_cur, i_idx_cur) = (d, x);
         reg_idx.reserve(n_idx + 1);
-        for ix in &tab.indexes {
+        for ix in tab.indexes.iter().take(n_idx) {
             p.n_mem += 1;
             reg_idx.push(p.n_mem);
             p.n_mem += i32::from(ix.n_column);
@@ -1851,6 +1861,13 @@ pub fn insert(
     }
     let mut upsert_ctx = None;
     if let Some(u) = upsert {
+        if tab.is_virtual() {
+            p.error_msg(format!(
+                "UPSERT not implemented for virtual table \"{}\"",
+                crate::util::bstr::bstr(&tab.name)
+            ));
+            return;
+        }
         if is_view {
             p.error_msg("cannot UPSERT a view");
             return;
@@ -2003,6 +2020,10 @@ pub fn insert(
         p.release_temp_range(reg_cols, n_col as i32 + 1);
     }
     if !is_view {
+        if tab.is_virtual() {
+            // The row that the VUpdate opcode will delete: none.
+            p.vdbe().add_op2(op::NULL, 0, reg_ins);
+        }
         // The rowid.
         let mut append_flag = false;
         if ipk_column >= 0 {
@@ -2015,7 +2036,7 @@ pub fn insert(
                     .as_deref_mut()
                     .and_then(|l| l.a[ipk_column as usize].expr.as_deref_mut())
                     .expect("the rowid");
-                if ipk.op == tk::NULL {
+                if ipk.op == tk::NULL && !tab.is_virtual() {
                     p.vdbe()
                         .add_op3(op::NEW_ROWID, i_data_cur, reg_rowid, reg_autoinc);
                     append_flag = true;
@@ -2024,14 +2045,19 @@ pub fn insert(
                 }
             }
             if !append_flag {
-                let a1 = p.vdbe().add_op1(op::NOT_NULL, reg_rowid);
-                p.vdbe()
-                    .add_op3(op::NEW_ROWID, i_data_cur, reg_rowid, reg_autoinc);
-                p.vdbe().jump_here(a1);
+                if tab.is_virtual() {
+                    let a1 = p.current_addr();
+                    p.vdbe().add_op2(op::IS_NULL, reg_rowid, a1 + 2);
+                } else {
+                    let a1 = p.vdbe().add_op1(op::NOT_NULL, reg_rowid);
+                    p.vdbe()
+                        .add_op3(op::NEW_ROWID, i_data_cur, reg_rowid, reg_autoinc);
+                    p.vdbe().jump_here(a1);
+                }
                 p.vdbe().add_op1(op::MUST_BE_INT, reg_rowid);
                 p.may_abort();
             }
-        } else if without_rowid {
+        } else if without_rowid || tab.is_virtual() {
             p.vdbe().add_op2(op::NULL, 0, reg_rowid);
         } else {
             p.vdbe()
@@ -2042,41 +2068,54 @@ pub fn insert(
         if tab.tab_flags & tf::HAS_GENERATED != 0 {
             compute_generated_columns(p, reg_rowid + 1, &tab);
         }
-        let is_replace = generate_constraint_checks(
-            p,
-            &tab,
-            &ConstraintChecks {
-                reg_idx: &reg_idx,
+        if tab.is_virtual() {
+            let vt = super::vtab::get_vtable(p.db, &tab).expect("a connected table");
+            super::vtab::make_writable(p, &vt);
+            p.vdbe()
+                .add_op4(op::V_UPDATE, 1, n_col as i32 + 2, reg_ins, P4::Vtab(vt));
+            p.vdbe().change_p5(u16::from(if on_error == oe::DEFAULT {
+                oe::ABORT
+            } else {
+                on_error
+            }));
+            p.may_abort();
+        } else {
+            let is_replace = generate_constraint_checks(
+                p,
+                &tab,
+                &ConstraintChecks {
+                    reg_idx: &reg_idx,
+                    i_data_cur,
+                    i_idx_cur,
+                    reg_new_data: reg_ins,
+                    reg_old_data: 0,
+                    pk_chng: ipk_column >= 0,
+                    override_error: on_error,
+                    ignore_dest: end_of_loop,
+                    ai_chng: None,
+                    upsert: upsert_ctx.as_ref(),
+                },
+            );
+            if p.unsupported.is_some() {
+                return;
+            }
+            if p.db.flags & cflags::FOREIGN_KEYS != 0 {
+                super::fkey::fk_check(p, &tab, 0, reg_ins, None, false);
+            }
+            // (bUseSeek: no REPLACE, or no trigger programs in this program.)
+            let use_seek = !is_replace || !(p.sub_depth == 0 && !p.trigger_prgs.is_empty());
+            complete_insertion(
+                p,
+                &tab,
                 i_data_cur,
                 i_idx_cur,
-                reg_new_data: reg_ins,
-                reg_old_data: 0,
-                pk_chng: ipk_column >= 0,
-                override_error: on_error,
-                ignore_dest: end_of_loop,
-                ai_chng: None,
-                upsert: upsert_ctx.as_ref(),
-            },
-        );
-        if p.unsupported.is_some() {
-            return;
+                reg_ins,
+                &reg_idx,
+                0,
+                append_flag,
+                use_seek,
+            );
         }
-        if p.db.flags & cflags::FOREIGN_KEYS != 0 {
-            super::fkey::fk_check(p, &tab, 0, reg_ins, None, false);
-        }
-        // (bUseSeek: no REPLACE, or no trigger programs in this program.)
-        let use_seek = !is_replace || !(p.sub_depth == 0 && !p.trigger_prgs.is_empty());
-        complete_insertion(
-            p,
-            &tab,
-            i_data_cur,
-            i_idx_cur,
-            reg_ins,
-            &reg_idx,
-            0,
-            append_flag,
-            use_seek,
-        );
     }
     if reg_row_count != 0 {
         p.vdbe().add_op2(op::ADD_IMM, reg_row_count, 1);

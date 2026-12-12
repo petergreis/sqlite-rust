@@ -106,7 +106,12 @@ pub fn begin_trigger(
         orphan(p);
         return;
     }
-    // (Shadow tables of virtual tables come with Phase 8.)
+    if tab.tab_flags & super::schema::tf::SHADOW != 0 && super::vtab::read_only_shadow_tables(p.db)
+    {
+        p.error_msg("cannot create triggers on shadow tables");
+        orphan(p);
+        return;
+    }
     let Some(z_name) = name_from_token(p, Some(&name_tok)) else {
         return;
     };
@@ -237,7 +242,21 @@ pub fn finish_trigger(p: &mut Parse, steps: Vec<TriggerStep>, all: Token) {
         return;
     }
     if !p.init_busy() {
-        // (Shadow tables, which may be read-only, come with Phase 8.)
+        if super::vtab::read_only_shadow_tables(p.db) {
+            for st in &trig.steps {
+                let Some(z) = st.src.as_deref().and_then(|s| s.a[0].z_name.clone()) else {
+                    continue;
+                };
+                if super::build::shadow_table_name(p.db, &z) {
+                    p.error_msg(format!(
+                        "trigger \"{}\" may not write to shadow table \"{}\"",
+                        bstr(&trig.name),
+                        bstr(&z)
+                    ));
+                    return;
+                }
+            }
+        }
         p.vdbe();
         super::delete::begin_write_operation(p, false, i_db);
         let z = p.text(&all).to_vec();

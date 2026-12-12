@@ -253,6 +253,15 @@ impl<'a> FuncContext<'a> {
         self.skip_flag = true;
     }
 
+    /// `sqlite3_vtab_nochange`: in a virtual table's `xColumn` during an
+    /// UPDATE, whether the column is one the UPDATE does not change (so
+    /// the table may leave the result unset).
+    pub fn vtab_nochange(&self) -> bool {
+        let f = self.out.flags;
+        f & (super::mem::flags::NULL | super::mem::flags::ZERO)
+            == (super::mem::flags::NULL | super::mem::flags::ZERO)
+    }
+
     /// `sqlite3_result_null`
     pub fn result_null(&mut self) {
         self.out.set_null();

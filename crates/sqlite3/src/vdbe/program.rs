@@ -237,6 +237,8 @@ pub enum P4 {
     Table(Arc<SchemaObject>),
     /// `P4_INDEX`
     Index(Arc<SchemaObject>),
+    /// `P4_VTAB`
+    Vtab(Arc<crate::vtab::VTable>),
 }
 
 impl P4 {
@@ -256,6 +258,7 @@ impl P4 {
             P4::SubrtnSig(_) => p4type::SUBRTNSIG,
             P4::Table(_) => p4type::TABLE,
             P4::Index(_) => p4type::INDEX,
+            P4::Vtab(_) => p4type::VTAB,
         }
     }
 
@@ -428,6 +431,8 @@ pub struct Vdbe {
     pub ephemerals: Vec<Option<super::cursor::EphBtree>>,
     /// The sorters of sorter cursors (`CurKind::Sorter`).
     pub sorters: Vec<Option<super::sort::Sorter>>,
+    /// The cursors of virtual-table cursors (`CurKind::Vtab`).
+    pub vcursors: Vec<Option<super::vtab::VCursor>>,
     /// `pProgram`: the trigger programs the statement owns.
     pub programs: Vec<Arc<SubProgram>>,
     /// `pAuxData`: function aux data of the running frame.
@@ -530,6 +535,7 @@ impl Vdbe {
             cursors: Vec::new(),
             ephemerals: Vec::new(),
             sorters: Vec::new(),
+            vcursors: Vec::new(),
             frames: Vec::new(),
             aux_data: Vec::new(),
             i_current_time: 0,
@@ -1063,6 +1069,10 @@ pub fn display_p4(o: &Op) -> Option<Vec<u8>> {
         // (C shows the string up to a NUL.)
         P4::Str(s) => z = Some(s.split(|&c| c == 0).next().unwrap_or_default()),
         P4::Table(t) | P4::Index(t) => z = Some(t.name.as_bytes()),
+        P4::Vtab(v) => {
+            let a = Arc::as_ptr(v) as usize;
+            x.append(format!("vtab:{a:x}").as_bytes());
+        }
         P4::NotUsed => {}
     }
     if let Some(z) = z {

@@ -289,6 +289,8 @@ fn code_row_trigger_prg(p: &mut Parse, t: &Trigger, tab: &Table, orconf: u8) -> 
     sub.is_multi_write = p.is_multi_write;
     sub.may_abort = p.may_abort;
     sub.table_locks = std::mem::take(&mut p.table_locks);
+    sub.vtab_lock = std::mem::take(&mut p.vtab_lock);
+    sub.prep_flags = p.prep_flags;
     sub.ainc = std::mem::take(&mut p.ainc);
     sub.trigger_prgs = std::mem::take(&mut p.trigger_prgs);
     sub.ret = p.ret.take();
@@ -365,6 +367,7 @@ fn code_row_trigger_prg(p: &mut Parse, t: &Trigger, tab: &Table, orconf: u8) -> 
         sub.may_abort,
     );
     let table_locks = std::mem::take(&mut sub.table_locks);
+    let vtab_lock = std::mem::take(&mut sub.vtab_lock);
     let ainc = std::mem::take(&mut sub.ainc);
     let prgs = std::mem::take(&mut sub.trigger_prgs);
     let ret = sub.ret.take();
@@ -376,6 +379,7 @@ fn code_row_trigger_prg(p: &mut Parse, t: &Trigger, tab: &Table, orconf: u8) -> 
     p.is_multi_write = is_multi_write;
     p.may_abort = may_abort || sub_may_abort;
     p.table_locks = table_locks;
+    p.vtab_lock = vtab_lock;
     p.ainc = ainc;
     p.trigger_prgs = prgs;
     p.ret = ret;

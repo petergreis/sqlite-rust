@@ -156,6 +156,12 @@ pub struct Parse<'a> {
     pub within_rj_subrtn: u8,
     /// `mSubrtnSig`
     pub m_subrtn_sig: u8,
+    /// `prepFlags`
+    pub prep_flags: u8,
+    /// `sArg`: the virtual-table argument being read.
+    pub s_arg: Option<Token>,
+    /// `apVtabLock`: the virtual tables the statement writes.
+    pub vtab_lock: Vec<std::sync::Arc<crate::vtab::VTable>>,
     /// `aTableLock`: (`iDb`, `iTab`, `isWriteLock`, `zLockName`).
     pub table_locks: Vec<(usize, u32, bool, Vec<u8>)>,
     /// `pIdxPartExpr`: columns whose values partial indexes fix
@@ -311,6 +317,9 @@ impl<'a> Parse<'a> {
             is_multi_write: false,
             may_abort: false,
             disable_triggers: false,
+            prep_flags: 0,
+            s_arg: None,
+            vtab_lock: Vec::new(),
             explain: 0,
             n_select: 0,
             n_var: 0,

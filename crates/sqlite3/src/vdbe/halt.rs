@@ -29,6 +29,10 @@ impl Vdbe {
         let Some(c) = self.cursors.get_mut(i).and_then(Option::take) else {
             return;
         };
+        if let CurKind::Vtab(k) = c.kind {
+            self.close_vcursor(k);
+            return;
+        }
         if let CurKind::Sorter(k) = c.kind {
             // sqlite3VdbeSorterClose
             if let Some(s) = self.sorters[k].take() {
@@ -124,6 +128,18 @@ impl Vdbe {
         }
         db.n_statement -= 1;
         self.i_statement = 0;
+        if rc == ErrorCode::OK {
+            let mut r = Ok(());
+            if e_op == SAVEPOINT_ROLLBACK {
+                r = crate::sql::vtab::savepoint(db, SAVEPOINT_ROLLBACK, i_savepoint);
+            }
+            if r.is_ok() {
+                r = crate::sql::vtab::savepoint(db, SAVEPOINT_RELEASE, i_savepoint);
+            }
+            if let Err(e) = r {
+                rc = e.code;
+            }
+        }
         if e_op == SAVEPOINT_ROLLBACK {
             db.n_deferred_cons = self.n_stmt_def_cons;
             db.n_deferred_imm_cons = self.n_stmt_def_imm_cons;
@@ -170,7 +186,10 @@ impl Vdbe {
             if ok_or_fail {
                 let _ = self.check_fk_immediate();
             }
-            if db.auto_commit && db.n_vdbe_write == i32::from(!self.read_only) {
+            if db.v_trans.is_some()
+                && db.auto_commit
+                && db.n_vdbe_write == i32::from(!self.read_only)
+            {
                 if self.rc == ErrorCode::OK || (self.error_action == oe::FAIL && !is_special) {
                     let mut rc = self.check_fk_deferred(db);
                     if rc != ErrorCode::OK {
@@ -261,6 +280,11 @@ pub fn vdbe_commit(db: &mut Connection) -> Result<()> {
     for i in 0..db.dbs.len() {
         db.sync_btree_config(i);
     }
+    // The xSync of the virtual tables written, first (it may add a
+    // database to the transaction).
+    if let Err(e) = crate::sql::vtab::sync(db) {
+        return Err(e.code);
+    }
     // aMJNeeded: which journal modes need a super-journal.
     let mj_needed = |mode: u8| {
         matches!(
@@ -312,6 +336,7 @@ pub fn vdbe_commit(db: &mut Connection) -> Result<()> {
                 }
             }
         }
+        crate::sql::vtab::commit(db);
         return Ok(());
     }
 
@@ -382,5 +407,6 @@ pub fn vdbe_commit(db: &mut Connection) -> Result<()> {
             let _ = bt.commit_phase_two(true);
         }
     }
+    crate::sql::vtab::commit(db);
     Ok(())
 }

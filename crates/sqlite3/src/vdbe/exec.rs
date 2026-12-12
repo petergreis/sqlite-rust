@@ -55,6 +55,8 @@ pub const OPFLAG_USESEEKRESULT: u16 = 0x10;
 pub const OPFLAG_LASTROWID: u16 = 0x20;
 /// `OPFLAG_ISNOOP`
 pub const OPFLAG_ISNOOP: u16 = 0x40;
+/// `OPFLAG_NOCHNG`: `OP_VColumn` of a column an UPDATE does not change.
+pub const OPFLAG_NOCHNG: u16 = 0x01;
 /// `OPFLAG_PREFORMAT`
 pub const OPFLAG_PREFORMAT: u16 = 0x80;
 /// `OPFLAG_BULKCSR`
@@ -205,6 +207,15 @@ impl Vdbe {
         self.i_statement = 0;
         self.n_fk_constraint = 0;
         self.lister = None;
+    }
+
+    /// `sqlite3VtabImportErrmsg` and `abort_due_to_error` for a failed
+    /// virtual-table method.
+    fn vtab_abort(&mut self, e: crate::vtab::VtabError) -> Abort {
+        if let Some(m) = e.msg {
+            self.set_error(m);
+        }
+        Abort::Error(e.code)
     }
 
     /// `sqlite3VdbeError`: set the error message.
@@ -1026,6 +1037,10 @@ impl Vdbe {
                                 );
                                 break 'run Abort::Error(ErrorCode::BUSY);
                             }
+                            let sp = db.n_statement + db.n_savepoint;
+                            if let Err(e) = crate::sql::vtab::savepoint(db, SAVEPOINT_BEGIN, sp) {
+                                break 'run self.vtab_abort(e);
+                            }
                             if db.auto_commit {
                                 db.auto_commit = false;
                                 db.is_transaction_savepoint = true;
@@ -1058,6 +1073,7 @@ impl Vdbe {
                             }
                             let target = db.savepoints.len() - 1 - i_newer;
                             let is_transaction = target == 0 && db.is_transaction_savepoint;
+                            let vtab_sp = db.n_savepoint - i_newer as i32 - 1;
                             let mut rc = ErrorCode::OK;
                             if is_transaction && p1 == SAVEPOINT_RELEASE {
                                 let frc = self.check_fk_deferred(db);
@@ -1109,6 +1125,11 @@ impl Vdbe {
                                 let sp = &db.savepoints[target];
                                 db.n_deferred_cons = sp.n_deferred_cons;
                                 db.n_deferred_imm_cons = sp.n_deferred_imm_cons;
+                            }
+                            if !is_transaction || p1 == SAVEPOINT_ROLLBACK {
+                                if let Err(e) = crate::sql::vtab::savepoint(db, p1, vtab_sp) {
+                                    break 'run self.vtab_abort(e);
+                                }
                             }
                         }
                         if self.state == State::Halt {
@@ -1189,6 +1210,13 @@ impl Vdbe {
                                 if self.i_statement == 0 {
                                     db.n_statement += 1;
                                     self.i_statement = db.n_savepoint + db.n_statement;
+                                }
+                                if let Err(e) = crate::sql::vtab::savepoint(
+                                    db,
+                                    SAVEPOINT_BEGIN,
+                                    self.i_statement - 1,
+                                ) {
+                                    break 'run self.vtab_abort(e);
                                 }
                                 let bt = db.dbs[i_db].bt.as_mut().expect("open");
                                 tri!('run, bt.begin_stmt(self.i_statement as usize));
@@ -1853,7 +1881,14 @@ impl Vdbe {
                     op::ROWID => {
                         let c = self.cursors[p1 as usize].as_mut().expect("cursor");
                         let v;
-                        if c.null_row {
+                        if let (CurKind::Vtab(_), false) = (c.kind, c.null_row) {
+                            match self.op_vrowid(db, p1 as usize) {
+                                Ok(r) => self.mem[p2 as usize].set_int(r),
+                                Err(e) => break 'run self.vtab_abort(e),
+                            }
+                            pc = next;
+                            continue;
+                        } else if c.null_row {
                             self.mem[p2 as usize].set_null();
                             pc = next;
                             continue;
@@ -2990,6 +3025,156 @@ impl Vdbe {
                         next = to_p2;
                     }
                     op::NOOP | op::EXPLAIN | op::ABORTABLE | op::CURSOR_HINT => {}
+
+                    // ---- Virtual tables ----
+                    op::V_BEGIN => {
+                        let vt = match &self.ops[pc].p4 {
+                            P4::Vtab(v) => Some(v.clone()),
+                            _ => None,
+                        };
+                        if let Err(e) = crate::sql::vtab::begin(db, vt.as_ref()) {
+                            break 'run self.vtab_abort(e);
+                        }
+                    }
+                    op::V_CREATE => {
+                        let name = self.mem[p2 as usize]
+                            .value_text(Encoding::Utf8)
+                            .map(<[u8]>::to_vec);
+                        if let Some(name) = name {
+                            if let Err((rc, msg)) =
+                                crate::sql::vtab::call_create(db, p1 as usize, &name)
+                            {
+                                self.set_error(msg);
+                                break 'run Abort::Error(rc);
+                            }
+                        }
+                    }
+                    op::V_DESTROY => {
+                        let name = match &self.ops[pc].p4 {
+                            P4::Str(z) => z.clone(),
+                            _ => Vec::new(),
+                        };
+                        db.n_v_destroy += 1;
+                        let r = crate::sql::vtab::call_destroy(db, p1 as usize, &name);
+                        db.n_v_destroy -= 1;
+                        if let Err(e) = r {
+                            break 'run self.vtab_abort(e);
+                        }
+                    }
+                    op::V_OPEN => {
+                        let vt = match &self.ops[pc].p4 {
+                            P4::Vtab(v) => v.clone(),
+                            _ => break 'run Abort::Error(ErrorCode::LOCKED),
+                        };
+                        if let Err(e) = self.op_vopen(p1 as usize, &vt) {
+                            break 'run self.vtab_abort(e);
+                        }
+                    }
+                    op::V_FILTER => {
+                        let idx_str = match &self.ops[pc].p4 {
+                            P4::Str(z) => Some(z.clone()),
+                            _ => None,
+                        };
+                        match self.op_vfilter(db, p1 as usize, p3 as usize, idx_str.as_deref()) {
+                            Err(e) => break 'run self.vtab_abort(e),
+                            Ok(true) => next = to_p2,
+                            Ok(false) => {}
+                        }
+                    }
+                    op::V_COLUMN => {
+                        let nochng = p5 & OPFLAG_NOCHNG != 0;
+                        if let Err(e) =
+                            self.op_vcolumn(db, p1 as usize, p2, p3 as usize, nochng, limit_length)
+                        {
+                            break 'run self.vtab_abort(e);
+                        }
+                    }
+                    op::V_NEXT => match self.op_vnext(db, p1 as usize) {
+                        Err(e) => break 'run self.vtab_abort(e),
+                        Ok(true) => {
+                            next = to_p2;
+                            check_for_interrupt!('run);
+                        }
+                        Ok(false) => {
+                            check_for_interrupt!('run);
+                        }
+                    },
+                    op::V_UPDATE => {
+                        let vt = match &self.ops[pc].p4 {
+                            P4::Vtab(v) => v.clone(),
+                            _ => break 'run Abort::Error(ErrorCode::LOCKED),
+                        };
+                        let r = self.op_vupdate(db, &vt, p3 as usize, p2 as usize, p5 as u8);
+                        match r {
+                            Ok(rowid) => {
+                                if p1 != 0 {
+                                    db.last_rowid = rowid;
+                                }
+                                self.n_change += 1;
+                            }
+                            Err(e) => {
+                                if e.code.0 & 0xff == ErrorCode::CONSTRAINT.0 && vt.b_constraint {
+                                    if p5 as u8 == oe::IGNORE {
+                                        // (Ignored.)
+                                    } else {
+                                        self.error_action = if p5 as u8 == oe::REPLACE {
+                                            oe::ABORT
+                                        } else {
+                                            p5 as u8
+                                        };
+                                        break 'run self.vtab_abort(e);
+                                    }
+                                } else {
+                                    self.n_change += 1;
+                                    break 'run self.vtab_abort(e);
+                                }
+                            }
+                        }
+                    }
+                    op::V_RENAME => {
+                        let vt = match &self.ops[pc].p4 {
+                            P4::Vtab(v) => v.clone(),
+                            _ => break 'run Abort::Error(ErrorCode::LOCKED),
+                        };
+                        let is_legacy = db.flags & crate::connection::flags::LEGACY_ALTER;
+                        db.flags |= crate::connection::flags::LEGACY_ALTER;
+                        self.mem[p1 as usize].change_encoding(Encoding::Utf8);
+                        let name = self.mem[p1 as usize]
+                            .value_text(Encoding::Utf8)
+                            .unwrap_or_default()
+                            .to_vec();
+                        let r = vt.lock().and_then(|mut v| v.rename(db, &name));
+                        if is_legacy == 0 {
+                            db.flags &= !crate::connection::flags::LEGACY_ALTER;
+                        }
+                        self.expired = 0;
+                        if let Err(e) = r {
+                            break 'run self.vtab_abort(e);
+                        }
+                    }
+                    op::V_CHECK => {
+                        self.mem[p2 as usize].set_null();
+                        let (vt, tname) = match &self.ops[pc].p4 {
+                            P4::Table(t) => {
+                                let tn = t.name.clone().into_bytes();
+                                let vt = db.dbs[p1 as usize].schema.vtabs.find(&tn).cloned();
+                                (vt, tn)
+                            }
+                            _ => (None, Vec::new()),
+                        };
+                        if let Some(vt) = vt {
+                            let schema = db.dbs[p1 as usize].name.clone().into_bytes();
+                            let r = vt.lock().map(|mut v| v.integrity(db, &schema, &tname, p3));
+                            match r {
+                                Err(e) => break 'run self.vtab_abort(e),
+                                Ok(None) | Ok(Some(Ok(None))) => {}
+                                Ok(Some(Ok(Some(z)))) => {
+                                    self.mem[p2 as usize] = super::vtab::text_mem(Some(z));
+                                }
+                                Ok(Some(Err(e))) => break 'run self.vtab_abort(e),
+                            }
+                        }
+                    }
                     _ => {
                         self.set_error(format!(
                             "opcode {} is not supported yet",

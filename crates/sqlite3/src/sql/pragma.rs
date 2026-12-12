@@ -1014,7 +1014,7 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
                     None => {
                         let zdb = i_db.map(|d| p.db.dbs[d].name.clone().into_bytes());
                         if let Some((d, name)) = locate_table(p, 0, z, zdb.as_deref()) {
-                            obj_tab = p.db.dbs[d].schema.tbl_hash.find(&name).cloned();
+                            obj_tab = p.db.located_table(d, &name).cloned();
                         }
                     }
                 }
@@ -1402,7 +1402,7 @@ fn table_info(p: &mut Parse, pragma: &PragmaName, z: &[u8], z_db: Option<&[u8]>)
         name: name.clone(),
     };
     super::select_prep::view_get_column_names(p, &tref);
-    let Some(t) = p.db.dbs[i_db].schema.tbl_hash.find(&name).cloned() else {
+    let Some(t) = p.db.located_table(i_db, &name).cloned() else {
         return;
     };
     let pk = t.primary_key_index().map(|k| t.indexes[k].clone());
@@ -1461,7 +1461,7 @@ fn index_info(p: &mut Parse, pragma: &PragmaName, z: &[u8], z_db: Option<&[u8]>)
         let loc = locate_table(p, super::build::LOCATE_NOERR, z, z_db);
         p.suppress_err = saved;
         if let Some((d, name)) = loc {
-            if let Some(t) = p.db.dbs[d].schema.tbl_hash.find(&name) {
+            if let Some(t) = p.db.located_table(d, &name) {
                 if !t.has_rowid() {
                     if let Some(k) = t.primary_key_index() {
                         found = Some((t.clone(), t.indexes[k].clone()));

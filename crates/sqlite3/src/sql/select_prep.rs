@@ -318,6 +318,21 @@ impl Expander<'_, '_> {
                             if let Some(sel) = sel {
                                 attach_subquery(it, sel);
                             }
+                        } else if is_virtual
+                            && (it.fg.from_ddl
+                                || self.p.prep_flags & crate::vdbe::api::prep::FROM_DDL != 0)
+                        {
+                            let risk = with_tab(self.p.db, &tref, |t| {
+                                super::vtab::get_vtable(self.p.db, t).map_or(0, |v| v.e_vtab_risk)
+                            })
+                            .unwrap_or(0);
+                            let trusted = u8::from(self.p.db.flags & dbf::TRUSTED_SCHEMA != 0);
+                            if risk > trusted {
+                                self.p.error_msg(format!(
+                                    "unsafe use of virtual table \"{}\"",
+                                    bstr(&name)
+                                ));
+                            }
                         }
                         with_tab_mut(self.p.db, &tref, |t| t.n_col_busy = true);
                         let saved = self.e_code;
@@ -910,8 +925,12 @@ pub fn view_get_column_names(p: &mut Parse, tref: &TabRef) -> bool {
         return false;
     };
     if is_virtual {
-        // (Connecting to virtual tables comes with Phase 8.)
-        return false;
+        let Some((i_db, epo)) =
+            with_tab(p.db, tref, |t| (t.i_db, t.tab_flags & tf::EPONYMOUS != 0))
+        else {
+            return false;
+        };
+        return super::vtab::call_connect(p, i_db, &name, epo) != crate::error::ErrorCode::OK;
     }
     if !busy && n_col > 0 {
         return false;

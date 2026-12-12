@@ -28,8 +28,7 @@ pub const OPFLAG_AUXDELETE: u16 = 0x04;
 pub fn src_list_lookup(p: &mut Parse, src: &mut SrcList) -> Option<Table> {
     let it = &src.a[0];
     let (i_db, name) = super::build::locate_table_item(p, 0, it)?;
-    let tab = super::build::find_table_db(p.db, &name, Some(p.db.dbs[i_db].name.as_bytes()))
-        .map(|(_, t)| t.clone())?;
+    let tab = p.db.located_table(i_db, &name).cloned()?;
     let it = &mut src.a[0];
     it.tab = Some(TabRef::Schema { i_db, name });
     it.fg.not_cte = true;
@@ -54,17 +53,38 @@ pub fn code_change_count(p: &mut Parse, reg_counter: i32, col_name: &str) {
     );
 }
 
-/// `tabIsReadOnly` (no virtual tables yet).
-fn tab_is_read_only(p: &Parse, tab: &Table) -> bool {
+/// `vtabIsReadOnly`
+fn vtab_is_read_only(p: &mut Parse, tab: &Table) -> bool {
+    let Some(vt) = super::vtab::get_vtable(p.db, tab) else {
+        return true;
+    };
+    if !vt.lock().is_ok_and(|x| x.writable()) {
+        return true;
+    }
+    if (p.trigger_tab.is_some() || p.prep_flags & crate::vdbe::api::prep::FROM_DDL != 0)
+        && vt.e_vtab_risk > u8::from(p.db.flags & cflags::TRUSTED_SCHEMA != 0)
+    {
+        p.error_msg(format!(
+            "unsafe use of virtual table \"{}\"",
+            crate::util::bstr::bstr(&tab.name)
+        ));
+    }
+    false
+}
+
+/// `tabIsReadOnly`
+fn tab_is_read_only(p: &mut Parse, tab: &Table) -> bool {
     use super::schema::tf;
+    if tab.is_virtual() {
+        return vtab_is_read_only(p, tab);
+    }
     if tab.tab_flags & (tf::READONLY | tf::SHADOW) == 0 {
         return false;
     }
     if tab.tab_flags & tf::READONLY != 0 {
         return !super::build::writable_schema(p.db) && p.nested == 0;
     }
-    // (sqlite3ReadOnlyShadowTables: no virtual tables yet.)
-    p.db.flags & cflags::DEFENSIVE != 0
+    super::vtab::read_only_shadow_tables(p.db)
 }
 
 /// `sqlite3IsReadOnly` (`has_trigger`: an INSTEAD OF trigger could do
@@ -115,6 +135,10 @@ pub fn open_table_and_indices(
     i_base: i32,
     to_open: Option<&[bool]>,
 ) -> (usize, i32, i32) {
+    if tab.is_virtual() {
+        // (Nothing to open; the cursors returned are not valid ones.)
+        return (0, -999, -999);
+    }
     let i_db = tab.i_db;
     let mut i_base = if i_base < 0 { p.n_tab } else { i_base };
     let mut i_data_cur = i_base;
@@ -180,10 +204,6 @@ fn delete_from_body(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box
     let has_trigger = !trig.is_empty();
     let is_view = tab.is_view();
     let mut b_complex = has_trigger || super::fkey::fk_required(p, &tab, None, false) > 0;
-    if tab.is_virtual() {
-        p.not_yet("a virtual table");
-        return;
-    }
     let tref = src.a[0].tab.clone().expect("the table");
     if super::select_prep::view_get_column_names(p, &tref) {
         return;
@@ -245,7 +265,7 @@ fn delete_from_body(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box
         mem_cnt = p.n_mem;
         p.vdbe().add_op2(op::INTEGER, 0, mem_cnt);
     }
-    if rcauth == super::auth::OK && where_.is_none() && !b_complex {
+    if rcauth == super::auth::OK && where_.is_none() && !b_complex && !tab.is_virtual() {
         // The truncate optimization (not when the authorizer said to
         // ignore the DELETE: then the rows go one by one).
         p.table_lock(i_db, tab.tnum, true, &tab.name);
@@ -402,30 +422,48 @@ fn delete_from_body(p: &mut Parse, src: Option<Box<SrcList>>, where_: Option<Box
         }
         let mut addr_loop = 0;
         if e_one_pass != ONEPASS_OFF {
-            if to_open[(i_data_cur - i_tab_cur) as usize] {
+            if !tab.is_virtual() && to_open[(i_data_cur - i_tab_cur) as usize] {
                 p.vdbe()
                     .add_op4_int(op::NOT_FOUND, i_data_cur, addr_bypass, i_key, n_key);
             }
         } else if pk.is_some() {
             addr_loop = p.vdbe().add_op2(op::REWIND, i_eph_cur, 0);
-            p.vdbe().add_op2(op::ROW_DATA, i_eph_cur, i_key);
+            if tab.is_virtual() {
+                p.vdbe().add_op3(op::COLUMN, i_eph_cur, 0, i_key);
+            } else {
+                p.vdbe().add_op2(op::ROW_DATA, i_eph_cur, i_key);
+            }
         } else {
             addr_loop = p.vdbe().add_op3(op::ROW_SET_READ, i_row_set, 0, i_key);
         }
-        let count = p.nested == 0;
-        generate_row_delete(
-            p,
-            &tab,
-            &trig,
-            i_data_cur,
-            i_idx_cur,
-            i_key,
-            n_key,
-            count,
-            oe::DEFAULT,
-            e_one_pass,
-            ai_cur_one_pass[1],
-        );
+        if tab.is_virtual() {
+            let vt = super::vtab::get_vtable(p.db, &tab).expect("a connected table");
+            super::vtab::make_writable(p, &vt);
+            p.may_abort();
+            if e_one_pass == ONEPASS_SINGLE {
+                p.vdbe().add_op1(op::CLOSE, i_tab_cur);
+                if p.trigger_tab.is_none() {
+                    p.is_multi_write = false;
+                }
+            }
+            p.vdbe().add_op4(op::V_UPDATE, 0, 1, i_key, P4::Vtab(vt));
+            p.vdbe().change_p5(u16::from(oe::ABORT));
+        } else {
+            let count = p.nested == 0;
+            generate_row_delete(
+                p,
+                &tab,
+                &trig,
+                i_data_cur,
+                i_idx_cur,
+                i_key,
+                n_key,
+                count,
+                oe::DEFAULT,
+                e_one_pass,
+                ai_cur_one_pass[1],
+            );
+        }
         if e_one_pass != ONEPASS_OFF {
             p.resolve_label(addr_bypass);
             where_::where_end(p, wi.take().expect("the loop"));

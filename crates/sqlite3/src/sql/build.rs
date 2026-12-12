@@ -200,7 +200,9 @@ pub fn check_object_name(p: &mut Parse, name: &[u8], z_type: &[u8], tbl: &[u8]) 
             p.error_msg(""); // corruptSchema() supplies the message
             return true;
         }
-    } else if p.nested == 0 && is_sqlite_name(name) {
+    } else if (p.nested == 0 && is_sqlite_name(name))
+        || (super::vtab::read_only_shadow_tables(p.db) && shadow_table_name(p.db, name))
+    {
         p.error_msg(format!(
             "object name reserved for internal use: {}",
             bstr(name)
@@ -210,10 +212,16 @@ pub fn check_object_name(p: &mut Parse, name: &[u8], z_type: &[u8], tbl: &[u8]) 
     false
 }
 
-/// `sqlite3ShadowTableName`: shadow tables belong to virtual tables,
-/// whose modules come with Phase 8; until then there are none.
-pub fn shadow_table_name(_db: &Connection, _name: &[u8]) -> bool {
-    false
+/// `sqlite3ShadowTableName`: whether `name` is a shadow table of a
+/// virtual table.
+pub fn shadow_table_name(db: &Connection, name: &[u8]) -> bool {
+    let Some(tail) = name.iter().rposition(|&c| c == b'_') else {
+        return false;
+    };
+    let Some(t) = find_table(db, &name[..tail], None) else {
+        return false;
+    };
+    t.is_virtual() && super::vtab::is_shadow_table_of(db, t, name)
 }
 
 /// `sqlite3StartTable`: begin a table or view (`p.new_table`).
@@ -589,7 +597,7 @@ pub fn code_drop_table(p: &mut Parse, tab: &Table, i_db: usize, is_view: bool) {
 }
 
 /// `tableMayNotBeDropped`
-fn table_may_not_be_dropped(tab: &Table) -> bool {
+fn table_may_not_be_dropped(db: &Connection, tab: &Table) -> bool {
     if strnicmp(Some(&tab.name), Some(b"sqlite_"), 7) == 0 {
         let rest = &tab.name[7..];
         if strnicmp(Some(rest), Some(b"stat"), 4) == 0
@@ -599,7 +607,9 @@ fn table_may_not_be_dropped(tab: &Table) -> bool {
         }
         return true;
     }
-    // (Shadow tables are read-only only with virtual tables, Phase 8.)
+    if tab.tab_flags & tf::SHADOW != 0 && super::vtab::read_only_shadow_tables(db) {
+        return true;
+    }
     tab.tab_flags & tf::EPONYMOUS != 0
 }
 
@@ -625,16 +635,17 @@ pub fn drop_table(p: &mut Parse, name: &SrcList, is_view: bool, no_err: bool) {
         }
         return;
     };
-    let tab = p.db.dbs[i_db]
-        .schema
-        .tbl_hash
-        .find(&tname)
-        .expect("the table")
-        .clone();
+    let tab = p.db.located_table(i_db, &tname).expect("the table").clone();
     if tab.is_virtual() {
-        p.not_yet("a virtual table");
-        return;
+        let tref = TabRef::Schema {
+            i_db,
+            name: tname.clone(),
+        };
+        if super::select_prep::view_get_column_names(p, &tref) {
+            return;
+        }
     }
+    let tab = p.db.located_table(i_db, &tname).expect("the table").clone();
     {
         use super::auth::{action, denied, schema_table_name};
         let z_db = p.db.dbs[i_db].name.clone().into_bytes();
@@ -647,20 +658,24 @@ pub fn drop_table(p: &mut Parse, name: &SrcList, is_view: bool, no_err: bool) {
         ) {
             return;
         }
-        // (DROP_VTABLE, with the module's name, comes with Phase 8.)
+        let mut arg2 = None;
         let code = match (is_view, i_db == 1) {
             (true, true) => action::DROP_TEMP_VIEW,
             (true, false) => action::DROP_VIEW,
+            _ if tab.is_virtual() => {
+                arg2 = super::vtab::get_vtable(p.db, &tab).map(|v| v.module.name.clone());
+                action::DROP_VTABLE
+            }
             (false, true) => action::DROP_TEMP_TABLE,
             (false, false) => action::DROP_TABLE,
         };
-        if denied(p, code, Some(&tab.name), None, Some(&z_db))
+        if denied(p, code, Some(&tab.name), arg2.as_deref(), Some(&z_db))
             || denied(p, action::DELETE, Some(&tab.name), None, Some(&z_db))
         {
             return;
         }
     }
-    if table_may_not_be_dropped(&tab) {
+    if table_may_not_be_dropped(p.db, &tab) {
         p.error_msg(format!("table {} may not be dropped", bstr(&tab.name)));
         return;
     }
@@ -2712,17 +2727,26 @@ pub fn locate_table(
     {
         return None;
     }
-    if let Some((i, t)) = find_table_db(p.db, name, z_db) {
-        // (Virtual tables refused by SQLITE_PREPARE_NO_VTAB come with
-        // Phase 8.)
-        return Some((i, t.name.clone()));
+    let no_vtab = p.prep_flags & crate::vdbe::api::prep::NO_VTAB != 0;
+    match find_table_db(p.db, name, z_db) {
+        Some((i, t)) if !(t.is_virtual() && no_vtab) => return Some((i, t.name.clone())),
+        Some(_) => {}
+        None => {
+            if !no_vtab && !p.init_busy() {
+                // An eponymous virtual table.
+                let m = p.db.modules.find(name).cloned();
+                if let Some(m) = m {
+                    if super::vtab::eponymous_table_init(p, &m) {
+                        return p.db.epo_tabs.find(name).map(|t| (0, t.name.clone()));
+                    }
+                }
+            }
+            if flags_ & LOCATE_NOERR != 0 {
+                return None;
+            }
+            p.check_schema = true;
+        }
     }
-    // (Eponymous virtual tables -- pragma_*, json_each, ... -- come with
-    // Phase 8.)
-    if flags_ & LOCATE_NOERR != 0 {
-        return None;
-    }
-    p.check_schema = true;
     let what = if flags_ & LOCATE_VIEW != 0 {
         "no such view"
     } else {
