@@ -1,0 +1,15 @@
+[package]
+name = "tcltest"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Replays SQLite's TCL test suite, recorded against the C library, on the port"
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+sqlite3 = { path = "../sqlite3" }

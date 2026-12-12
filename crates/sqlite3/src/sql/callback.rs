@@ -265,7 +265,19 @@ impl Connection {
         n_arg: i32,
         imp: FuncImpl,
     ) -> ErrorCode {
-        match self.create_func(name, n_arg, 1, imp, false) {
+        self.create_connection_function_flags(name, n_arg, 1, imp)
+    }
+
+    /// [`Connection::create_connection_function`] with the flags of
+    /// [`Connection::create_function`].
+    pub fn create_connection_function_flags(
+        &mut self,
+        name: &str,
+        n_arg: i32,
+        flags: u32,
+        imp: FuncImpl,
+    ) -> ErrorCode {
+        match self.create_func(name, n_arg, flags, imp, false) {
             Ok(()) => ErrorCode::OK,
             Err(rc) => self.api_exit(rc),
         }

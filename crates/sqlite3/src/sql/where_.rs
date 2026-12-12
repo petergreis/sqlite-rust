@@ -910,8 +910,10 @@ impl<'w> Planner<'_, '_, 'w> {
                 l.n_out -= 1;
                 // (TERM_HIGHTRUTH is 0 without SQLITE_ENABLE_STAT4.)
                 if t.e_operator & (wo::EQ | wo::IS) != 0 {
-                    let k = match super::exprinfo::expr_is_integer(
+                    let k = match super::exprinfo::expr_is_integer_p(
                         o.right.as_deref().expect("an operand"),
+                        self.p,
+                        true,
                     ) {
                         Some(k) if (-1..=1).contains(&k) => 10,
                         _ => 20,
@@ -4158,7 +4160,7 @@ fn add_limit(p: &mut Parse, ctx: &mut WhereCtx, s: &super::ast::Select) {
 
 /// `whereAddLimitExpr`
 fn add_limit_expr(p: &mut Parse, wc: &mut WhereClause, i_reg: i32, e: &Expr, i_csr: i32, op2: u8) {
-    let val = match super::exprinfo::expr_is_integer(e) {
+    let val = match super::exprinfo::expr_is_integer_p(e, p, false) {
         Some(v) if v >= 0 => super::expr::expr_int32(v),
         _ => {
             let mut r = Expr::new(tk::REGISTER);

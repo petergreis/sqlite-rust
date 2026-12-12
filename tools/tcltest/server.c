@@ -1,0 +1,284 @@
+/* The C side of the TCL test harness (see tools/tcltest/README.md).
+**
+** Reads requests from stdin and answers on stdout, each a frame: a line
+** with the number of fields, then each field as a line with its length in
+** bytes followed by the bytes.  Every frame read and written is also
+** appended to the log named by the first argument ('<' for a request,
+** '>' for a reply), which tests/tcl_suite.rs replays against the port.
+**
+** Build: gcc -O1 -I<amal> server.c <amal>/sqlite3.c -lm -o tclsrv
+*/
+#include "sqlite3.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <stdint.h>
+#include <sys/stat.h>
+
+#define MAXF 4096
+typedef struct { int n; char *z[MAXF]; int len[MAXF]; } Frame;
+static FILE *logf = 0;
+
+static void fr_free(Frame *f){ for(int i=0;i<f->n;i++) free(f->z[i]); f->n=0; }
+static void fr_add(Frame *f, const void *p, int n){
+  if(f->n>=MAXF) return;
+  char *z = malloc(n+1); memcpy(z,p,n); z[n]=0; f->z[f->n]=z; f->len[f->n]=n; f->n++;
+}
+static void fr_str(Frame *f, const char *z){ fr_add(f, z, (int)strlen(z)); }
+static void fr_int(Frame *f, long long v){ char b[32]; snprintf(b,sizeof b,"%lld",v); fr_str(f,b); }
+
+static void fr_write(FILE *o, Frame *f){
+  fprintf(o,"%d\n",f->n);
+  for(int i=0;i<f->n;i++){ fprintf(o,"%d\n",f->len[i]); fwrite(f->z[i],1,f->len[i],o); }
+}
+static void send(Frame *f){
+  fr_write(stdout,f); fflush(stdout);
+  if(logf){ fputc('>',logf); fr_write(logf,f); fflush(logf); }
+}
+static int rdline(long *v){
+  char b[64]; if(!fgets(b,sizeof b,stdin)) return 0; *v = atol(b); return 1;
+}
+static int recv(Frame *f){
+  long n; f->n=0;
+  if(!rdline(&n)) return 0;
+  for(long i=0;i<n;i++){
+    long len; if(!rdline(&len)) return 0;
+    char *z = malloc(len+1); if(len && fread(z,1,len,stdin)!=(size_t)len){ free(z); return 0; }
+    z[len]=0;
+    if(f->n<MAXF){ f->z[f->n]=z; f->len[f->n]=(int)len; f->n++; } else free(z);
+  }
+  if(logf){ fputc('<',logf); fr_write(logf,f); fflush(logf); }
+  return 1;
+}
+
+/* Values: a tag byte, then the payload. */
+static void fr_value(Frame *f, sqlite3_value *v){
+  int t = sqlite3_value_type(v);
+  char *b; int n;
+  switch(t){
+    case SQLITE_NULL: fr_str(f,"n"); break;
+    case SQLITE_INTEGER: { char x[40]; snprintf(x,sizeof x,"i%lld",sqlite3_value_int64(v)); fr_str(f,x); break; }
+    case SQLITE_FLOAT: { double d = sqlite3_value_double(v); char x[9]; x[0]='r'; memcpy(&x[1],&d,8); fr_add(f,x,9); break; }
+    case SQLITE_TEXT: n = sqlite3_value_bytes(v); b = malloc(n+1); b[0]='t'; memcpy(&b[1],sqlite3_value_text(v),n); fr_add(f,b,n+1); free(b); break;
+    default: n = sqlite3_value_bytes(v); b = malloc(n+1); b[0]='b'; if(n) memcpy(&b[1],sqlite3_value_blob(v),n); fr_add(f,b,n+1); free(b); break;
+  }
+}
+static double getd(const char *z){ double d; memcpy(&d,z,8); return d; }
+
+#define MAXH 1000
+static sqlite3 *aDb[MAXH];
+static sqlite3_stmt *aStmt[100000];
+static int nStmt = 1;
+
+static sqlite3 *getdb(Frame *f,int i){ int h = atoi(f->z[i]); return (h>0 && h<MAXH) ? aDb[h] : 0; }
+static sqlite3_stmt *getst(Frame *f,int i){ int h = atoi(f->z[i]); return (h>0 && h<nStmt) ? aStmt[h] : 0; }
+
+static int serve(Frame *done);
+
+/* A TCL function or collation: send the call, then serve requests until
+** the reply ("ret" or "reterr") comes. */
+static void tclFunc(sqlite3_context *ctx, int argc, sqlite3_value **argv){
+  Frame o = {0}, r = {0};
+  fr_str(&o,"call"); fr_int(&o,(long long)(intptr_t)sqlite3_user_data(ctx));
+  for(int i=0;i<argc;i++) fr_value(&o,argv[i]);
+  send(&o); fr_free(&o);
+  if(!serve(&r)){ sqlite3_result_error(ctx,"harness: connection lost",-1); return; }
+  if(strcmp(r.z[0],"ret")==0 && r.n>1){
+    const char *v = r.z[1]; int n = r.len[1]-1;
+    switch(v[0]){
+      case 'n': sqlite3_result_null(ctx); break;
+      case 'i': sqlite3_result_int64(ctx, atoll(v+1)); break;
+      case 'r': sqlite3_result_double(ctx, getd(v+1)); break;
+      case 't': sqlite3_result_text(ctx, v+1, n, SQLITE_TRANSIENT); break;
+      default: sqlite3_result_blob(ctx, v+1, n, SQLITE_TRANSIENT); break;
+    }
+  }else{
+    sqlite3_result_error(ctx, r.n>1 ? r.z[1] : "", r.n>1 ? r.len[1] : 0);
+  }
+  fr_free(&r);
+}
+static int tclCmp(void *p, int n1, const void *z1, int n2, const void *z2){
+  Frame o = {0}, r = {0};
+  fr_str(&o,"cmp"); fr_int(&o,(long long)(intptr_t)p);
+  char *b = malloc(n1+1); b[0]='t'; memcpy(&b[1],z1,n1); fr_add(&o,b,n1+1); free(b);
+  b = malloc(n2+1); b[0]='t'; memcpy(&b[1],z2,n2); fr_add(&o,b,n2+1); free(b);
+  send(&o); fr_free(&o);
+  int res = 0;
+  if(serve(&r) && r.n>1) res = atoi(r.z[1]+1);
+  fr_free(&r);
+  return res;
+}
+
+static void reply_rc(int rc){ Frame o={0}; fr_str(&o,"ok"); fr_int(&o,rc); send(&o); fr_free(&o); }
+
+/* Handle one request; returns 0 at a "ret"/"reterr" (left in *f). */
+static int handle(Frame *f){
+  const char *c = f->z[0];
+  Frame o = {0};
+  if(!strcmp(c,"ret") || !strcmp(c,"reterr")) return 0;
+  if(!strcmp(c,"open")){              /* open FILE FLAGS VFS */
+    sqlite3 *db = 0; int h;
+    for(h=1; h<MAXH && aDb[h]; h++);
+    int rc = sqlite3_open_v2(f->z[1], &db, atoi(f->z[2]), f->len[3] ? f->z[3] : 0);
+    if(rc){
+      fr_str(&o,"err"); fr_int(&o,rc); fr_str(&o, db ? sqlite3_errmsg(db) : "out of memory");
+      sqlite3_close(db);
+    }else{
+      aDb[h] = db; fr_str(&o,"ok"); fr_int(&o,h);
+    }
+  }else if(!strcmp(c,"close")){
+    int h = atoi(f->z[1]);
+    int rc = sqlite3_close(aDb[h]); if(rc==SQLITE_OK) aDb[h]=0;
+    fr_str(&o,"ok"); fr_int(&o,rc);
+  }else if(!strcmp(c,"prepare")){     /* prepare DB SQL */
+    sqlite3 *db = getdb(f,1); sqlite3_stmt *p = 0; const char *tail = 0;
+    int rc = sqlite3_prepare_v2(db, f->z[2], f->len[2], &p, &tail);
+    if(rc){
+      fr_str(&o,"err"); fr_int(&o,rc); fr_str(&o,sqlite3_errmsg(db));
+    }else{
+      int h = 0;
+      if(p){ h = nStmt++; aStmt[h] = p; }
+      fr_str(&o,"ok"); fr_int(&o,h); fr_add(&o, tail, (int)(f->len[2] - (tail - f->z[2])));
+      if(p){
+        int np = sqlite3_bind_parameter_count(p);
+        fr_int(&o,np);
+        for(int i=1;i<=np;i++){ const char *z = sqlite3_bind_parameter_name(p,i); fr_str(&o, z?z:""); }
+        int nc = sqlite3_column_count(p);
+        for(int i=0;i<nc;i++) fr_str(&o, sqlite3_column_name(p,i));
+      }
+    }
+  }else if(!strcmp(c,"bind")){        /* bind STMT I VALUE */
+    sqlite3_stmt *p = getst(f,1); int i = atoi(f->z[2]); const char *v = f->z[3]; int n = f->len[3]-1;
+    int rc;
+    switch(v[0]){
+      case 'n': rc = sqlite3_bind_null(p,i); break;
+      case 'i': rc = sqlite3_bind_int64(p,i,atoll(v+1)); break;
+      case 'r': rc = sqlite3_bind_double(p,i,getd(v+1)); break;
+      case 't': rc = sqlite3_bind_text(p,i,v+1,n,SQLITE_TRANSIENT); break;
+      case 'z': rc = sqlite3_bind_zeroblob(p,i,atoi(v+1)); break;
+      default: rc = sqlite3_bind_blob(p,i,v+1,n,SQLITE_TRANSIENT); break;
+    }
+    reply_rc(rc); return 1;
+  }else if(!strcmp(c,"step")){        /* step STMT: the code, and the row */
+    sqlite3_stmt *p = getst(f,1);
+    int rc = sqlite3_step(p);
+    if(rc==SQLITE_ROW){
+      fr_str(&o,"row");
+      int nc = sqlite3_data_count(p);
+      for(int i=0;i<nc;i++) fr_value(&o, sqlite3_column_value(p,i));
+    }else{
+      fr_str(&o,"ok"); fr_int(&o,rc);
+    }
+  }else if(!strcmp(c,"reset")){
+    reply_rc(sqlite3_reset(getst(f,1))); return 1;
+  }else if(!strcmp(c,"finalize")){
+    int h = atoi(f->z[1]); int rc = sqlite3_finalize(aStmt[h]); aStmt[h]=0;
+    reply_rc(rc); return 1;
+  }else if(!strcmp(c,"clear_bindings")){
+    reply_rc(sqlite3_clear_bindings(getst(f,1))); return 1;
+  }else if(!strcmp(c,"coltypes")){    /* declared types of the columns */
+    sqlite3_stmt *p = getst(f,1); fr_str(&o,"ok");
+    for(int i=0;i<sqlite3_column_count(p);i++){ const char *z = sqlite3_column_decltype(p,i); fr_str(&o, z?z:""); }
+  }else if(!strcmp(c,"sql")){
+    sqlite3_stmt *p = getst(f,1); fr_str(&o,"ok");
+    const char *z = sqlite3_sql(p); fr_str(&o, z?z:"");
+    char *e = sqlite3_expanded_sql(p); fr_str(&o, e?e:""); sqlite3_free(e);
+  }else if(!strcmp(c,"stmt_info")){   /* readonly busy explain */
+    sqlite3_stmt *p = getst(f,1); fr_str(&o,"ok");
+    fr_int(&o,sqlite3_stmt_readonly(p)); fr_int(&o,sqlite3_stmt_busy(p)); fr_int(&o,sqlite3_stmt_isexplain(p));
+  }else if(!strcmp(c,"dbinfo")){      /* errcode xerrcode errmsg changes total lastid autocommit */
+    sqlite3 *db = getdb(f,1); fr_str(&o,"ok");
+    fr_int(&o,sqlite3_errcode(db)); fr_int(&o,sqlite3_extended_errcode(db)); fr_str(&o,sqlite3_errmsg(db));
+    fr_int(&o,sqlite3_changes64(db)); fr_int(&o,sqlite3_total_changes64(db));
+    fr_int(&o,sqlite3_last_insert_rowid(db)); fr_int(&o,sqlite3_get_autocommit(db));
+  }else if(!strcmp(c,"function")){    /* function DB NAME NARG FLAGS ID */
+    sqlite3 *db = getdb(f,1); long long id = atoll(f->z[5]);
+    int rc = sqlite3_create_function(db, f->z[2], atoi(f->z[3]), atoi(f->z[4]), (void*)(intptr_t)id,
+                                     id ? tclFunc : 0, 0, 0);
+    reply_rc(rc); return 1;
+  }else if(!strcmp(c,"collate")){     /* collate DB NAME ID */
+    sqlite3 *db = getdb(f,1); long long id = atoll(f->z[3]);
+    int rc = sqlite3_create_collation(db, f->z[2], SQLITE_UTF8, (void*)(intptr_t)id, id ? tclCmp : 0);
+    reply_rc(rc); return 1;
+  }else if(!strcmp(c,"busy_timeout")){
+    reply_rc(sqlite3_busy_timeout(getdb(f,1), atoi(f->z[2]))); return 1;
+  }else if(!strcmp(c,"limit")){       /* limit DB ID NEW */
+    fr_str(&o,"ok"); fr_int(&o, sqlite3_limit(getdb(f,1), atoi(f->z[2]), atoi(f->z[3])));
+  }else if(!strcmp(c,"db_config")){   /* db_config DB OP VALUE */
+    int v = -1;
+    int rc = sqlite3_db_config(getdb(f,1), atoi(f->z[2]), atoi(f->z[3]), &v);
+    fr_str(&o,"ok"); fr_int(&o,rc); fr_int(&o,v);
+  }else if(!strcmp(c,"complete")){
+    fr_str(&o,"ok"); fr_int(&o, sqlite3_complete(f->z[1]));
+  }else if(!strcmp(c,"interrupt")){
+    sqlite3_interrupt(getdb(f,1)); reply_rc(0); return 1;
+  }else if(!strcmp(c,"note")){        /* the name of the test that starts */
+    reply_rc(0); return 1;
+  }else if(!strcmp(c,"xcodes")){      /* sqlite3_extended_result_codes */
+    reply_rc(sqlite3_extended_result_codes(getdb(f,1), atoi(f->z[2]))); return 1;
+  }else if(!strcmp(c,"prng")){        /* prng save|restore|reset */
+    int op = !strcmp(f->z[1],"save") ? SQLITE_TESTCTRL_PRNG_SAVE
+           : !strcmp(f->z[1],"restore") ? SQLITE_TESTCTRL_PRNG_RESTORE : SQLITE_TESTCTRL_PRNG_RESET;
+    sqlite3_test_control(op); reply_rc(0); return 1;
+  }else if(!strcmp(c,"fdelete")){
+    unlink(f->z[1]); reply_rc(0); return 1;
+  }else if(!strcmp(c,"fsize")){
+    struct stat st; fr_str(&o,"ok"); fr_int(&o, stat(f->z[1],&st)==0 ? (long long)st.st_size : -1);
+  }else if(!strcmp(c,"fcopy")){       /* fcopy FROM TO */
+    FILE *a = fopen(f->z[1],"rb"), *b = a ? fopen(f->z[2],"wb") : 0; int rc = 1;
+    if(a && b){ char buf[8192]; size_t n; while((n=fread(buf,1,sizeof buf,a))>0) fwrite(buf,1,n,b); rc = 0; }
+    if(a) fclose(a); if(b) fclose(b);
+    reply_rc(rc); return 1;
+  }else if(!strcmp(c,"fread")){       /* fread FILE OFFSET N */
+    FILE *a = fopen(f->z[1],"rb"); fr_str(&o,"ok");
+    if(a){ long n = atol(f->z[3]); char *b = malloc(n+1); fseek(a, atol(f->z[2]), SEEK_SET);
+      size_t got = fread(b,1,n,a); fr_add(&o,b,(int)got); free(b); fclose(a); }
+    else fr_str(&o,"");
+  }else if(!strcmp(c,"fwrite")){      /* fwrite FILE OFFSET DATA */
+    FILE *a = fopen(f->z[1],"r+b"); if(!a) a = fopen(f->z[1],"w+b");
+    int rc = 1;
+    if(a){ fseek(a, atol(f->z[2]), SEEK_SET); fwrite(f->z[3],1,f->len[3],a); fclose(a); rc = 0; }
+    reply_rc(rc); return 1;
+  }else if(!strcmp(c,"fput")){        /* fput FILE DATA: replace the file */
+    FILE *a = fopen(f->z[1],"wb"); int rc = 1;
+    if(a){ fwrite(f->z[2],1,f->len[2],a); fclose(a); rc = 0; }
+    reply_rc(rc); return 1;
+  }else if(!strcmp(c,"frename")){
+    reply_rc(rename(f->z[1], f->z[2])!=0); return 1;
+  }else if(!strcmp(c,"fmkdir")){
+    reply_rc(mkdir(f->z[1], 0777)!=0); return 1;
+  }else if(!strcmp(c,"ftruncate")){
+    reply_rc(truncate(f->z[1], atol(f->z[2]))); return 1;
+  }else{
+    fr_str(&o,"err"); fr_int(&o,1); fr_str(&o,"harness: unknown request");
+  }
+  send(&o); fr_free(&o);
+  return 1;
+}
+
+static int serve(Frame *done){
+  Frame f = {0};
+  while(recv(&f)){
+    if(f.n==0){ fr_free(&f); continue; }
+    if(!handle(&f)){ *done = f; return 1; }
+    fr_free(&f);
+  }
+  return 0;
+}
+
+/* "Now" is fixed: 2026-12-12 12:00:00 UTC (and the harness runs with
+** TZ=UTC), so date('now') gives the same result in every run. */
+static int fixedTime(sqlite3_vfs *v, sqlite3_int64 *p){ (void)v; *p = 212663836800000LL; return 0; }
+
+int main(int argc, char **argv){
+  if(argc>1) logf = fopen(argv[1],"wb");
+  sqlite3_initialize();
+  sqlite3_vfs_find(0)->xCurrentTimeInt64 = fixedTime;
+  sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SEED, 1, (sqlite3*)0);
+  Frame d = {0};
+  serve(&d);
+  fr_free(&d);
+  if(logf) fclose(logf);
+  return 0;
+}

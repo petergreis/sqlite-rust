@@ -160,11 +160,26 @@ fn is_like_or_glob(p: &mut Parse, e: &Expr) -> Option<(Box<Expr>, bool, bool)> {
     let l = e.list().expect("arguments");
     let left = l.a[1].expr.as_deref().expect("an operand");
     let right = super::build::skip_collate(l.a[0].expr.as_deref().expect("an operand"));
-    // A bound parameter's value is only known when re-preparing.
-    if right.op != tk::STRING {
+    let op = right.op;
+    let zv: Vec<u8>;
+    let z: &[u8] = if op == tk::VARIABLE && !p.qpsg() {
+        // A bound parameter's value is known when re-preparing.
+        let i_col = i32::from(right.i_column);
+        let v = p
+            .bound_value(i_col)
+            .filter(|v| v.value_type() == crate::vdbe::mem::datatype::TEXT);
+        p.reprepare_on_bind(i_col, false);
+        let mut v = v?;
+        zv = v
+            .value_text(crate::utf::Encoding::Utf8)
+            .unwrap_or_default()
+            .to_vec();
+        &zv
+    } else if op == tk::STRING {
+        right.token.as_deref().unwrap_or_default()
+    } else {
         return None;
-    }
-    let z = right.token.as_deref().unwrap_or_default();
+    };
     let at = |i: usize| z.get(i).copied().unwrap_or(0);
     let mut cnt = 0usize;
     let mut c;
@@ -219,6 +234,19 @@ fn is_like_or_glob(p: &mut Parse, e: &Expr) -> Option<(Box<Expr>, bool, bool)> {
         }
     }
     let prefix = super::expr::expr(tk::STRING, Some(&new));
+    if op == tk::VARIABLE {
+        p.reprepare_on_bind(i32::from(right.i_column), false);
+        if is_complete && right.token.as_deref().is_some_and(|t| t.len() > 1) {
+            // No OP_Variable would be coded when the LIKE is not needed,
+            // which sqlite3_bind_parameter_name() relies on: add one.
+            let r1 = p.get_temp_reg();
+            let mut r = right.clone();
+            super::exprcode::expr_code_target(p, &mut r, r1);
+            let a = p.current_addr() - 1;
+            p.vdbe().change_p3(a, 0);
+            p.release_temp_reg(r1);
+        }
+    }
     Some((prefix, is_complete, no_case))
 }
 

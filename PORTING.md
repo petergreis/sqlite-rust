@@ -1689,14 +1689,43 @@ GLOB with `trigram`, locales, tokendata, `fts5vocab`, `highlight()`,
 function of the extension API and a tokenizer with synonyms, in each
 detail mode.
 
-### Tests
+### Phase 9: the TCL test suite (in progress)
 
-There are 1,199 `.test` files in `test/`, plus those in `ext/`.  Once SQL
-can run (end of Phase 6), a small support module mirroring `tester.tcl`
-(`do_test`, `do_execsql_test`, `do_catchsql_test`, `ifcapable`, ...) will
-make translating the rest mostly mechanical.
+There are 1,199 `.test` files in `test/`, plus those in `ext/`.  Many use
+loops, variables and procs, so translating them one by one would cover
+little.  Instead they run as they are, recorded with C and replayed on the
+port (`tools/tcltest/README.md`):
 
-Ported so far:
+* `tools/tcltest/harness.tcl` runs a test file with plain `tclsh`.  Its
+  `sqlite3` command follows `tclsqlite.c`, but each call of the SQLite API
+  goes over a pipe to a server; TCL functions and collations are called
+  back the same way, and the tests' file operations go through the server
+  too.
+* `tools/tcltest/server.c` is that server on the C library, and logs every
+  request and reply.  Both servers fix the time and seed the PRNG.
+* `crates/tcltest` is the server on the port, with the `tclsrv` binary
+  (to run TCL tests on the port directly) and `tests/replay.rs`, which
+  replays every log (`crates/tcltest/logs`, cut to 1 MB each, 11 MB
+  gzipped) and checks each reply against C's.  Logs listed in
+  `known_differences.txt` must get at least as far as listed.
+
+The first recording runs about 244,000 test cases of 1,198 files (all but
+`bigsort.test`); 415 files stop early at a testfixture command the
+harness does not have (`sqlite3_prepare_v2`, `testvfs`, `register_echo_module`,
+`sqlite3_db_config`, ...), which is the next thing to widen.  1,183 logs
+replay to their end.  Fixed on the way:
+
+* Resolving a function call in ALTER TABLE's checks of the schema
+  (`IN_RENAME_OBJECT`) did not treat a call with `FILTER` or an `ORDER BY`
+  as an aggregate, so the subqueries in its `ORDER BY` were not resolved
+  and their errors not seen.
+* Plans that depend on bound values: `sqlite3ExprIsInteger` with a
+  `Parse` (`x = ?` with 0 or 1 bound, `LIMIT ?`) and the LIKE optimization
+  with a bound pattern now look at the values of the statement being
+  prepared again (`pReprepare`), and mark the parameter so that binding it
+  again prepares the statement again, as C does.
+
+Ported by hand earlier:
 
 | TCL test | Rust | Coverage |
 |---|---|---|

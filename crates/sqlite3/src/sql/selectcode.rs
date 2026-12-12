@@ -197,7 +197,7 @@ fn compute_limit_registers(p: &mut Parse, s: &mut Select, i_break: i32) {
     let i_limit = p.n_mem;
     s.i_limit = i_limit;
     let left = limit.left.as_deref_mut().expect("a limit");
-    if let Some(n) = expr_is_integer(left) {
+    if let Some(n) = super::exprinfo::expr_is_integer_p(left, p, false) {
         p.vdbe().add_op2(op::INTEGER, n, i_limit);
         p.comment("LIMIT counter");
         if n == 0 {
@@ -1295,11 +1295,13 @@ fn multi_select(p: &mut Parse, s: &mut Select, out: &mut SelectDest, has_next: b
                 s.n_select_row =
                     crate::util::logest::log_est_add(s.n_select_row, prior.n_select_row);
                 s.prior = Some(prior);
-                if let Some(n) = s
-                    .limit
-                    .as_deref()
-                    .and_then(|l| expr_is_integer(l.left.as_deref().expect("a limit")))
-                {
+                if let Some(n) = s.limit.as_deref().and_then(|l| {
+                    super::exprinfo::expr_is_integer_p(
+                        l.left.as_deref().expect("a limit"),
+                        p,
+                        false,
+                    )
+                }) {
                     if n > 0 && s.n_select_row > log_est(n as u64) {
                         s.n_select_row = log_est(n as u64);
                     }

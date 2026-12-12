@@ -1030,6 +1030,8 @@ impl Resolver<'_, '_> {
                 let clear = ncf::ALLOW_WIN | if has_win { 0 } else { ncf::ALLOW_AGG };
                 self.top().nc_flags &= !clear;
             }
+        } else if e.has(ep::WIN_FUNC) || e.left.is_some() {
+            is_agg = true;
         }
         if let ExprX::List(l) = &mut e.x {
             walk_expr_list(self, Some(l));

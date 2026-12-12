@@ -58,6 +58,9 @@ pub struct Parse<'a> {
     pub disable_triggers: bool,
     /// `explain`: 1 for EXPLAIN, 2 for EXPLAIN QUERY PLAN.
     pub explain: u8,
+    /// The bound values of the statement being prepared again (the
+    /// `aVar` of `pReprepare`), for plans that use them.
+    pub reprepare_vars: Option<Vec<crate::vdbe::Mem>>,
     /// `nSelect`: the last `selId` handed out.
     pub n_select: u32,
     /// `nVar`: the largest parameter number used.
@@ -321,6 +324,7 @@ impl<'a> Parse<'a> {
             s_arg: None,
             vtab_lock: Vec::new(),
             explain: 0,
+            reprepare_vars: None,
             n_select: 0,
             n_var: 0,
             v_list: VList::new(),
@@ -475,5 +479,31 @@ impl<'a> Parse<'a> {
         if x < VNBMC * 64 {
             self.a_vnbmc[x >> 6] |= 1u64 << (x & 63);
         }
+    }
+}
+
+impl Parse<'_> {
+    /// `sqlite3VdbeGetBoundValue(pParse->pReprepare, i_var, SQLITE_AFF_BLOB)`:
+    /// the value bound to parameter `i_var` (from 1) of the statement being
+    /// prepared again, unless it is NULL.
+    pub fn bound_value(&self, i_var: i32) -> Option<crate::vdbe::Mem> {
+        let v = self
+            .reprepare_vars
+            .as_ref()?
+            .get(usize::try_from(i_var - 1).ok()?)?;
+        (v.value_type() != crate::vdbe::mem::datatype::NULL).then(|| v.clone())
+    }
+
+    /// `sqlite3VdbeReprepareOnBind(pParse->pVdbe, ...)`
+    pub fn reprepare_on_bind(&mut self, i_var: i32, small_int: bool) {
+        if let Some(v) = self.v.as_deref_mut() {
+            v.reprepare_on_bind(i_var, small_int);
+        }
+    }
+
+    /// Whether `SQLITE_DBCONFIG_ENABLE_QPSG` is on (plans must not depend
+    /// on bound values).
+    pub fn qpsg(&self) -> bool {
+        self.db.flags & 0x0080_0000 != 0
     }
 }

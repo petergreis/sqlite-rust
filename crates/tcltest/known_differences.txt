@@ -1,0 +1,17 @@
+# Logs that do not replay to their end yet: the name, then the number of
+# frames the port matches.  tests/replay.rs fails if a log gets less far.
+corruptL 661
+corruptN 151
+gencol1 345
+in4 1291
+index4 131
+index9 25
+lock5 13
+orderby1 1211
+savepoint 625
+strict1 335
+symlink 23
+trustschema1 85
+vacuummem 25
+view3 117
+with1 2697

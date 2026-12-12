@@ -277,6 +277,48 @@ pub fn expr_is_integer(e: &Expr) -> Option<i32> {
     }
 }
 
+/// `sqlite3ExprIsInteger` with `pParse`: as [`expr_is_integer`], but a
+/// parameter (not under a unary operator) is seen through its bound value,
+/// when the statement is being prepared again, and is marked so that
+/// binding it again prepares the statement again (with `b_rsi`, only when
+/// the value moves into or out of 0 and 1).
+pub fn expr_is_integer_p(e: &Expr, p: &mut super::parse::Parse, b_rsi: bool) -> Option<i32> {
+    let mut sign = 1i32;
+    let mut q = e;
+    let mut with_parse = true;
+    loop {
+        if q.has(ep::INT_VALUE) {
+            return Some(q.i_value.wrapping_mul(sign));
+        }
+        if q.op == tk::UPLUS {
+            q = q.left.as_deref()?;
+            with_parse = false;
+            continue;
+        }
+        if q.op == tk::UMINUS {
+            sign = -sign;
+            q = q.left.as_deref()?;
+            with_parse = false;
+            continue;
+        }
+        if q.op == tk::VARIABLE && with_parse {
+            if p.v.is_none() || p.qpsg() {
+                return None;
+            }
+            let i_var = q.i_column as i32;
+            let r = p.bound_value(i_var).and_then(|v| {
+                (v.value_type() == crate::vdbe::mem::datatype::INTEGER)
+                    .then(|| v.int_value())
+                    .filter(|vv| (0..=0x7fff_ffff).contains(vv))
+                    .map(|vv| vv as i32)
+            });
+            p.reprepare_on_bind(i_var, b_rsi);
+            return r;
+        }
+        return None;
+    }
+}
+
 /// `sqlite3ExprCanBeNull`
 pub fn expr_can_be_null(db: &Connection, e: &Expr) -> bool {
     let mut p = e;

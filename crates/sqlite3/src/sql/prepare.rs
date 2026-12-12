@@ -614,6 +614,7 @@ pub fn prepare(
     p.prep_flags = prep_flags;
     if let Some(o) = old {
         p.explain = o.explain;
+        p.reprepare_vars = Some(o.vars.clone());
     }
     let tail = run_parser(&mut p);
     // sqlite3RunParser deletes the table a CREATE TABLE built (the schema
