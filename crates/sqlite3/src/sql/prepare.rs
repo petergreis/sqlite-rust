@@ -583,6 +583,12 @@ pub fn prepare(
         p.explain = o.explain;
     }
     let tail = run_parser(&mut p);
+    // sqlite3RunParser deletes the table a CREATE TABLE built (the schema
+    // gets its own copy when OP_ParseSchema reads it back), and with it
+    // the table's entries in fkeyHash (sqlite3FkDelete).
+    if let Some(t) = p.new_table.take() {
+        fkey_unlink(p.db, &t);
+    }
     if p.n_err == 0 {
         if let Some(what) = p.unsupported {
             p.error_msg(format!("{what} is not supported yet"));

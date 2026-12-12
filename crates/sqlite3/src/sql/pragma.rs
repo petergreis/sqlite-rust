@@ -130,12 +130,33 @@ fn action_name(action: u8) -> &'static str {
     }
 }
 
+/// The pragmas only `SQLITE_DEBUG` builds have (`lock_status` also
+/// comes with `SQLITE_TEST`).
+const DEBUG_ONLY: [&str; 9] = [
+    "lock_status",
+    "parser_trace",
+    "sql_trace",
+    "stats",
+    "vdbe_addoptrace",
+    "vdbe_debug",
+    "vdbe_eqp",
+    "vdbe_listing",
+    "vdbe_trace",
+];
+
+/// Whether this build has the pragma: the debug-only ones only for the
+/// `SQLITE_DEBUG`-like setting the code tests use.
+fn pragma_present(pr: &PragmaName, debug: bool) -> bool {
+    debug || !DEBUG_ONLY.contains(&pr.name)
+}
+
 /// `pragmaLocate`
-fn pragma_locate(name: &[u8]) -> Option<&'static PragmaName> {
+fn pragma_locate(name: &[u8], debug: bool) -> Option<&'static PragmaName> {
     PRAGMAS
         .binary_search_by(|p| str_icmp(p.name.as_bytes(), name).cmp(&0))
         .ok()
         .map(|i| &PRAGMAS[i])
+        .filter(|pr| pragma_present(pr, debug))
 }
 
 /// `sqlite3PreferredTableName`
@@ -319,7 +340,7 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
     // (Authorization comes with the authorizer.  SQLITE_FCNTL_PRAGMA: no
     // VFS of this port claims a pragma, so the file control says
     // SQLITE_NOTFOUND.)
-    let Some(pragma) = pragma_locate(&z_left) else {
+    let Some(pragma) = pragma_locate(&z_left, p.explain_always) else {
         return;
     };
     if pragma.flags & flg::NEED_SCHEMA != 0 && super::prepare::read_schema(p) != ErrorCode::OK {
@@ -767,7 +788,8 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
             }
         }
         typ::PRAGMA_LIST => {
-            for pr in PRAGMAS {
+            let debug = p.explain_always;
+            for pr in PRAGMAS.iter().filter(|pr| pragma_present(pr, debug)) {
                 multi_load(p, 1, vec![Ml::S(Some(pr.name.as_bytes().to_vec()))], false);
             }
         }

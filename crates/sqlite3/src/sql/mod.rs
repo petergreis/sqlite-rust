@@ -25,6 +25,7 @@ pub mod fkey;
 pub mod func;
 pub mod grammar;
 pub mod insert;
+pub mod json;
 pub mod parse;
 pub mod pragma;
 pub mod pragma_tab;

@@ -1086,12 +1086,12 @@ Checks for step 8:
   could not be yet: `bAscKeyBug` is only set on indexes C fills again
   with REINDEX (caught after 8d), and `DBFLAG_PreferBuiltin` only matters
   once applications can define functions (Phase 7).
-* Phase 7 steps 1 to 3: 16,800 statements run with the same results as
-  C (`golden_exec`; about 580 of them from `exec_extra.sql`: every
+* Phase 7 steps 1 to 3: 18,063 statements run with the same results as
+  C (`golden_exec`; about 600 of them from `exec_extra.sql`: every
   function of `func.c`, the 434 `datetest` cases of `date.test` and
-  `date3.test`, and VACUUM in its forms), 5,439 skipped after something
-  not supported yet: CREATE VIRTUAL TABLE (58 scripts), ALTER TABLE's
-  functions, a few PRAGMAs, and JSON.  The code test still matches all
+  `date3.test`, VACUUM in its forms, and the JSON functions), 4,202
+  skipped after something not supported yet: CREATE VIRTUAL TABLE (58
+  scripts), ALTER TABLE's functions and a few PRAGMAs.  The code test still matches all
   21,233 statements.
 * After 8h: 21,233 statements compared (17,029 programs, 4,204
   errors), all matching: the corpus's ALTER TABLE statements (182 of 184;
@@ -1331,10 +1331,17 @@ Steps:
    built-in ones unless `DBFLAG_PreferBuiltin`), and `sqlite3_overload_function`
    declares `MATCH` on each new connection.  A function's context can
    reach its connection (`last_insert_rowid()`, `changes()`, the
-   limits).  Still to come: `sqlite3_create_function_v2` and
-   collations (`callback.c`), the window functions of `window.c`
-   (`row_number()` ...), `date.c`, `json.c`, `carray.c`, and the ALTER
-   TABLE and ANALYZE functions.
+   limits).  Since then: the window functions of `window.c`, `date.c`
+   (step 3 has the details) and `json.c` (`sql/json.rs`: JSONB and its
+   text form, JSON5 input, paths and the editors, `json_patch()`, the
+   aggregates with their window inverse; `json_each()` and `json_tree()`
+   wait for virtual tables, Phase 8).  C's per-statement cache of parsed
+   JSON (`jsonCacheSearch`) only saves time and is left out; errors C
+   gives the function context in the middle of building a string are
+   held in the `JsonString` until the function returns.  `iDepth` stays
+   a wrapping `u16`, as `jsonCreateEditSubstructure` can take it below
+   zero.  Still to come: `sqlite3_create_function_v2` and collations
+   (`callback.c`), `carray.c`, and the ALTER TABLE functions.
 3. ✅ A results golden test (`tools/golden/exec_golden.c`, built with the
    unpatched amalgamation of a default build; `tests/golden_exec.rs`):
    both run the corpus, a new in-memory database per script, and compare
@@ -1385,6 +1392,13 @@ Steps:
    statements are reading just before the copy: the schema copy ran
    nested statements, and a stale "others are reading" kept page 1 of
    the vacuumed database pinned, so its new page size did not take.
+   With JSON in, more scripts ran to their end and found two bugs: a
+   CREATE TABLE's foreign keys stayed in `fkeyHash` after the statement
+   (C deletes the parsed table, and its entries, once `OP_ParseSchema`
+   has read the table back), so a self-referencing ON DELETE CASCADE ran
+   its action twice; and the `SQLITE_DEBUG`-only pragmas (`stats`,
+   `parser_trace`, `vdbe_trace` ..., and `lock_status`) answered in a
+   release-like build, where C does not know them.
 4. The rest of `main.c`: URIs, `sqlite3_db_config`, limits, busy handler,
    hooks (commit, rollback, update, preupdate, WAL, trace, progress,
    authorizer), `sqlite3_table_column_metadata`, the backup API (on

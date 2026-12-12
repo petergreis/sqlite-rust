@@ -1936,6 +1936,6 @@ pub fn builtin_impl(name: &str, n_arg: i16) -> FuncImpl {
         ("nth_value", _) => aggregate(WindowFunc(WinKind::NthValue)),
         ("first_value", _) => aggregate(WindowFunc(WinKind::FirstValue)),
         ("lead" | "lag", _) => aggregate(WindowFunc(WinKind::Noop)),
-        _ => FuncImpl::None,
+        _ => super::json::json_impl(name).unwrap_or(FuncImpl::None),
     }
 }
