@@ -79,6 +79,7 @@ impl Connection {
             | 0x0008_0000); // WAL
         let mut db = Connection::new(Encoding::Utf8);
         db.flags = DEFAULT_FLAGS;
+        db.open_flags = f;
         db.err_mask = if f & 0x0200_0000 != 0 { u32::MAX } else { 0xff };
         db.limits[crate::connection::limit::WORKER_THREADS] = 0;
         db.dbs[0].safety_level = DEFAULT_SYNCHRONOUS + 1;

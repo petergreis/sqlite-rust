@@ -367,6 +367,9 @@ pub struct Connection {
     /// `aFunc`: the functions the application defined on the connection
     /// (`sqlite3_create_function` and `sqlite3_overload_function`).
     pub funcs: Vec<UserFunc>,
+    /// `openFlags`: the `SQLITE_OPEN_*` flags the connection was opened
+    /// with (ATTACH opens its databases with them).
+    pub open_flags: u32,
 }
 
 /// A function the application defined on the connection.
@@ -469,6 +472,7 @@ impl Connection {
             preparer: None,
             schemas_read_by_statement: false,
             funcs: Vec::new(),
+            open_flags: 0x06,
         }
     }
 
@@ -509,6 +513,9 @@ impl Connection {
     pub fn rollback_all(&mut self, trip: crate::error::ErrorCode) {
         // (A schema being read is not a change to roll back.)
         let schema_change = self.m_db_flags & DBFLAG_SCHEMA_CHANGE != 0 && self.init.busy == 0;
+        for i in 0..self.dbs.len() {
+            self.sync_btree_config(i);
+        }
         for d in &mut self.dbs {
             if let Some(bt) = &mut d.bt {
                 let _ = bt.rollback(trip, !schema_change);

@@ -257,6 +257,10 @@ impl Vdbe {
 /// `vdbeCommit`: commit every database with a transaction, through a
 /// super-journal when more than one file is written.
 pub fn vdbe_commit(db: &mut Connection) -> Result<()> {
+    // (The b-trees read `db->nVdbeRead` when their transactions end.)
+    for i in 0..db.dbs.len() {
+        db.sync_btree_config(i);
+    }
     // aMJNeeded: which journal modes need a super-journal.
     let mj_needed = |mode: u8| {
         matches!(

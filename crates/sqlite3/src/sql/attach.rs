@@ -214,10 +214,6 @@ fn resolve_attach_expr(p: &mut Parse, e: Option<&mut Expr>) -> bool {
 
 /// `codeAttach`: the code of ATTACH (`attach`: true) or DETACH, a call of
 /// `sqlite_attach(filename, name, key)` or `sqlite_detach(name)`.
-///
-/// (The two functions, `attachFunc` and `detachFunc`, open and close the
-/// database when the program runs; they come with the public API, Phase
-/// 7.)
 fn code_attach(
     p: &mut Parse,
     attach: bool,
@@ -256,7 +252,11 @@ fn code_attach(
         name: name.to_string(),
         n_arg,
         func_flags: 1, // SQLITE_UTF8
-        imp: FuncImpl::None,
+        imp: if attach {
+            FuncImpl::Connection(std::sync::Arc::new(attach_func))
+        } else {
+            FuncImpl::Connection(std::sync::Arc::new(detach_func))
+        },
     });
     p.vdbe().add_function_call(
         0,
@@ -282,4 +282,162 @@ pub fn attach(
     key: Option<Box<Expr>>,
 ) {
     code_attach(p, true, filename, dbname, key);
+}
+
+/// The text of an argument, or `""` for NULL.
+fn arg_text(m: &mut crate::vdbe::Mem) -> Vec<u8> {
+    let z = m
+        .value_text(crate::utf::Encoding::Utf8)
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default();
+    z[..z.iter().position(|&c| c == 0).unwrap_or(z.len())].to_vec()
+}
+
+/// `attachFunc`: `sqlite_attach(FILE, NAME, KEY)` opens database FILE as
+/// NAME and reads its schema.
+fn attach_func(
+    db: &mut crate::connection::Connection,
+    argv: &mut [crate::vdbe::Mem],
+) -> Result<(), (crate::error::ErrorCode, Vec<u8>)> {
+    use crate::error::ErrorCode;
+    let z_file = arg_text(&mut argv[0]);
+    let z_name = arg_text(&mut argv[1]);
+    let err = |m: String| (ErrorCode::ERROR, m.into_bytes());
+    let n_attached = db.limit(crate::connection::limit::ATTACHED);
+    if db.dbs.len() as i64 >= i64::from(n_attached) + 2 {
+        return Err(err(format!(
+            "too many attached databases - max {n_attached}"
+        )));
+    }
+    for i in 0..db.dbs.len() {
+        if db_is_named(db, i, &z_name) {
+            return Err(err(format!("database {} is already in use", bstr(&z_name))));
+        }
+    }
+    // (URI file names come with sqlite3ParseUri.)
+    let mut flags = db.open_flags;
+    if db.flags & crate::connection::flags::ATTACH_WRITE == 0 {
+        flags &= !(0x04 | 0x02);
+        flags |= 0x01;
+    } else if db.flags & crate::connection::flags::ATTACH_CREATE == 0 {
+        flags &= !0x04;
+    }
+    flags |= 0x0000_0100; // SQLITE_OPEN_MAIN_DB
+    let i_db = db.dbs.len();
+    let mut d = crate::connection::Db::new(&String::from_utf8_lossy(&z_name), None);
+    d.safety_level = 3;
+    db.dbs.push(d);
+    let cfg = crate::open::db_config(db, i_db);
+    let name = crate::os::FileName::new(z_file.clone());
+    let r = crate::btree::Btree::open(
+        db.vfs.clone(),
+        Some(&name),
+        cfg,
+        0,
+        crate::os::OpenFlags(flags),
+    );
+    let mut rc = ErrorCode::OK;
+    let mut msg: Option<String> = None;
+    match r {
+        Ok(mut bt) => {
+            let lock_mode = db.dflt_lock_mode;
+            bt.pager_mut().locking_mode(i32::from(lock_mode));
+            if let Some(sd) = db.dbs[0].bt.as_mut().map(|b| b.secure_delete(-1)) {
+                bt.secure_delete(sd);
+            }
+            bt.set_pager_flags(3 | (db.flags & 0x38) as u32);
+            db.dbs[i_db].bt = Some(bt);
+        }
+        Err(e) => rc = e,
+    }
+    if rc == ErrorCode::OK {
+        db.init.i_db = 0;
+        db.m_db_flags &= !crate::connection::DBFLAG_SCHEMA_KNOWN_OK;
+        if let Err((e, m)) = super::prepare::init(db) {
+            rc = e;
+            msg = m.map(|m| String::from_utf8_lossy(&m).into_owned());
+        }
+    }
+    if rc != ErrorCode::OK {
+        let i = db.dbs.len() - 1;
+        if let Some(bt) = db.dbs[i].bt.take() {
+            let _ = bt.close();
+        }
+        db.reset_all_schemas();
+        db.dbs.truncate(i);
+        let m = if rc == ErrorCode::NOMEM || rc == ErrorCode::IOERR_NOMEM {
+            "out of memory".to_string()
+        } else {
+            msg.unwrap_or_else(|| format!("unable to open database: {}", bstr(&z_file)))
+        };
+        return Err((rc, m.into_bytes()));
+    }
+    Ok(())
+}
+
+/// `sqlite3DbIsNamed`
+fn db_is_named(db: &crate::connection::Connection, i: usize, name: &[u8]) -> bool {
+    crate::util::strings::str_icmp(db.dbs[i].name.as_bytes(), name) == 0
+        || (i == 0 && crate::util::strings::str_icmp(b"main", name) == 0)
+}
+
+/// `detachFunc`: `sqlite_detach(NAME)` closes the attached database NAME.
+fn detach_func(
+    db: &mut crate::connection::Connection,
+    argv: &mut [crate::vdbe::Mem],
+) -> Result<(), (crate::error::ErrorCode, Vec<u8>)> {
+    use crate::error::ErrorCode;
+    let z_name = arg_text(&mut argv[0]);
+    let err = |m: String| Err((ErrorCode::ERROR, m.into_bytes()));
+    let Some(i) =
+        (0..db.dbs.len()).find(|&i| db.dbs[i].bt.is_some() && db_is_named(db, i, &z_name))
+    else {
+        return err(format!("no such database: {}", bstr(&z_name)));
+    };
+    if i < 2 {
+        return err(format!("cannot detach database {}", bstr(&z_name)));
+    }
+    if db.dbs[i]
+        .bt
+        .as_ref()
+        .is_some_and(|b| b.txn_state() != crate::btree::trans::NONE)
+    {
+        return err(format!("database {} is locked", bstr(&z_name)));
+    }
+    collapse_database(db, i);
+    Ok(())
+}
+
+/// `detachTempTriggers`, `sqlite3BtreeClose` and
+/// `sqlite3CollapseDatabaseArray`: remove database `i`, renumbering the
+/// databases after it (their schema objects record their database).
+fn collapse_database(db: &mut crate::connection::Connection, i: usize) {
+    if let Some(bt) = db.dbs[i].bt.take() {
+        let _ = bt.close();
+    }
+    db.dbs.remove(i);
+    let renum = |d: usize| if d > i { d - 1 } else { d };
+    for (k, dbi) in db.dbs.iter_mut().enumerate() {
+        let s = &mut dbi.schema;
+        let names: Vec<Vec<u8>> = s.tbl_hash.iter().map(|(n, _)| n.to_vec()).collect();
+        for n in names {
+            let t = s.tbl_hash.find_mut(&n).expect("a table");
+            t.i_db = renum(t.i_db);
+            for x in &mut t.indexes {
+                x.i_db = renum(x.i_db);
+            }
+        }
+        let names: Vec<Vec<u8>> = s.trig_hash.iter().map(|(n, _)| n.to_vec()).collect();
+        for n in names {
+            let tr = s.trig_hash.find_mut(&n).expect("a trigger");
+            tr.i_db = k;
+            // detachTempTriggers: a TEMP trigger on a table of the
+            // database detached now belongs to TEMP.
+            tr.i_tab_db = if tr.i_tab_db == i {
+                tr.i_db
+            } else {
+                renum(tr.i_tab_db)
+            };
+        }
+    }
 }

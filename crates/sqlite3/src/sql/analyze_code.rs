@@ -31,12 +31,99 @@ const NULLEQ: u16 = 0x80;
 
 /// A function the ANALYZE program calls (`statInitFuncdef` and friends).
 fn stat_func(name: &str, n_arg: i16) -> Arc<FuncDef> {
+    let imp: FuncImpl = match name {
+        "stat_init" => FuncImpl::Scalar(Arc::new(stat_init)),
+        "stat_push" => FuncImpl::Scalar(Arc::new(stat_push)),
+        _ => FuncImpl::Scalar(Arc::new(stat_get)),
+    };
     Arc::new(FuncDef {
         name: name.to_string(),
         n_arg,
         func_flags: 1, // SQLITE_UTF8
-        imp: FuncImpl::None,
+        imp,
     })
+}
+
+/// `StatAccum` (without STAT4): the rows of an index scanned so far, and
+/// for each column, how many times it differed from the row before.
+#[derive(Debug)]
+struct StatAccum {
+    n_est: u64,
+    n_row: u64,
+    n_limit: i32,
+    n_col: i32,
+    n_key_col: i32,
+    n_skip_ahead: u8,
+    an_dlt: Vec<u64>,
+}
+
+/// The pointer type of the `stat_init()` value.
+const STAT_PTR: &str = "StatAccum";
+
+/// The accumulator `stat_init()` made, from the register holding it.
+fn stat_of(m: &crate::vdbe::Mem) -> Option<Arc<std::sync::Mutex<StatAccum>>> {
+    m.value_pointer(STAT_PTR)?
+        .downcast::<std::sync::Mutex<StatAccum>>()
+        .ok()
+}
+
+/// `statInit`: `stat_init(N, K, EST, LIMIT)`.
+fn stat_init(ctx: &mut crate::vdbe::func::FuncContext<'_>, argv: &mut [crate::vdbe::Mem]) {
+    let n_col = argv[0].int_value() as i32;
+    let p = StatAccum {
+        n_key_col: argv[1].int_value() as i32,
+        n_est: argv[2].int_value() as u64,
+        n_row: 0,
+        n_limit: argv[3].int_value() as i32,
+        n_col,
+        n_skip_ahead: 0,
+        an_dlt: vec![0; n_col.max(0) as usize],
+    };
+    ctx.result_pointer(Arc::new(std::sync::Mutex::new(p)), STAT_PTR);
+}
+
+/// `statPush`: `stat_push(P, C)`, the next row, whose first column to
+/// differ from the row before is C.
+fn stat_push(ctx: &mut crate::vdbe::func::FuncContext<'_>, argv: &mut [crate::vdbe::Mem]) {
+    let Some(s) = stat_of(&argv[0]) else { return };
+    let i_chng = argv[1].int_value() as i32;
+    let mut p = s.lock().expect("the accumulator");
+    if p.n_row != 0 {
+        for i in i_chng.max(0)..p.n_col {
+            p.an_dlt[i as usize] += 1;
+        }
+    }
+    p.n_row += 1;
+    if p.n_limit != 0 && p.n_row > p.n_limit as u64 * (u64::from(p.n_skip_ahead) + 1) {
+        p.n_skip_ahead += 1;
+        let v = i64::from(p.an_dlt[0] > 0);
+        drop(p);
+        ctx.result_int(v);
+    }
+}
+
+/// `statGet`: `stat_get(P)`, the `sqlite_stat1.stat` text.
+fn stat_get(ctx: &mut crate::vdbe::func::FuncContext<'_>, argv: &mut [crate::vdbe::Mem]) {
+    let Some(s) = stat_of(&argv[0]) else { return };
+    let p = s.lock().expect("the accumulator");
+    let mut z = format!(
+        "{}",
+        if p.n_skip_ahead != 0 {
+            p.n_est
+        } else {
+            p.n_row
+        }
+    );
+    for i in 0..p.n_key_col.max(0) as usize {
+        let n_distinct = p.an_dlt[i] + 1;
+        let mut v = p.n_row.div_ceil(n_distinct);
+        if v == 2 && p.n_row * 10 <= n_distinct * 11 {
+            v = 1;
+        }
+        z.push_str(&format!(" {v}"));
+    }
+    drop(p);
+    ctx.result_text(z.as_bytes());
 }
 
 /// `sqlite3TouchRegister`: make sure registers up to `i_reg` are handed

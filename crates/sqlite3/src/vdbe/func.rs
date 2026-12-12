@@ -48,7 +48,16 @@ pub enum FuncImpl {
     Scalar(Arc<ScalarFn>),
     /// An aggregate or window function.
     Aggregate(Arc<dyn AggregateFunction>),
+    /// An internal function that changes the connection (`sqlite_attach()`
+    /// and `sqlite_detach()`): it gets the connection and the arguments,
+    /// and fails with a code and a message.
+    Connection(Arc<ConnectionFn>),
 }
+
+/// The implementation of a [`FuncImpl::Connection`] function.
+pub type ConnectionFn = dyn Fn(&mut crate::connection::Connection, &mut [Mem]) -> Result<(), (ErrorCode, Vec<u8>)>
+    + Send
+    + Sync;
 
 impl PartialEq for FuncImpl {
     /// The same implementation object.
@@ -56,6 +65,9 @@ impl PartialEq for FuncImpl {
         match (self, other) {
             (FuncImpl::None, FuncImpl::None) => true,
             (FuncImpl::Scalar(a), FuncImpl::Scalar(b)) => {
+                Arc::as_ptr(a).cast::<()>() == Arc::as_ptr(b).cast::<()>()
+            }
+            (FuncImpl::Connection(a), FuncImpl::Connection(b)) => {
                 Arc::as_ptr(a).cast::<()>() == Arc::as_ptr(b).cast::<()>()
             }
             (FuncImpl::Aggregate(a), FuncImpl::Aggregate(b)) => {
@@ -74,6 +86,7 @@ impl fmt::Debug for FuncImpl {
             FuncImpl::None => "None",
             FuncImpl::Scalar(_) => "Scalar",
             FuncImpl::Aggregate(_) => "Aggregate",
+            FuncImpl::Connection(_) => "Connection",
         })
     }
 }
@@ -248,6 +261,12 @@ impl<'a> FuncContext<'a> {
         if self.out.too_big(self.limit) {
             self.result_error_toobig();
         }
+    }
+
+    /// `sqlite3_result_pointer`: a value only functions can read back
+    /// (`sqlite3_value_pointer` with the same `ptype`).
+    pub fn result_pointer(&mut self, value: Arc<dyn Any + Send + Sync>, ptype: &str) {
+        self.out.set_pointer(value, ptype);
     }
 
     /// `sqlite3_result_subtype`

@@ -138,10 +138,17 @@ fn results_match_c() {
     let (mut n, mut n_bad, mut n_skip_stmt) = (0usize, 0usize, 0usize);
     let mut skipped: HashMap<String, usize> = HashMap::new();
     let mut i = 0;
+    let mut n_script = 0;
     while i < lines.len() {
         let l = lines[i];
         if let Some(name) = l.strip_prefix("# ") {
             script = name;
+            // A working directory for each script, as exec_golden.c has.
+            n_script += 1;
+            let dir = work.join(format!("s{n_script}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_current_dir(&dir).unwrap();
+            drop(db.take());
             db = Some(Connection::open_default(":memory:").expect("open"));
             skipping = false;
             i += 1;

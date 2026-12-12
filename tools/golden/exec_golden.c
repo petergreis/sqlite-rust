@@ -3,7 +3,8 @@
 ** each statement of the corpus.
 **
 ** Runs the statements of a corpus (sql_corpus.py's format) in order, a new
-** in-memory database for each "# NAME" block, as code_golden.c does, but
+** in-memory database (and a new working directory, WORKDIR/sN) for each
+** "# NAME" block, as code_golden.c does, but
 ** with the unpatched amalgamation of a default build.  For each statement
 ** it prints
 **
@@ -24,6 +25,9 @@
 #include "sqlite3.c"
 #include <stdio.h>
 #include <unistd.h>
+#include <sys/stat.h>
+#include <limits.h>
+#include <stdlib.h>
 
 static void hex(const unsigned char *a, int n){
   int i;
@@ -114,13 +118,21 @@ int main(int argc, char **argv){
   FILE *in;
   static char zLine[20000], zBlock[10000];
   sqlite3 *db = 0;
+  int nScript = 0;
+  char zWork[4096];
   if( argc!=3 ){ fprintf(stderr, "usage: %s CORPUS WORKDIR\n", argv[0]); return 1; }
-  if( chdir(argv[2]) ){ perror(argv[2]); return 1; }
+  if( realpath(argv[2], zWork)==0 ){ perror(argv[2]); return 1; }
   in = fopen(argv[1], "r");
   while( fgets(zLine, sizeof(zLine), in) ){
     int n, i, iStart = 0;
     if( zLine[0]=='#' ){
+      char zDir[32];
       if( db ) sqlite3_close_v2(db);
+      /* Each script works in a directory of its own, so that the files
+      ** one leaves do not change what the next one does. */
+      sqlite3_snprintf(sizeof(zDir), zDir, "%s/s%d", zWork, ++nScript);
+      mkdir(zDir, 0777);
+      if( chdir(zDir) ){ perror(zDir); return 1; }
       sqlite3_open(":memory:", &db);
       printf("%s", zLine);
       continue;

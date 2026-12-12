@@ -1086,11 +1086,11 @@ Checks for step 8:
   could not be yet: `bAscKeyBug` is only set on indexes C fills again
   with REINDEX (caught after 8d), and `DBFLAG_PreferBuiltin` only matters
   once applications can define functions (Phase 7).
-* Phase 7 steps 1 to 3: 12,365 statements run with the same results as
-  C (`golden_exec`), 9,294 skipped after something not supported yet:
-  CREATE VIRTUAL TABLE (52 scripts), `OP_JournalMode` (51), ATTACH (26),
-  ANALYZE's functions (15), VACUUM (6), and date, JSON and window
-  functions.  The code test still matches all 21,233 statements.
+* Phase 7 steps 1 to 3: 15,088 statements run with the same results as
+  C (`golden_exec`), 6,571 skipped after something not supported yet:
+  CREATE VIRTUAL TABLE (58 scripts), VACUUM (9), `OP_Checkpoint` (7),
+  ALTER TABLE's functions, and date, JSON and window functions.  The
+  code test still matches all 21,233 statements.
 * After 8h: 21,233 statements compared (17,029 programs, 4,204
   errors), all matching: the corpus's ALTER TABLE statements (182 of 184;
   two check with `pragma_quick_check`) and 145 more statements in
@@ -1350,6 +1350,17 @@ Steps:
    pager's data version is 1, as `pager_reset` leaves it; `PRAGMA
    mmap_size` asks the file (`SQLITE_FCNTL_MMAP_SIZE`; an in-memory
    database has none).
+   Since then: `OP_JournalMode` (with the WAL transitions), ATTACH and
+   DETACH (`attachFunc` and `detachFunc`, as `FuncImpl::Connection`
+   functions that get the connection; detaching renumbers the databases
+   after it, whose schema objects record their database), ANALYZE's
+   `stat_init()`, `stat_push()` and `stat_get()` (without STAT4, as a
+   default build has it).  The b-trees learn whether other statements
+   are reading (`db->nVdbeRead`) before a commit or rollback, not only at
+   `OP_Transaction`, so a transaction a schema read opened inside another
+   statement ends as C's does.  Each script of the results test runs in a
+   directory of its own, so that the files one script leaves (or, after
+   a skip, does not leave) do not change the next.
 4. The rest of `main.c`: URIs, `sqlite3_db_config`, limits, busy handler,
    hooks (commit, rollback, update, preupdate, WAL, trace, progress,
    authorizer), `sqlite3_table_column_metadata`, `OP_JournalMode`,

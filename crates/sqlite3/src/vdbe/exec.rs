@@ -2310,6 +2310,16 @@ impl Vdbe {
                             P4::FuncCtx(c) => (c.func.clone(), c.argc as usize, c.i_op),
                             _ => break 'run Abort::Error(ErrorCode::INTERNAL),
                         };
+                        if let FuncImpl::Connection(f) = func.imp.clone() {
+                            let r = f(db, &mut self.mem[p2 as usize..p2 as usize + argc]);
+                            self.mem[p3 as usize].set_null();
+                            if let Err((rc, msg)) = r {
+                                self.set_error(msg);
+                                break 'run Abort::Error(rc);
+                            }
+                            pc = next;
+                            continue;
+                        }
                         let FuncImpl::Scalar(f) = func.imp.clone() else {
                             self.set_error(format!(
                                 "function {}() is not supported yet",
@@ -2675,6 +2685,53 @@ impl Vdbe {
                             self.counters[STMTSTATUS_FILTER_MISS] =
                                 self.counters[STMTSTATUS_FILTER_MISS].wrapping_add(1);
                         }
+                    }
+                    op::JOURNAL_MODE => {
+                        use crate::pager::journal_mode as jm;
+                        let auto_commit = db.auto_commit;
+                        let n_read = db.n_vdbe_read;
+                        let bt = db.dbs[p1 as usize].bt.as_mut().expect("open");
+                        let pager = bt.pager_mut();
+                        let e_old = i32::from(pager.journal_mode());
+                        let mut e_new = if p3 == jm::QUERY { e_old } else { p3 };
+                        if !pager.ok_to_change_journal_mode() {
+                            e_new = e_old;
+                        }
+                        let wal = i32::from(jm::WAL);
+                        let no_name = pager.is_memdb() || pager.filename().path.is_empty();
+                        if e_new == wal && (no_name || !pager.wal_supported()) {
+                            e_new = e_old;
+                        }
+                        let mut rc = Ok(());
+                        if e_new != e_old && (e_old == wal || e_new == wal) {
+                            if !auto_commit || n_read > 1 {
+                                self.set_error(format!(
+                                    "cannot change {} wal mode from within a transaction",
+                                    if e_new == wal { "into" } else { "out of" }
+                                ));
+                                break 'run Abort::Error(ErrorCode::ERROR);
+                            }
+                            if e_old == wal {
+                                rc = pager.close_wal();
+                                if rc.is_ok() {
+                                    pager.set_journal_mode(e_new);
+                                }
+                            } else if e_old == i32::from(jm::MEMORY) {
+                                pager.set_journal_mode(i32::from(jm::OFF));
+                            }
+                            if rc.is_ok() {
+                                rc = bt.set_version(if e_new == wal { 2 } else { 1 });
+                            }
+                        }
+                        let bt = db.dbs[p1 as usize].bt.as_mut().expect("open");
+                        if rc.is_err() {
+                            e_new = e_old;
+                        }
+                        let e_new = bt.pager_mut().set_journal_mode(e_new);
+                        let name = crate::sql::pragma::journal_mode_name(e_new).unwrap_or("");
+                        self.mem[p2 as usize].set_str(name.as_bytes(), Some(Encoding::Utf8));
+                        self.mem[p2 as usize].change_encoding(enc);
+                        tri!('run, rc);
                     }
                     op::PARSE_SCHEMA => {
                         let w = match &self.ops[pc].p4 {

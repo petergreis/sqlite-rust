@@ -379,6 +379,7 @@ fn finish_init(
 fn read_from_file(db: &mut Connection, d: &mut InitData) -> ErrorCode {
     let i_db = d.i_db;
     let mut opened = false;
+    db.sync_btree_config(i_db);
     let bt = db.dbs[i_db].bt.as_mut().expect("a b-tree");
     if bt.txn_state() == crate::btree::trans::NONE {
         if let Err(rc) = bt.begin_trans(0) {
@@ -389,6 +390,7 @@ fn read_from_file(db: &mut Connection, d: &mut InitData) -> ErrorCode {
     }
     let rc = read_opened(db, d);
     if opened {
+        db.sync_btree_config(i_db);
         let _ = db.dbs[i_db].bt.as_mut().expect("a b-tree").commit();
     }
     rc
