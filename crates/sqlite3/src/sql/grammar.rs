@@ -266,7 +266,6 @@ fn th_returning(p: &Parse, tv: &mut TreeView) {
 fn unported_command(rule: u16) -> Option<&'static str> {
     Some(match rule {
         253..=257 => "PRAGMA",
-        290 | 291 => "ANALYZE",
         292 | 293 | 295..=301 => "ALTER TABLE",
         302..=308 => "CREATE VIRTUAL TABLE",
         _ => return None,
@@ -347,7 +346,6 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 Minor::None
             }
             253..=257 /* PRAGMA */
-            | 290..=291 /* ANALYZE */
             | 293 /* cmd ::= alter_add carglist */
             | 295..=299 /* ALTER TABLE DROP/RENAME/ALTER COLUMN, DROP CONSTRAINT */
             | 302..=308 /* CREATE VIRTUAL TABLE */ => {
@@ -1429,6 +1427,19 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 if self.p.code_select {
                     let t = r[1].minor.tok();
                     super::vacuum::vacuum(self.p, Some(&t), e);
+                }
+                Minor::None
+            }
+            290 /* cmd ::= ANALYZE */ => {
+                if self.p.code_select {
+                    super::analyze_code::analyze(self.p, None, None);
+                }
+                Minor::None
+            }
+            291 /* cmd ::= ANALYZE nm dbnm */ => {
+                if self.p.code_select {
+                    let (a, b) = (r[1].minor.tok(), r[2].minor.tok());
+                    super::analyze_code::analyze(self.p, Some(&a), Some(&b));
                 }
                 Minor::None
             }

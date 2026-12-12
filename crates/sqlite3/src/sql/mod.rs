@@ -9,6 +9,7 @@
 
 pub mod agg;
 pub mod analyze;
+pub mod analyze_code;
 pub mod ast;
 pub mod attach;
 pub mod build;
