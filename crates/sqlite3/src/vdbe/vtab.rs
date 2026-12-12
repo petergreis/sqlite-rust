@@ -184,9 +184,11 @@ impl Vdbe {
     }
 
     /// Closes the virtual-table cursor in slot `k`.
-    pub(crate) fn close_vcursor(&mut self, k: usize) {
+    pub(crate) fn close_vcursor(&mut self, k: usize, db: &mut Connection) {
         if let Some(s) = self.vcursors.get_mut(k) {
-            *s = None;
+            if let Some(mut c) = s.take() {
+                c.cur.close(db);
+            }
         }
     }
 

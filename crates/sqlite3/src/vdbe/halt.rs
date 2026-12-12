@@ -30,7 +30,7 @@ impl Vdbe {
             return;
         };
         if let CurKind::Vtab(k) = c.kind {
-            self.close_vcursor(k);
+            self.close_vcursor(k, db);
             return;
         }
         if let CurKind::Sorter(k) = c.kind {

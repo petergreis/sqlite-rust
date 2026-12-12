@@ -39,6 +39,7 @@ pub mod btree;
 pub mod connection;
 pub mod dbconfig;
 pub mod error;
+pub mod ext;
 pub mod hash;
 pub mod hooks;
 pub mod log;

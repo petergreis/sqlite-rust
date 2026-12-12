@@ -247,10 +247,27 @@ impl Connection {
         imp: FuncImpl,
         window: bool,
     ) -> Result<(), ErrorCode> {
+        if matches!(imp, FuncImpl::Connection(_)) {
+            return Err(self.api_exit(ErrorCode::MISUSE));
+        }
         let rc = self.create_func(name, n_arg, flags, imp, window);
         match rc {
             Ok(()) => Ok(()),
             Err(rc) => Err(self.api_exit(rc)),
+        }
+    }
+
+    /// A function of the library's own extensions that needs the
+    /// connection ([`FuncImpl::Connection`]).
+    pub fn create_connection_function(
+        &mut self,
+        name: &str,
+        n_arg: i32,
+        imp: FuncImpl,
+    ) -> ErrorCode {
+        match self.create_func(name, n_arg, 1, imp, false) {
+            Ok(()) => ErrorCode::OK,
+            Err(rc) => self.api_exit(rc),
         }
     }
 
@@ -267,7 +284,6 @@ impl Connection {
         if (window && !matches!(imp, FuncImpl::Aggregate(_)))
             || !(-1..=MAX_FUNCTION_ARG).contains(&n_arg)
             || name.len() > 255
-            || matches!(imp, FuncImpl::Connection(_))
         {
             return Err(ErrorCode::MISUSE);
         }

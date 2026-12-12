@@ -1,0 +1,38 @@
+CREATE VIRTUAL TABLE t1 USING rtree(id, x0, x1, y0, y1)
+INSERT INTO t1 VALUES(1, 0, 10, 0, 10)
+INSERT INTO t1 VALUES(2, 5, 15, 5, 15)
+INSERT INTO t1 VALUES(3, 20, 30, 20, 30)
+SELECT * FROM t1
+SELECT id FROM t1 WHERE x0 > 4
+SELECT id FROM t1 WHERE x1 < 12 AND y0 >= 0
+SELECT * FROM t1 WHERE id = 2
+SELECT name, sql FROM sqlite_master ORDER BY name
+SELECT rtreenode(2, data) FROM t1_node
+SELECT rtreedepth(data) FROM t1_node WHERE nodeno=1
+SELECT rtreecheck('t1')
+UPDATE t1 SET x0 = 1 WHERE id = 1
+SELECT * FROM t1
+DELETE FROM t1 WHERE id = 2
+SELECT * FROM t1
+INSERT INTO t1 VALUES(3, 1, 2, 3, 4)
+INSERT INTO t1 VALUES(4, 5, 2, 3, 4)
+INSERT OR REPLACE INTO t1 VALUES(3, 1, 2, 3, 4)
+SELECT * FROM t1
+INSERT INTO t1(x0,x1,y0,y1) VALUES(1,2,3,4)
+SELECT * FROM t1
+CREATE VIRTUAL TABLE t2 USING rtree_i32(id, a, b, +aux1, +aux2)
+INSERT INTO t2 VALUES(1, 1.5, 7.9, 'hello', 42)
+SELECT * FROM t2
+UPDATE t2 SET aux1 = 'bye' WHERE id = 1
+SELECT * FROM t2
+SELECT aux2 FROM t2 WHERE a >= 1
+CREATE VIRTUAL TABLE t3 USING rtree(id)
+CREATE VIRTUAL TABLE t3 USING rtree(id, a)
+CREATE VIRTUAL TABLE t3 USING rtree(id, a, b, c)
+CREATE VIRTUAL TABLE t3 USING rtree(id, a, b, +c, d, e)
+ALTER TABLE t1 RENAME TO t9
+SELECT name FROM sqlite_master ORDER BY name
+SELECT * FROM t9
+PRAGMA integrity_check
+DROP TABLE t9
+SELECT name FROM sqlite_master ORDER BY name

@@ -1594,10 +1594,41 @@ transaction that failed in a function (an INSERT of several rows, one
 of them `json('bad')`) kept the rows it had written.  Fixed in
 `sql/prepare.rs`.
 
-#### 8c and later
+#### 8c: R-Tree ✅ (Geopoly next)
 
-* R-Tree and Geopoly: `ext/rtree/rtree.c`, `geopoly.c` (about 6,900 lines,
-  27 test files).
+C compiles the R*Tree in with `SQLITE_ENABLE_RTREE`; the goldens' build
+does not, so here it is opt-in too: `sqlite3::ext::rtree::init(&mut db)`
+(`sqlite3RtreeInit`) registers `rtree`, `rtree_i32`, `rtreenode()`,
+`rtreedepth()` and `rtreecheck()`.
+
+| C | Rust | Status | Notes |
+|---|---|---|---|
+| `ext/rtree/rtree.c` | `src/ext/rtree.rs` | ✅ | All of it: nodes and cells, the node cache, the priority queue of search points with C's five cached nodes, `xBestIndex`/`xFilter` with the same `idxStr`, `ChooseLeaf`, `AdjustTree`, the R*-tree split (`splitNodeStartree`), delete with reinsertion, auxiliary columns, the transaction, savepoint, rename, shadow-name and integrity methods, and `rtreecheck()`.  The table's state (`Rtree`) is shared by the table and its cursors (`Arc<Mutex<Rtree>>`); its nodes live in an arena, so a parent link or a cursor's cached node is an index, with C's reference counts. |
+| `sqlite3rtree.h` (`sqlite3_rtree_geometry_callback`, `sqlite3_rtree_query_callback`) | `Connection::rtree_geometry_callback`, `rtree_query_callback` | ✅ | The callbacks are closures over an `RtreeQueryInfo` (C's `sqlite3_rtree_query_info`); `user` is C's `pUser`, dropped where C calls `xDelUser`.  The SQL function hands the MATCH argument over as a pointer value of type `RtreeMatchArg`. |
+
+Two places where C runs SQL on the table from inside one of its own
+methods would meet the table already busy (the port's `SQLITE_LOCKED`):
+`rtreeConstraintError` reads the column names from the schema instead of
+preparing `SELECT *`, and `xIntegrity` gives `rtreeCheckTable` the number
+of dimensions and the coordinate type, which C reads from the table.  The
+results are the same.
+
+To support it: `Connection::blob_open` (the lookup half of
+`sqlite3_blob_open`, for the node blobs), `VTabCursor::close` (C's
+`xClose`, which may finalize statements), and
+`Connection::create_connection_function` (a library function, such as
+`rtreecheck()`, that runs SQL).
+
+Tested by `tests/api_rtree.rs` against `tools/golden/api_rtree.c` (built
+with `SQLITE_ENABLE_RTREE`): three SQL scripts in `tests/data/rtree` that
+compare the node blobs byte for byte after thousands of inserts, splits,
+deletes and reinserts, in 1 to 5 dimensions, with real and integer
+coordinates, auxiliary columns, errors and corruption checks; then a
+geometry callback and a scoring query callback.
+
+#### Later
+
+* Geopoly: `ext/rtree/geopoly.c` (about 1,800 lines).
 * FTS5: `ext/fts5/*` (about 29,000 lines, about 149 test files).  Its
   grammar `fts5parse.y` goes through Lemon the same way as `parse.y`.
 

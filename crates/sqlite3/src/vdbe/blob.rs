@@ -340,3 +340,97 @@ impl Blob {
         db.api_exit(rc)
     }
 }
+
+impl Connection {
+    /// `sqlite3_blob_open`: open the value of column `column` in row `row`
+    /// of table `table` (of database `z_db`, or found as an SQL name would
+    /// be), for reading or also for `write`.
+    pub fn blob_open(
+        &mut self,
+        z_db: Option<&str>,
+        table: &str,
+        column: &str,
+        row: i64,
+        write: bool,
+    ) -> Result<Blob, ErrorCode> {
+        Blob::open(self, row, write, |db| {
+            use crate::sql::parse::Parse;
+            let mut p = Parse::new(db, b"");
+            let found = crate::sql::build::locate_table(
+                &mut p,
+                0,
+                table.as_bytes(),
+                z_db.map(str::as_bytes),
+            );
+            let tab = found.and_then(|(i, n)| p.db.located_table(i, &n).cloned());
+            let msg = |p: &mut Parse, m: String| {
+                p.error_msg(m);
+            };
+            let tab = match tab {
+                Some(t) if t.is_virtual() => {
+                    msg(&mut p, format!("cannot open virtual table: {table}"));
+                    None
+                }
+                Some(t) if !t.has_rowid() => {
+                    msg(&mut p, format!("cannot open table without rowid: {table}"));
+                    None
+                }
+                Some(t) if t.tab_flags & crate::sql::schema::tf::HAS_GENERATED != 0 => {
+                    msg(
+                        &mut p,
+                        format!("cannot open table with generated columns: {table}"),
+                    );
+                    None
+                }
+                Some(t) if t.is_view() => {
+                    msg(&mut p, format!("cannot open view: {table}"));
+                    None
+                }
+                t => t,
+            };
+            let tab = match tab {
+                Some(t) if !(t.i_db == 1 && crate::sql::build::open_temp_database(&mut p)) => t,
+                _ => {
+                    let m = p
+                        .z_err_msg
+                        .take()
+                        .map(|m| String::from_utf8_lossy(&m).into_owned());
+                    return Err(m);
+                }
+            };
+            drop(p);
+            let Some(i_col) = tab.column_index(column.as_bytes()) else {
+                return Err(Some(format!("no such column: \"{column}\"")));
+            };
+            if write {
+                let mut fault = None;
+                if db.flags & crate::connection::flags::FOREIGN_KEYS != 0
+                    && tab
+                        .fkeys()
+                        .iter()
+                        .any(|fk| fk.cols.iter().any(|c| c.0 == i_col as i32))
+                {
+                    fault = Some("foreign key");
+                }
+                for x in &tab.indexes {
+                    if x.ai_column[..usize::from(x.n_key_col)]
+                        .iter()
+                        .any(|&c| c == i_col as i16 || c == crate::sql::schema::XN_EXPR)
+                    {
+                        fault = Some("indexed");
+                    }
+                }
+                if let Some(f) = fault {
+                    return Err(Some(format!("cannot open {f} column for writing")));
+                }
+            }
+            Ok(BlobTable {
+                i_db: tab.i_db,
+                root: tab.tnum,
+                n_col: tab.cols.len() as u16,
+                i_col: i_col as u16,
+                name: String::from_utf8_lossy(&tab.name).into_owned(),
+            })
+        })
+    }
+}

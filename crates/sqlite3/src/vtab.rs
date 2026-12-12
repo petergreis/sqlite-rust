@@ -301,6 +301,11 @@ pub trait VTabCursor: Send {
 
     /// `xRowid`
     fn rowid(&mut self, db: &mut Connection) -> VtabResult<i64>;
+
+    /// `xClose`, with the connection (the object is dropped afterwards).
+    fn close(&mut self, db: &mut Connection) {
+        let _ = db;
+    }
 }
 
 /// `sqlite3_index_constraint`
