@@ -15,6 +15,7 @@ pub mod ast;
 pub mod attach;
 pub mod build;
 pub mod builtins;
+pub mod callback;
 pub mod codegen;
 pub mod date;
 pub mod delete;

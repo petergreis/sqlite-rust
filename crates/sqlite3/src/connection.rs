@@ -371,6 +371,10 @@ pub struct Connection {
     /// `aFunc`: the functions the application defined on the connection
     /// (`sqlite3_create_function` and `sqlite3_overload_function`).
     pub funcs: Vec<UserFunc>,
+    /// `aCollSeq`: the collating sequences, by name.
+    pub colls: crate::hash::Hash<crate::sql::callback::CollEntry>,
+    /// `xCollNeeded`
+    pub coll_needed: Option<crate::sql::callback::CollNeeded>,
     /// `openFlags`: the `SQLITE_OPEN_*` flags the connection was opened
     /// with (ATTACH opens its databases with them).
     pub open_flags: u32,
@@ -425,7 +429,7 @@ impl Connection {
     /// A connection whose database uses `enc`, with no databases opened
     /// (an empty "main" and "temp").
     pub fn new(enc: Encoding) -> Connection {
-        Connection {
+        let mut db = Connection {
             vfs: crate::os::vfs_find(None).expect("the default VFS"),
             dbs: vec![Db::new("main", None), Db::new("temp", None)],
             auto_commit: true,
@@ -477,8 +481,12 @@ impl Connection {
             preparer: None,
             schemas_read_by_statement: false,
             funcs: Vec::new(),
+            colls: crate::hash::Hash::new(),
+            coll_needed: None,
             open_flags: 0x06,
-        }
+        };
+        crate::sql::callback::register_builtin_collations(&mut db);
+        db
     }
 
     /// `db->aLimit[i]`

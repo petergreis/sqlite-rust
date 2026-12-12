@@ -724,12 +724,8 @@ pub fn reindex(p: &mut Parse, n1: Option<&Token>, n2: Option<&Token>) {
             is_expr_idx = true;
             b_match = true;
         }
-        // (sqlite3FindCollSeq: the built-in collations until callback.c.)
-        if z_db.is_none()
-            && [&b"BINARY"[..], b"NOCASE", b"RTRIM"]
-                .iter()
-                .any(|c| str_icmp(c, &z) == 0)
-        {
+        // (sqlite3FindCollSeq: any entry, even one with no function.)
+        if z_db.is_none() && p.db.colls.find(&z).is_some() {
             z_coll = Some(z.clone());
             b_match = true;
         }
@@ -1235,19 +1231,27 @@ pub fn add_check_constraint(p: &mut Parse, e: PExpr, start: usize, end: usize) {
 }
 
 /// `sqlite3LocateCollSeq`: whether collation `name` is known (while a
-/// schema is read, any name is accepted).
+/// schema is read, any name is accepted, and noted).
 pub fn locate_coll_seq(p: &mut Parse, name: &[u8]) -> bool {
     if p.init_busy() {
+        p.db.declare_coll_seq(name);
         return true;
     }
-    if [&b"BINARY"[..], b"NOCASE", b"RTRIM"]
-        .iter()
-        .any(|c| str_icmp(c, name) == 0)
-    {
-        return true;
+    get_coll_seq(p, name).is_some()
+}
+
+/// `sqlite3GetCollSeq`: the collation `name` in the database's encoding,
+/// or an error (`SQLITE_ERROR_MISSING_COLLSEQ`).
+pub fn get_coll_seq(
+    p: &mut Parse,
+    name: &[u8],
+) -> Option<std::sync::Arc<crate::vdbe::mem::CollSeq>> {
+    let enc = p.db.enc;
+    let c = p.db.get_coll_seq(enc, name);
+    if c.is_none() {
+        super::exprinfo::no_such_collation(p, name);
     }
-    p.error_msg(format!("no such collation sequence: {}", bstr(name)));
-    false
+    c
 }
 
 /// `sqlite3AddCollateType`

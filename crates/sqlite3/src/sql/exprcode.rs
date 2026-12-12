@@ -1072,7 +1072,10 @@ fn code_function(p: &mut Parse, e: &mut Expr, target: i32) -> i32 {
         r1 = 0;
     }
     if flags & funcflag::NEEDCOLL != 0 {
-        let c = coll.unwrap_or_else(|| coll_seq(b"BINARY", p.db.enc));
+        let c = coll.unwrap_or_else(|| {
+            let e = p.db.enc;
+            coll_seq(p.db, b"BINARY", e)
+        });
         p.vdbe().add_op4(op::COLL_SEQ, 0, 0, 0, P4::CollSeq(c));
     }
     p.vdbe().add_function_call(

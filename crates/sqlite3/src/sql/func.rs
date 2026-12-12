@@ -1613,15 +1613,18 @@ pub fn overload_function(db: &mut crate::connection::Connection, name: &str, n_a
     if super::expr::find_function(db, name.as_bytes(), i32::from(n_arg), 1).is_some() {
         return;
     }
-    db.funcs.push(crate::connection::UserFunc {
-        def: Arc::new(crate::vdbe::program::FuncDef {
-            name: name.to_ascii_lowercase(),
-            n_arg,
-            func_flags: 1 | super::expr::func::UNSAFE,
-            imp: invalid_function(name.to_string()),
-        }),
-        has_value: false,
-    });
+    db.funcs.insert(
+        0,
+        crate::connection::UserFunc {
+            def: Arc::new(crate::vdbe::program::FuncDef {
+                name: name.to_ascii_lowercase(),
+                n_arg,
+                func_flags: 1 | super::expr::func::UNSAFE,
+                imp: invalid_function(name.to_string()),
+            }),
+            has_value: false,
+        },
+    );
 }
 
 // ---------------------------------------------------------------------

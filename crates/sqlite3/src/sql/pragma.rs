@@ -1038,14 +1038,9 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
         }
         typ::TABLE_LIST => table_list(p, z_db.as_deref(), zr),
         typ::COLLATION_LIST => {
-            // (The connection's collations: the built-in three until
-            // sqlite3_create_collation, in the order C's hash gives them.)
             p.n_mem = 2;
-            for (i, n) in [&b"RTRIM"[..], b"NOCASE", b"BINARY"]
-                .into_iter()
-                .enumerate()
-            {
-                multi_load(p, 1, vec![Ml::I(i as i32), Ml::S(Some(n.to_vec()))], false);
+            for (i, n) in p.db.collation_names().into_iter().enumerate() {
+                multi_load(p, 1, vec![Ml::I(i as i32), Ml::S(Some(n))], false);
             }
         }
         typ::FUNCTION_LIST => function_list(p),

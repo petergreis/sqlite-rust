@@ -309,7 +309,10 @@ fn analyze_one_table(
             }
             let mut goto_chng = Vec::with_capacity(n_col_test as usize);
             for i in 0..n_col_test {
-                let coll = super::codegen::coll_seq(&ix.coll[i as usize], p.db.enc);
+                let coll = {
+                    let e = p.db.enc;
+                    super::codegen::coll_seq(p.db, &ix.coll[i as usize], e)
+                };
                 let v = p.vdbe();
                 v.add_op2(op::INTEGER, i, reg_chng);
                 v.add_op3(op::COLUMN, i_idx_cur, i, reg_temp);

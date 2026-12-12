@@ -1404,7 +1404,7 @@ fn merge_key_info(p: &mut Parse, s: &mut Select, n_extra: usize) -> crate::vdbe:
         } else {
             let enc = p.db.enc;
             let cc = multi_select_coll(p, s, col.wrapping_sub(1))
-                .unwrap_or_else(|| super::codegen::coll_seq(b"BINARY", enc));
+                .unwrap_or_else(|| super::codegen::coll_seq(p.db, b"BINARY", enc));
             let name = cc.name.clone();
             let ob = s.order_by.as_deref_mut().expect("an ORDER BY");
             let t = ob.a[i].expr.take().expect("a term");
@@ -2038,7 +2038,7 @@ fn update_accumulator(p: &mut Parse, reg_acc: i32, ai: usize, e_distinct_type: u
                     }
                 }
                 let enc = p.db.enc;
-                let coll = coll.unwrap_or_else(|| super::codegen::coll_seq(b"BINARY", enc));
+                let coll = coll.unwrap_or_else(|| super::codegen::coll_seq(p.db, b"BINARY", enc));
                 if reg_hit == 0 && p.agg_infos[ai].n_accumulator != 0 {
                     p.n_mem += 1;
                     reg_hit = p.n_mem;
@@ -4203,7 +4203,7 @@ fn generate_with_recursive_query(p: &mut Parse, s: &mut Select, dest: &mut Selec
         let enc = p.db.enc;
         for i in 0..n_col as usize {
             let c = multi_select_coll(p, s, i)
-                .unwrap_or_else(|| super::codegen::coll_seq(b"BINARY", enc));
+                .unwrap_or_else(|| super::codegen::coll_seq(p.db, b"BINARY", enc));
             k.coll[i] = Some(c);
         }
         p.vdbe().add_op4(

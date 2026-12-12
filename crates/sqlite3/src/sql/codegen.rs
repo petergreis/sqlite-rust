@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
 use crate::utf::Encoding;
-use crate::util::strings::str_icmp;
 use crate::vdbe::mem::CollSeq;
 use crate::vdbe::opcodes::op;
 use crate::vdbe::program::{FuncDef, Vdbe, P4};
@@ -316,29 +315,29 @@ pub fn find_func_def(
     Some((d, m))
 }
 
-/// The collation `name` (BINARY, NOCASE or RTRIM) as an instruction
-/// carries it: BINARY in the database's encoding, the others in UTF-8 (C's
-/// `synthCollSeq` copies the UTF-8 one).
-pub fn coll_seq(name: &[u8], enc: Encoding) -> Arc<CollSeq> {
-    if str_icmp(name, b"NOCASE") == 0 {
-        Arc::new(CollSeq::nocase())
-    } else if str_icmp(name, b"RTRIM") == 0 {
-        Arc::new(CollSeq::rtrim())
-    } else {
-        Arc::new(CollSeq::binary(enc))
-    }
+/// The collation `name` for text in `enc`, as an instruction carries it
+/// (`sqlite3GetCollSeq`; BINARY if there is none, which the caller has
+/// already reported).
+pub fn coll_seq(
+    db: &mut crate::connection::Connection,
+    name: &[u8],
+    enc: Encoding,
+) -> Arc<CollSeq> {
+    db.get_coll_seq(enc, name)
+        .or_else(|| db.get_coll_seq(enc, b"BINARY"))
+        .unwrap_or_else(|| Arc::new(CollSeq::binary(enc)))
 }
 
 /// `sqlite3ExprCollSeq` as a collation object.
 pub fn expr_coll(p: &mut Parse, e: &Expr) -> Option<Arc<CollSeq>> {
     let enc = p.db.enc;
-    super::exprinfo::expr_coll_seq(p, e).map(|n| coll_seq(&n, enc))
+    super::exprinfo::expr_coll_seq(p, e).map(|n| coll_seq(p.db, &n, enc))
 }
 
 /// `sqlite3ExprNNCollSeq`: as [`expr_coll`], BINARY when there is none.
 pub fn expr_nn_coll(p: &mut Parse, e: &Expr) -> Arc<CollSeq> {
     let enc = p.db.enc;
-    expr_coll(p, e).unwrap_or_else(|| coll_seq(b"BINARY", enc))
+    expr_coll(p, e).unwrap_or_else(|| coll_seq(p.db, b"BINARY", enc))
 }
 
 /// `sqlite3KeyInfoAlloc`
@@ -386,15 +385,31 @@ impl Parse<'_> {
         } else {
             key_info_alloc(self, n_col, 0)
         };
-        let enc = self.db.enc;
         for i in 0..n_col {
             let dflt = idx.coll_dflt.get(i).copied().unwrap_or(true);
             k.coll[i] = if dflt {
                 None
             } else {
-                Some(coll_seq(&idx.coll[i], enc))
+                super::build::get_coll_seq(self, &idx.coll[i])
             };
             k.sort_flags[i] = idx.sort_order[i];
+        }
+        if self.n_err > 0 {
+            // Deactivate the index (if it is in a schema: not while CREATE
+            // INDEX builds it): only a schema reload brings it back.
+            let mut hit = false;
+            for d in &mut self.db.dbs {
+                if let Some(x) = d.schema.find_index_mut(&idx.name) {
+                    if x.tnum == idx.tnum && !x.b_no_query {
+                        x.b_no_query = true;
+                        hit = true;
+                    }
+                }
+            }
+            if hit && !idx.b_no_query {
+                self.rc = crate::error::ErrorCode::ERROR_RETRY;
+            }
+            return None;
         }
         Some(k)
     }

@@ -1042,7 +1042,10 @@ pub fn generate_constraint_checks(p: &mut Parse, tab: &Table, c: &ConstraintChec
                     let mut opc = op::NE;
                     let reg_cmp = if idx.is_primary_key() { reg_idx } else { reg_r };
                     for i in 0..usize::from(k.n_key_col) {
-                        let coll = super::codegen::coll_seq(&k.coll[i], p.db.enc);
+                        let coll = {
+                            let e = p.db.enc;
+                            super::codegen::coll_seq(p.db, &k.coll[i], e)
+                        };
                         if i == usize::from(k.n_key_col) - 1 {
                             addr_jump = addr_unique_ok;
                             opc = op::EQ;

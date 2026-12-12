@@ -163,14 +163,6 @@ pub fn expr_data_type(db: &Connection, e: Option<&Expr>) -> i32 {
     0
 }
 
-/// Whether collation `name` exists (BINARY, NOCASE and RTRIM until
-/// `sqlite3_create_collation` comes with Phase 7).
-pub fn coll_exists(name: &[u8]) -> bool {
-    [&b"BINARY"[..], b"NOCASE", b"RTRIM"]
-        .iter()
-        .any(|c| str_icmp(c, name) == 0)
-}
-
 /// `SQLITE_ERROR_MISSING_COLLSEQ`
 pub const ERROR_MISSING_COLLSEQ: crate::error::ErrorCode = crate::error::ErrorCode(1 | (1 << 8));
 
@@ -209,13 +201,10 @@ pub fn expr_coll_seq(p: &mut Parse, e: &Expr) -> Option<Vec<u8>> {
                 // (sqlite3FindCollSeq of a NULL name: the default, BINARY.)
                 coll = Some(c.flatten().unwrap_or_else(|| b"BINARY".to_vec()));
                 if let Some(z) = &coll {
-                    if !coll_exists(z) {
-                        // (An entry made while a schema was read has no
-                        // comparison function: sqlite3CheckCollSeq fails.)
-                        let z = z.clone();
-                        no_such_collation(p, &z);
-                        return None;
-                    }
+                    // (An entry made while a schema was read has no
+                    // comparison function: sqlite3CheckCollSeq fails.)
+                    let z = z.clone();
+                    super::build::get_coll_seq(p, &z)?;
                 }
             }
             break;
@@ -230,10 +219,7 @@ pub fn expr_coll_seq(p: &mut Parse, e: &Expr) -> Option<Vec<u8>> {
         }
         if op == tk::COLLATE {
             let z = x.token.clone().unwrap_or_default();
-            if !coll_exists(&z) {
-                no_such_collation(p, &z);
-                return None;
-            }
+            super::build::get_coll_seq(p, &z)?;
             coll = Some(z);
             break;
         }
