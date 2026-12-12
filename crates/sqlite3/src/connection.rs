@@ -172,6 +172,8 @@ pub const DBFLAG_SCHEMA_CHANGE: u32 = 0x0001;
 pub const DBFLAG_PREFER_BUILTIN: u32 = 0x0002;
 /// `DBFLAG_Vacuum`: a VACUUM is running.
 pub const DBFLAG_VACUUM: u32 = 0x0004;
+/// `DBFLAG_VacuumInto`: the VACUUM is a VACUUM INTO.
+pub const DBFLAG_VACUUM_INTO: u32 = 0x0008;
 /// `DBFLAG_SchemaKnownOk`: the schema is known to be valid.
 pub const DBFLAG_SCHEMA_KNOWN_OK: u32 = 0x0010;
 /// `DBFLAG_InternalFunc`: internal functions may be called.

@@ -2693,6 +2693,55 @@ impl Vdbe {
                                 self.counters[STMTSTATUS_FILTER_MISS].wrapping_add(1);
                         }
                     }
+                    op::VACUUM => {
+                        let mut out = if p2 != 0 {
+                            Some(self.mem[p2 as usize].clone())
+                        } else {
+                            None
+                        };
+                        if let Err((rc, msg)) =
+                            crate::sql::vacuum::run_vacuum(db, p1 as usize, out.as_mut())
+                        {
+                            self.set_error(msg);
+                            break 'run Abort::Error(rc);
+                        }
+                    }
+                    op::CHECKPOINT => {
+                        // sqlite3Checkpoint: database P1, or all (SQLITE_MAX_DB).
+                        let mut res = [0i64, -1, -1];
+                        let mut rc = Ok(());
+                        let mut busy = false;
+                        let mut first = true;
+                        for i in 0..db.dbs.len() {
+                            if i as i32 != p1 && p1 != 12 {
+                                continue;
+                            }
+                            db.sync_btree_config(i);
+                            if let Some(bt) = db.dbs[i].bt.as_mut() {
+                                let (r, n_log, n_ckpt) = bt.checkpoint(p2);
+                                if first {
+                                    res[1] = i64::from(n_log);
+                                    res[2] = i64::from(n_ckpt);
+                                }
+                                match r {
+                                    Err(ErrorCode::BUSY) => busy = true,
+                                    Err(e) => {
+                                        rc = Err(e);
+                                        break;
+                                    }
+                                    Ok(()) => {}
+                                }
+                            }
+                            first = false;
+                        }
+                        tri!('run, rc);
+                        if busy {
+                            res[0] = 1;
+                        }
+                        for (k, v) in res.iter().enumerate() {
+                            self.mem[p3 as usize + k].set_int(*v);
+                        }
+                    }
                     op::JOURNAL_MODE => {
                         use crate::pager::journal_mode as jm;
                         let auto_commit = db.auto_commit;

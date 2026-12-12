@@ -131,7 +131,7 @@ Totals at the end of Phase 2: 136 test functions, all passing.
 | `pcache.c`, `pcache1.c`, `pcache.h` | 936 + 1287 | `pcache.rs` | ✅ | One `PageCache<E>`: pages live in an arena and are reached through `PageId` handles; `E` is the per-page extra data (the b-tree's `MemPage`).  Same LRU replacement, `n90pct`/`mxPinned` limits, bulk first allocation, dirty-list order, spill choice and `cache_size`/`spill_size` arithmetic as the default C configuration.  C's `xStress` callback is split into `stress_candidate()` + `fetch_after_stress()` so the pager spills without a callback into its own owner. |
 | `pager.c`, `pager.h` | 7910 + 267 | `pager.rs` | ✅ | All states and journal modes (DELETE, PERSIST, TRUNCATE, MEMORY, OFF, WAL), exclusive locking mode, journal headers/records/checksums byte for byte, sync order, hot-journal detection and rollback, super-journal records and deletion, savepoints with sub-journals, large-sector writes, cache spill, truncation, `movepage`, the change counter. |
 | `wal.c`, `wal.h` | 4789 + 164 | `wal.rs` | ✅ | WAL file format and checksums, the wal-index (headers, checkpoint info, read marks, hash tables) laid out exactly as C in the shared `-shm` mapping, recovery, the read/write/checkpoint lock protocol, all four checkpoint modes, WAL restart and size limit, heap-memory mode, the read-only "unreliable shm" mode. |
-| `backup.c` | 796 | | ⬜ | Needs the b-tree; moves to Phase 7 (online backup API).  The pager's backup hooks come with it. |
+| `backup.c` | 796 | `btree/backup.rs` | 🟡 | The page copying (`backup_step`, `sqlite3BtreeCopyFile`) for VACUUM; the `sqlite3_backup_*` API and the pager's backup hooks come later in Phase 7. |
 
 How this phase is checked:
 
@@ -1086,13 +1086,13 @@ Checks for step 8:
   could not be yet: `bAscKeyBug` is only set on indexes C fills again
   with REINDEX (caught after 8d), and `DBFLAG_PreferBuiltin` only matters
   once applications can define functions (Phase 7).
-* Phase 7 steps 1 to 3: 16,168 statements run with the same results as
-  C (`golden_exec`; 500 of them from `exec_extra.sql`: every function of
-  `func.c`, and the 434 `datetest` cases of `date.test` and `date3.test`),
-  5,991 skipped after something not supported yet: CREATE VIRTUAL TABLE
-  (58 scripts), VACUUM (9), `OP_Checkpoint` (7), ALTER TABLE's
-  functions, and JSON.  The code test still matches all 21,233
-  statements.
+* Phase 7 steps 1 to 3: 16,800 statements run with the same results as
+  C (`golden_exec`; about 580 of them from `exec_extra.sql`: every
+  function of `func.c`, the 434 `datetest` cases of `date.test` and
+  `date3.test`, and VACUUM in its forms), 5,439 skipped after something
+  not supported yet: CREATE VIRTUAL TABLE (58 scripts), ALTER TABLE's
+  functions, a few PRAGMAs, and JSON.  The code test still matches all
+  21,233 statements.
 * After 8h: 21,233 statements compared (17,029 programs, 4,204
   errors), all matching: the corpus's ALTER TABLE statements (182 of 184;
   two check with `pragma_quick_check`) and 145 more statements in
@@ -1374,12 +1374,21 @@ Steps:
    `exec_golden.c` fixes "now" with a VFS whose `xCurrentTimeInt64`
    returns 2026-01-15 12:34:56.789, and both make local time UTC, so the
    results do not depend on when or where the tests run.
-   `tools/golden/exec_extra.sql` adds statements the scripts lack.
+   `tools/golden/exec_extra.sql` adds statements the scripts lack (a
+   `-- # NAME` line in it starts a script of its own, with a new
+   database); `tools/golden/exec_regen.sh` rebuilds the data.
+   Then `OP_Checkpoint` (`sqlite3Checkpoint`) and VACUUM:
+   `sqlite3RunVacuum` (`sql/vacuum.rs`, VACUUM INTO included) and the
+   page copying of `backup.c` that `sqlite3BtreeCopyFile` uses
+   (`btree/backup.rs`, `backup_step`, written to serve
+   `sqlite3_backup_step` too).  The b-trees are told again how many
+   statements are reading just before the copy: the schema copy ran
+   nested statements, and a stale "others are reading" kept page 1 of
+   the vacuumed database pinned, so its new page size did not take.
 4. The rest of `main.c`: URIs, `sqlite3_db_config`, limits, busy handler,
    hooks (commit, rollback, update, preupdate, WAL, trace, progress,
-   authorizer), `sqlite3_table_column_metadata`, `OP_JournalMode`,
-   `OP_Checkpoint`, `OP_Vacuum` (`sqlite3RunVacuum`), backup, memdb,
-   serialize.
+   authorizer), `sqlite3_table_column_metadata`, the backup API (on
+   `btree::backup_step`), memdb, serialize.
 
 ### Phase 8: extensions
 

@@ -411,7 +411,7 @@ fn detach_func(
 /// `detachTempTriggers`, `sqlite3BtreeClose` and
 /// `sqlite3CollapseDatabaseArray`: remove database `i`, renumbering the
 /// databases after it (their schema objects record their database).
-fn collapse_database(db: &mut crate::connection::Connection, i: usize) {
+pub(crate) fn collapse_database(db: &mut crate::connection::Connection, i: usize) {
     if let Some(bt) = db.dbs[i].bt.take() {
         let _ = bt.close();
     }

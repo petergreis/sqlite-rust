@@ -1500,7 +1500,9 @@ fn xfer_optimization(
                 p.vdbe().jump_here(addr2);
             }
             autoinc_step(p, reg_autoinc, reg_rowid);
-        } else if dest.indexes.is_empty() {
+        } else if dest.indexes.is_empty()
+            && p.db.m_db_flags & crate::connection::DBFLAG_VACUUM_INTO == 0
+        {
             addr1 = p.vdbe().add_op2(op::NEW_ROWID, i_dest, reg_rowid);
         } else {
             addr1 = p.vdbe().add_op2(op::ROWID, i_src, reg_rowid);
