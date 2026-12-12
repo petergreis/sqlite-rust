@@ -1,6 +1,7 @@
 /* Reference output for crates/sqlite3/tests/api_rtree.rs: build with the
-** amalgamation and R-Tree
-**   gcc -DSQLITE_ENABLE_RTREE -I<amal> api_rtree.c <amal>/sqlite3.c -lm
+** amalgamation, R-Tree and Geopoly
+**   gcc -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_GEOPOLY -I<amal> api_rtree.c \
+**       <amal>/sqlite3.c -lm
 ** and run from crates/sqlite3/tests/data/rtree; its output is
 ** tests/data/api_rtree.expected.
 **
@@ -66,6 +67,7 @@ int main(void){
   script("basic.sql");
   script("split.sql");
   script("types.sql");
+  script("geopoly.sql");
   printf("## callbacks\n");
   sqlite3*db;sqlite3_open(":memory:",&db);
   printf("geom %d\n",sqlite3_rtree_geometry_callback(db,"circle",circleGeom,0));

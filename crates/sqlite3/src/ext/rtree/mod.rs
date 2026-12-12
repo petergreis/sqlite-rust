@@ -24,6 +24,8 @@ use crate::vdbe::exec::Step;
 use crate::vdbe::func::{FuncContext, FuncImpl};
 use crate::vdbe::mem::datatype;
 use crate::vdbe::Mem;
+pub mod geopoly;
+
 use crate::vtab::{
     constraint_op, scan_flag, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
 };
@@ -794,6 +796,8 @@ enum Loc {
 /// `RtreeCursor`
 struct Cursor {
     tree: Shared,
+    /// A geopoly table's cursor.
+    geo: bool,
     at_eof: bool,
     b_point: bool,
     b_aux_valid: bool,
@@ -1166,6 +1170,9 @@ impl VTabCursor for Cursor {
         idx_str: Option<&[u8]>,
         args: &mut [Mem],
     ) -> VtabResult<()> {
+        if self.geo {
+            return self.geopoly_filter(db, idx_num, args);
+        }
         let tree = self.tree.clone();
         let mut t = lock(&tree);
         let t = &mut *t;
@@ -1319,6 +1326,9 @@ impl VTabCursor for Cursor {
 
     /// `rtreeColumn`
     fn column(&mut self, db: &mut Connection, ctx: &mut FuncContext<'_>, i: i32) -> VtabResult<()> {
+        if self.geo {
+            return self.geopoly_column(db, ctx, i);
+        }
         let tree = self.tree.clone();
         let mut t = lock(&tree);
         let t = &mut *t;
@@ -2030,6 +2040,8 @@ fn value_up(v: &Mem) -> f32 {
 #[derive(Debug)]
 pub(crate) struct RtreeVtab {
     pub(crate) tree: Shared,
+    /// A geopoly table (`geopolyModule`).
+    pub(crate) geo: bool,
 }
 
 impl RtreeVtab {
@@ -2092,6 +2104,7 @@ impl RtreeVtab {
         lock(&self.tree).n_cursor += 1;
         Box::new(Cursor {
             tree: self.tree.clone(),
+            geo: self.geo,
             at_eof: false,
             b_point: false,
             b_aux_valid: false,
@@ -2197,7 +2210,19 @@ impl RtreeVtab {
 
 impl VTab for RtreeVtab {
     fn best_index(&mut self, p: &mut IndexInfo) -> VtabResult<()> {
+        if self.geo {
+            geopoly::best_index(p);
+            return Ok(());
+        }
         self.best_index_impl(p)
+    }
+
+    fn find_function(&self, n_arg: i32, name: &[u8]) -> Option<(i32, FuncImpl)> {
+        if self.geo {
+            geopoly::find_function(n_arg, name)
+        } else {
+            None
+        }
     }
 
     fn open(&mut self) -> VtabResult<Box<dyn VTabCursor>> {
@@ -2234,6 +2259,9 @@ impl VTab for RtreeVtab {
     }
 
     fn update(&mut self, db: &mut Connection, args: &mut [Mem]) -> VtabResult<i64> {
+        if self.geo {
+            return self.geopoly_update(db, args);
+        }
         self.update_impl(db, args)
     }
 
@@ -2636,7 +2664,7 @@ fn rtree_init(
         return Err(VtabError::error(ERRS[i_err]));
     }
     t.n_bytes_per_cell = 8 + usize::from(t.n_dim2) * 4;
-    finish_init(db, t, &argv[1], &argv[2], is_create)
+    finish_init(db, t, &argv[1], &argv[2], is_create, false)
 }
 
 /// The end of `rtreeInit` (and of `geopolyInit`): the node size and the
@@ -2647,6 +2675,7 @@ pub(crate) fn finish_init(
     z_db: &[u8],
     z_name: &[u8],
     is_create: bool,
+    geo: bool,
 ) -> VtabResult<Box<dyn VTab>> {
     if let Err(e) = get_node_size(db, &mut t, is_create) {
         t.finalize(db);
@@ -2660,6 +2689,7 @@ pub(crate) fn finish_init(
     }
     Ok(Box::new(RtreeVtab {
         tree: Arc::new(Mutex::new(t)),
+        geo,
     }))
 }
 

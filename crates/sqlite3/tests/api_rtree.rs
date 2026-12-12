@@ -1,6 +1,7 @@
-//! The R*Tree extension (`ext/rtree`): the SQL scripts in `data/rtree`,
-//! then a geometry callback and a query callback.  The expected output is
-//! what the C library gives with `tools/golden/api_rtree.c`.
+//! The R*Tree and Geopoly extensions (`ext/rtree`): the SQL scripts in
+//! `data/rtree`, then a geometry callback and a query callback.  The
+//! expected output is what the C library gives with
+//! `tools/golden/api_rtree.c`.
 
 use std::any::Any;
 use std::sync::{Arc, Mutex};
@@ -43,6 +44,7 @@ fn run(db: &mut Connection, out: &Out, sql: &str) {
 fn script(out: &Out, name: &str, text: &str) {
     let mut db = Connection::open_default(":memory:").unwrap();
     assert_eq!(rtree::init(&mut db), ErrorCode::OK);
+    assert_eq!(rtree::geopoly::init(&mut db), ErrorCode::OK);
     push(out, format!("## {name}"));
     for line in text.lines() {
         let l = line.trim_end_matches(';');
@@ -92,6 +94,7 @@ fn rtree() {
     script(&out, "basic.sql", include_str!("data/rtree/basic.sql"));
     script(&out, "split.sql", include_str!("data/rtree/split.sql"));
     script(&out, "types.sql", include_str!("data/rtree/types.sql"));
+    script(&out, "geopoly.sql", include_str!("data/rtree/geopoly.sql"));
 
     push(&out, "## callbacks");
     let mut db = Connection::open_default(":memory:").unwrap();
