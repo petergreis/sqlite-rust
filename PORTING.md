@@ -1712,8 +1712,8 @@ port (`tools/tcltest/README.md`):
 The first recording runs about 244,000 test cases of 1,198 files (all but
 `bigsort.test`); 415 files stop early at a testfixture command the
 harness does not have (`sqlite3_prepare_v2`, `testvfs`, `register_echo_module`,
-`sqlite3_db_config`, ...), which is the next thing to widen.  1,183 logs
-replay to their end.  Fixed on the way:
+`sqlite3_db_config`, ...), which is the next thing to widen.  All 1,198
+logs now replay to their end.  Fixed on the way:
 
 * Resolving a function call in ALTER TABLE's checks of the schema
   (`IN_RENAME_OBJECT`) did not treat a call with `FILTER` or an `ORDER BY`
@@ -1724,6 +1724,31 @@ replay to their end.  Fixed on the way:
   with a bound pattern now look at the values of the statement being
   prepared again (`pReprepare`), and mark the parameter so that binding it
   again prepares the statement again, as C does.
+* Sorting: a PMA was written in one call, which the VFS cut at 128 KiB
+  (`SQLITE_FULL` on big sorts); it is now written in page-sized pieces,
+  as C's `PmaWriter` does.
+* `storage_column_to_table` stopped too early with several generated
+  columns (C's loop bound grows inside the loop).
+* `OP_SeekScan` jumped one instruction too far when the scan gave up.
+* Partial indexes whose `WHERE` has a parameter: the bound value is used
+  (`sqlite3ExprCompare` with a `Parse`) and the statement is marked to be
+  prepared again when the parameter is bound again.
+* An error inside a CTE left the `WITH` stack of the enclosing statement
+  cleared; it is restored.  A view or CTE referenced more than 65,535
+  times is an error, as in C.
+* `sqlite3ExprFunctionUsable` (unsafe functions used from the schema) is
+  also checked when the function is coded, so a generated column using
+  one fails with `trusted_schema=OFF`.
+* A VIRTUAL generated column of a STRICT table was type-checked against
+  the first column instead of its own.
+* `ROLLBACK TO` a savepoint taken before a schema change now resets the
+  schema, as C does.
+* `sqlite3VdbeFindIndexKey`: deleting an index entry that is not found
+  exactly searches near it for an entry that differs only in an indexed
+  expression (and `PRAGMA integrity_check` does so with 2 ULPs of
+  tolerance); with `writable_schema` a missing entry is no longer an
+  error.
+* The `unix-dotfile` VFS (lock directories) was missing.
 
 Ported by hand earlier:
 

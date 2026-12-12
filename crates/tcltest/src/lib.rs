@@ -293,7 +293,12 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                     st.open[h] = true;
                     vec![s("ok"), int(h as i64)]
                 }),
-                Err((rc, msg)) => vec![s("err"), int(i64::from(rc.0)), msg.into_bytes()],
+                Err((rc, msg)) => {
+                    // sqlite3_open_v2 returns the primary code unless the
+                    // flags ask for extended ones (SQLITE_OPEN_EXRESCODE).
+                    let mask = if flags & 0x0200_0000 != 0 { !0 } else { 0xff };
+                    vec![s("err"), int(i64::from(rc.0 & mask)), msg.into_bytes()]
+                }
             }
         }
         b"close" => {
@@ -503,6 +508,10 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             }
             ok_rc(ErrorCode::OK)
         }
+        b"frmdir" => {
+            let _ = std::fs::remove_dir_all(text(&f, 1));
+            ok_rc(ErrorCode::OK)
+        }
         b"fdelete" => {
             let _ = std::fs::remove_file(text(&f, 1));
             ok_rc(ErrorCode::OK)
@@ -526,6 +535,10 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             int(i64::from(
                 std::fs::rename(text(&f, 1), text(&f, 2)).is_err(),
             )),
+        ],
+        b"flink" => vec![
+            s("ok"),
+            int(i64::from(symlink(text(&f, 2), text(&f, 1)).is_err())),
         ],
         b"fmkdir" => vec![
             s("ok"),
@@ -839,4 +852,16 @@ pub fn replay_in_dir(name: &str, log: &[u8]) -> ReplayResult {
     }
     let _ = std::fs::remove_dir_all(&dir);
     r
+}
+
+/// Make symbolic link `link` pointing at `target`.
+#[cfg(unix)]
+fn symlink(target: String, link: String) -> std::io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+/// Make symbolic link `link` pointing at `target` (unsupported here).
+#[cfg(not(unix))]
+fn symlink(_target: String, _link: String) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }

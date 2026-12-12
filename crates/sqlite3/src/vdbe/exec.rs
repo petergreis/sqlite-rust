@@ -1095,8 +1095,9 @@ impl Vdbe {
                                 }
                             } else {
                                 let i_sp = db.n_savepoint - i_newer as i32 - 1;
+                                let mut schema_change = false;
                                 if p1 == SAVEPOINT_ROLLBACK {
-                                    let schema_change = db.m_db_flags & DBFLAG_SCHEMA_CHANGE != 0;
+                                    schema_change = db.m_db_flags & DBFLAG_SCHEMA_CHANGE != 0;
                                     for d in &mut db.dbs {
                                         if let Some(bt) = d.bt.as_mut() {
                                             tri!('run, bt.trip_all_cursors(ErrorCode::ABORT_ROLLBACK, !schema_change));
@@ -1107,6 +1108,11 @@ impl Vdbe {
                                     if let Some(bt) = d.bt.as_mut() {
                                         tri!('run, bt.savepoint(p1, i_sp));
                                     }
+                                }
+                                if schema_change {
+                                    db.expire_prepared_statements(0);
+                                    db.reset_all_schemas();
+                                    db.m_db_flags |= DBFLAG_SCHEMA_CHANGE;
                                 }
                             }
                             if rc != ErrorCode::OK {
@@ -1541,7 +1547,7 @@ impl Vdbe {
                         }
                     }
                     op::SEEK_SCAN => {
-                        let (np1, np3, nf) = {
+                        let (np1, np3, nf, np2) = {
                             let o = &self.ops[pc + 1];
                             (
                                 o.p1,
@@ -1550,6 +1556,7 @@ impl Vdbe {
                                     P4::Int32(n) => n,
                                     _ => 0,
                                 },
+                                o.p2 as usize,
                             )
                         };
                         let c = self.cursors[np1 as usize].as_mut().expect("cursor");
@@ -1563,8 +1570,9 @@ impl Vdbe {
                             loop {
                                 let res = tri!('run, idx_key_compare(bt, bc, &mut r));
                                 if res > 0 && p5 == 0 {
-                                    // seekscan_search_fail
-                                    next = to_p2 + 1;
+                                    // seekscan_search_fail: jump to the
+                                    // OP_SeekGE's P2.
+                                    next = np2;
                                     break;
                                 }
                                 if res >= 0 {
@@ -1579,7 +1587,7 @@ impl Vdbe {
                                 match bt.next(bc) {
                                     Ok(()) => {}
                                     Err(ErrorCode::DONE) => {
-                                        next = to_p2 + 1;
+                                        next = np2;
                                         break;
                                     }
                                     Err(e) => break 'run Abort::Error(e),
@@ -2080,12 +2088,25 @@ impl Vdbe {
                             n as u16,
                             0,
                         );
-                        let res = tri!('run, bt.index_moveto(bc, &mut r));
+                        let mut res = tri!('run, bt.index_moveto(bc, &mut r));
                         if res != 0 {
-                            // (C first retries with sqlite3VdbeFindIndexKey, which
-                            // needs the Index of Phase 6.)
-                            self.set_error("index corruption");
-                            break 'run Abort::Error(ErrorCode::CORRUPT_INDEX);
+                            let mask = match &self.ops[pc].p4 {
+                                P4::Index(ix) => ix.expr_mask,
+                                _ => 0,
+                            };
+                            res = tri!('run, find_index_key(bt, bc, mask, &r, false));
+                            if res != 0 {
+                                if db.flags & (cflags::WRITE_SCHEMA | cflags::DEFENSIVE)
+                                    != cflags::WRITE_SCHEMA
+                                {
+                                    self.set_error("index corruption");
+                                    break 'run Abort::Error(ErrorCode::CORRUPT_INDEX);
+                                }
+                                c.cache_status = CACHE_STALE;
+                                c.seek_result = 0;
+                                pc = next;
+                                continue;
+                            }
                         }
                         if p3 != 0 {
                             let m = &self.mem[p3 as usize];
@@ -3018,11 +3039,24 @@ impl Vdbe {
                         }
                     }
                     op::I_FIND_KEY => {
-                        // sqlite3VdbeFindIndexKey for PRAGMA integrity_check:
-                        // an index without expressions or virtual columns is
-                        // not searched, so the key is missing.  (The search
-                        // of an index on expressions comes later.)
-                        next = to_p2;
+                        let P4::Index(ix) = &self.ops[pc].p4 else {
+                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                        };
+                        let (mask, n) = (ix.expr_mask, ix.n_column);
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let vals = self.mem[p3 as usize..p3 as usize + n as usize].to_vec();
+                        let r = UnpackedRecord::from_mems(
+                            c.key_info.clone().expect("an index cursor"),
+                            vals,
+                            n,
+                            0,
+                        );
+                        match find_index_key(bt, bc, mask, &r, true) {
+                            Ok(0) => c.null_row = false,
+                            _ => next = to_p2,
+                        }
                     }
                     op::NOOP | op::EXPLAIN | op::ABORTABLE | op::CURSOR_HINT => {}
 
@@ -3532,4 +3566,117 @@ fn filter_hash(regs: &[Mem]) -> u64 {
         }
     }
     h
+}
+
+/// `sqlite3VdbeFindIndexKey`: called when the key `p` should be in the
+/// index of cursor `bc` but `index_moveto` did not find it exactly.  An
+/// indexed expression may have stored a floating-point value slightly
+/// different from the one computed now, so search near the cursor (then,
+/// unless `b_integrity`, the whole index) for an entry equal in every
+/// field outside `mask` — or, with `b_integrity`, one whose masked fields
+/// differ by at most 2 ULPs.  Returns 0 with the cursor on the entry when
+/// one is found, non-zero otherwise.
+fn find_index_key(
+    bt: &mut Btree,
+    bc: btree_c::CursorId,
+    mask: u64,
+    p: &UnpackedRecord,
+    b_integrity: bool,
+) -> Result<i32, ErrorCode> {
+    const RANGE: i32 = 10;
+    if mask == 0 {
+        return Ok(1);
+    }
+    let mut rc = Ok(());
+    let mut ii = 0;
+    while !bt.eof(bc) && ii < RANGE {
+        rc = bt.previous(bc);
+        ii += 1;
+    }
+    let mut n_step = RANGE * 2;
+    let mut res = 1;
+    if rc == Err(ErrorCode::DONE) {
+        if bt.first(bc)? {
+            return Ok(1);
+        }
+        n_step = -1;
+    } else {
+        rc?;
+    }
+    while bt.cursor_is_valid(bc) {
+        let mut i = 0;
+        while i < n_step || n_step < 0 {
+            res = matching_index_key(bt, bc, b_integrity, mask, p)?;
+            if res == 0 {
+                break;
+            }
+            match bt.next(bc) {
+                Ok(()) => {}
+                Err(e) if e == ErrorCode::DONE => break,
+                Err(e) => return Err(e),
+            }
+            i += 1;
+        }
+        if n_step < 0 || res == 0 || b_integrity {
+            break;
+        }
+        n_step = -1;
+        if bt.first(bc)? {
+            break;
+        }
+    }
+    Ok(res)
+}
+
+/// `vdbeIsMatchingIndexKey`: compare the entry under cursor `bc` with
+/// `p`, skipping the fields of `mask` (see [`find_index_key`]).
+fn matching_index_key(
+    bt: &mut Btree,
+    bc: btree_c::CursorId,
+    b_int: bool,
+    mask: u64,
+    p: &UnpackedRecord,
+) -> Result<i32, ErrorCode> {
+    use super::record::{serial_get, serial_type_len};
+    use crate::util::varint::get_varint32;
+    let n_rec = bt.payload_size(bc);
+    if n_rec > 0x7fff_ffff {
+        return Err(ErrorCode::CORRUPT);
+    }
+    let mut a = vec![0u8; n_rec as usize + 5];
+    bt.payload(bc, 0, &mut a[..n_rec as usize])?;
+    let (sz_hdr, mut idx_hdr) = get_varint32(&a);
+    if sz_hdr > 98307 {
+        return Err(ErrorCode::CORRUPT);
+    }
+    let (sz_hdr, mut idx_rec) = (sz_hdr as usize, sz_hdr as usize);
+    let ki = &p.key_info;
+    let mut res = 0;
+    for ii in 0..usize::from(ki.n_all_field) {
+        if idx_hdr >= sz_hdr {
+            return Err(ErrorCode::CORRUPT);
+        }
+        let (t, n) = get_varint32(&a[idx_hdr..]);
+        idx_hdr += n;
+        let n_serial = serial_type_len(t) as usize;
+        if idx_rec + n_serial > n_rec as usize {
+            return Err(ErrorCode::CORRUPT);
+        }
+        let m = serial_get(&a, idx_rec, t, ki.enc);
+        let Some(pm) = p.mem.get(ii) else { break };
+        let skip = ii < 64 && mask & (1u64 << ii) != 0 && {
+            !b_int
+                || (pm.flags & mf::REAL != 0
+                    && m.flags & mf::REAL != 0
+                    && pm.r.to_bits().abs_diff(m.r.to_bits()) <= 2)
+        };
+        if !skip {
+            res = mem_compare(&m, pm, ki.coll.get(ii).and_then(|c| c.as_deref()));
+            if res != 0 {
+                break;
+            }
+        }
+        idx_rec += n_serial;
+    }
+    Ok(res)
 }

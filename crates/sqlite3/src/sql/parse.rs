@@ -61,6 +61,10 @@ pub struct Parse<'a> {
     /// The bound values of the statement being prepared again (the
     /// `aVar` of `pReprepare`), for plans that use them.
     pub reprepare_vars: Option<Vec<crate::vdbe::Mem>>,
+    /// The references this parse made to each schema table (by database
+    /// and lower-case name): C counts them in `Table.nTabRef`, which may
+    /// not pass 65535.
+    pub tab_refs: std::collections::HashMap<(usize, Vec<u8>), u32>,
     /// `nSelect`: the last `selId` handed out.
     pub n_select: u32,
     /// `nVar`: the largest parameter number used.
@@ -325,6 +329,7 @@ impl<'a> Parse<'a> {
             vtab_lock: Vec::new(),
             explain: 0,
             reprepare_vars: None,
+            tab_refs: std::collections::HashMap::new(),
             n_select: 0,
             n_var: 0,
             v_list: VList::new(),

@@ -101,11 +101,13 @@ pub fn parse_op(f: &[&str], enc: Encoding, subs: &HashMap<i32, Arc<SubProgram>>)
             name: f[7].into(),
             has_rowid: f[8] == "1",
             cols: Vec::new(),
+            ..Default::default()
         })),
         "index" => P4::Index(Arc::new(SchemaObject {
             name: f[7].into(),
             has_rowid: true,
             cols: Vec::new(),
+            ..Default::default()
         })),
         "sig" => P4::SubrtnSig(Box::new(SubrtnSig {
             sel_id: n(7),

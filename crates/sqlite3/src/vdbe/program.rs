@@ -103,7 +103,7 @@ pub struct SubrtnSig {
 /// A table or index as an instruction refers to it (`P4_TABLE`,
 /// `P4_INDEX`): the parts of C's `Table` and `Index` the VDBE reads.  The
 /// schema objects themselves come with the code generator in Phase 6.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SchemaObject {
     /// `zName`
     pub name: String,
@@ -111,6 +111,12 @@ pub struct SchemaObject {
     pub has_rowid: bool,
     /// The columns, for `OP_TypeCheck` (`pTab->aCol`): empty elsewhere.
     pub cols: Vec<SchemaColumn>,
+    /// Indexes: `nColumn`.
+    pub n_column: u16,
+    /// Indexes: the bit of each of the first 64 key columns that is an
+    /// expression or a VIRTUAL generated column, the fields
+    /// `sqlite3VdbeFindIndexKey` may overlook.
+    pub expr_mask: u64,
 }
 
 /// What `OP_TypeCheck` reads of a column of a STRICT table.

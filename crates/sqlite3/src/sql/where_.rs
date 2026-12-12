@@ -1392,13 +1392,25 @@ fn index_might_help_with_order_by(ctx: &WhereCtx, idx: &Index, i_cursor: i32) ->
 }
 
 /// `whereUsablePartialIndex`
-fn usable_partial_index(i_tab: i32, jointype: u8, wc: &WhereClause, w: &Expr) -> bool {
+fn usable_partial_index(
+    c: &super::exprinfo::VarCtx,
+    i_tab: i32,
+    jointype: u8,
+    wc: &WhereClause,
+    w: &Expr,
+) -> bool {
     if jointype & jt::LTORJ != 0 {
         return false;
     }
     let mut w = w;
     while w.op == tk::AND {
-        if !usable_partial_index(i_tab, jointype, wc, w.left.as_deref().expect("an operand")) {
+        if !usable_partial_index(
+            c,
+            i_tab,
+            jointype,
+            wc,
+            w.left.as_deref().expect("an operand"),
+        ) {
             return false;
         }
         w = w.right.as_deref().expect("an operand");
@@ -1407,8 +1419,8 @@ fn usable_partial_index(i_tab: i32, jointype: u8, wc: &WhereClause, w: &Expr) ->
         let e = &t.expr;
         if (!e.has(ep::OUTER_ON) || e.w == i_tab)
             && (jointype & jt::OUTER == 0 || e.has(ep::OUTER_ON))
-            && super::exprinfo::expr_implies_expr(e, w, i_tab)
-            && !super::exprinfo::expr_implies_expr(e, w, -1)
+            && super::exprinfo::expr_implies_expr_v(Some(c), e, w, i_tab)
+            && !super::exprinfo::expr_implies_expr_v(Some(c), e, w, -1)
             && t.flags() & term::VNULL == 0
         {
             return true;
@@ -1836,7 +1848,10 @@ impl<'w> Planner<'_, '_, 'w> {
             let this_sort = i_sort_idx;
             i_sort_idx = i_sort_idx.wrapping_add(1);
             if let Some(w) = idx.part_idx_where.as_deref() {
-                if !usable_partial_index(src.i_cursor, src.fg.jointype, wc, w) {
+                let vc = super::exprinfo::VarCtx::of(self.p);
+                let usable = usable_partial_index(&vc, src.i_cursor, src.fg.jointype, wc, w);
+                vc.apply(self.p);
+                if !usable {
                     continue;
                 }
             }
@@ -4037,15 +4052,18 @@ pub fn where_end(p: &mut Parse, mut wi: Box<WhereInfo>) -> SrcList {
 /// `sqlite3StorageColumnToTable`
 pub fn storage_column_to_table(tab: &Table, i_col: i32) -> i32 {
     if tab.tab_flags & super::schema::tf::HAS_VIRTUAL != 0 {
+        // (C's loop bound grows with iCol.)
         let mut i_col = i_col;
-        for i in 0..=i_col as usize {
+        let mut i = 0;
+        while i <= i_col {
             if tab
                 .cols
-                .get(i)
+                .get(i as usize)
                 .is_some_and(|c| c.col_flags & super::schema::colflag::VIRTUAL != 0)
             {
                 i_col += 1;
             }
+            i += 1;
         }
         return i_col;
     }

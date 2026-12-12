@@ -287,6 +287,19 @@ impl Expander<'_, '_> {
                     let Some((i_db, name)) = locate_table_item(self.p, 0, it) else {
                         return (Wrc::Abort, pushed);
                     };
+                    let n_ref = self
+                        .p
+                        .tab_refs
+                        .entry((i_db, name.to_ascii_lowercase()))
+                        .or_insert(0);
+                    if 1 + *n_ref >= 0xffff {
+                        self.p.error_msg(format!(
+                            "too many references to \"{}\": max 65535",
+                            bstr(&name)
+                        ));
+                        return (Wrc::Abort, pushed);
+                    }
+                    *n_ref += 1;
                     let tref = TabRef::Schema {
                         i_db,
                         name: name.clone(),
@@ -508,7 +521,13 @@ impl Expander<'_, '_> {
         }
         self.p.with[wi].a[ci].z_cte_err = Some("circular reference: %s");
         let saved_tail = self.p.with.split_off(wi + 1);
+        // pWith: an error clears pParse->pWith, and C puts it back from
+        // its own pointers.
+        let prefix = self.p.with.clone();
         let restore = |p: &mut Parse, tail: Vec<With>| {
+            if p.with.len() < wi + 1 {
+                p.with = prefix.clone();
+            }
             p.with.truncate(wi + 1);
             p.with.extend(tail);
         };
@@ -526,6 +545,9 @@ impl Expander<'_, '_> {
         if rc {
             restore(self.p, saved_tail);
             return 2;
+        }
+        if self.p.with.len() < wi + 1 {
+            self.p.with = prefix.clone();
         }
         self.p.with.truncate(wi + 1);
         self.p.n_nest_sel -= 1;
@@ -559,6 +581,9 @@ impl Expander<'_, '_> {
                 w.a[ci].z_cte_err = Some(e);
             }
             self.walk(sel);
+            if self.p.with.len() < wi + 1 {
+                self.p.with = prefix.clone();
+            }
         }
         if let Some(w) = self.p.with.get_mut(wi) {
             w.a[ci].z_cte_err = None;
@@ -909,6 +934,15 @@ pub fn result_set_of_select(p: &mut Parse, s: &mut Select, aff_default: u8) -> O
 /// `sqlite3ViewGetColumnNames`: work out the columns of the view (or
 /// virtual table) `tref`.  True on error.
 pub fn view_get_column_names(p: &mut Parse, tref: &TabRef) -> bool {
+    // The references the view's SELECT makes while its columns are found
+    // are given back when that copy is freed, as in C.
+    let saved_refs = p.tab_refs.clone();
+    let r = view_get_column_names_inner(p, tref);
+    p.tab_refs = saved_refs;
+    r
+}
+
+fn view_get_column_names_inner(p: &mut Parse, tref: &TabRef) -> bool {
     let Some((is_virtual, n_col, busy, name, sel)) = with_tab(p.db, tref, |t| {
         let sel = match &t.kind {
             TableKind::View { select: Some(s) } => Some(select_dup(s, false)),

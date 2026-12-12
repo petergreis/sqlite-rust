@@ -4,6 +4,8 @@
 //!
 //! * `"unix"` (the default): POSIX advisory locks (`fcntl`).
 //! * `"unix-none"`: no locking at all.
+//! * `"unix-dotfile"`: a lock directory `<db>.lock` next to the database
+//!   (any lock is exclusive; no shared memory, so no WAL).
 //! * `"unix-excl"`: POSIX locks, but the first lock taken is an exclusive
 //!   lock on the whole shared-lock range, held until close, so only one
 //!   process can use the database.  Shared memory for WAL then lives on
@@ -433,6 +435,8 @@ pub enum LockStyle {
     Posix,
     /// `nolockIoMethods`
     None,
+    /// `dotlockIoMethods`
+    Dotfile,
 }
 
 /// A Unix VFS (`sqlite3_vfs` from `UNIXVFS(...)`).
@@ -451,10 +455,11 @@ impl UnixVfs {
 }
 
 /// The VFSes `sqlite3_os_init` registers, default first.
-pub(crate) fn builtin_vfses() -> [Arc<dyn Vfs>; 3] {
+pub(crate) fn builtin_vfses() -> [Arc<dyn Vfs>; 4] {
     [
         Arc::new(UnixVfs::new("unix", LockStyle::Posix)),
         Arc::new(UnixVfs::new("unix-none", LockStyle::None)),
+        Arc::new(UnixVfs::new("unix-dotfile", LockStyle::Dotfile)),
         Arc::new(UnixVfs::new("unix-excl", LockStyle::Posix)),
     ]
 }
@@ -584,7 +589,19 @@ impl Vfs for UnixVfs {
             ctrl |= URI;
         }
         let reuse_flags = is_main_db.then(|| flags & (OpenFlags::READONLY | OpenFlags::READWRITE));
-        let file = UnixFile::new(self.name, file, path, ctrl, reuse_flags, true)?;
+        let mut file = if !no_lock && self.style == LockStyle::Dotfile {
+            // dotlockIoMethods: no inode, a lock directory instead.
+            let mut f = UnixFile::new(self.name, file, path, ctrl | NOLOCK, reuse_flags, false)?;
+            f.ctrl &= !NOLOCK;
+            let mut lock_path = f.path_bytes().to_vec();
+            lock_path.extend_from_slice(b".lock");
+            f.dotlock = Some(lock_path);
+            f.verify_db_file();
+            f
+        } else {
+            UnixFile::new(self.name, file, path, ctrl, reuse_flags, true)?
+        };
+        file.shm_ok = file.dotlock.is_none();
         Ok((Box::new(file), flags))
     }
 
@@ -916,6 +933,10 @@ pub struct UnixFile {
     reuse_flags: Option<OpenFlags>,
     mmap_size_max: i64,
     shm: Option<ShmConn>,
+    /// `lockingContext` of `dotlockIoMethods`: the lock directory.
+    dotlock: Option<Vec<u8>>,
+    /// The methods have `xShmMap` (all but `dotlockIoMethods`).
+    shm_ok: bool,
 }
 
 impl UnixFile {
@@ -960,6 +981,8 @@ impl UnixFile {
             reuse_flags,
             mmap_size_max: 0,
             shm: None,
+            dotlock: None,
+            shm_ok: true,
         };
         if verify {
             f.verify_db_file();
@@ -973,6 +996,50 @@ impl UnixFile {
 
     fn path_bytes(&self) -> &[u8] {
         self.path.as_ref().map_or(&[], |p| p.path.as_slice())
+    }
+
+    /// `dotlockLock`: any lock is the lock directory.
+    fn dotlock_lock(&mut self, level: LockLevel) -> Result<()> {
+        let path = self.dotlock.clone().unwrap_or_default();
+        if self.level > LockLevel::None {
+            // (C also touches the directory's timestamp.)
+            self.level = level;
+            return Ok(());
+        }
+        if let Err(e) = std::fs::create_dir(bytes_to_path(&path)) {
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                return Err(ErrorCode::BUSY);
+            }
+            let err = os_errno(&e);
+            let rc = error_from_posix(err, ErrorCode::IOERR_LOCK);
+            if rc != ErrorCode::BUSY {
+                self.last_errno = err;
+            }
+            return Err(rc);
+        }
+        self.level = level;
+        Ok(())
+    }
+
+    /// `dotlockUnlock`
+    fn dotlock_unlock(&mut self, level: LockLevel) -> Result<()> {
+        if self.level == level {
+            return Ok(());
+        }
+        if level == LockLevel::Shared {
+            self.level = LockLevel::Shared;
+            return Ok(());
+        }
+        let path = self.dotlock.clone().unwrap_or_default();
+        if let Err(e) = std::fs::remove_dir(bytes_to_path(&path)) {
+            if e.kind() == io::ErrorKind::NotFound {
+                return Ok(());
+            }
+            self.last_errno = os_errno(&e);
+            return Err(ErrorCode::IOERR_UNLOCK);
+        }
+        self.level = LockLevel::None;
+        Ok(())
     }
 
     /// The current lock level (`eFileLock`).
@@ -1290,7 +1357,10 @@ impl VfsFile for UnixFile {
 
     /// `unixWrite`
     fn write(&mut self, buf: &[u8], offset: i64) -> Result<()> {
-        debug_assert!(!buf.is_empty());
+        // (C's loop writes nothing, successfully, for an empty buffer.)
+        if buf.is_empty() {
+            return Ok(());
+        }
         let mut off = offset;
         let mut rest = buf;
         loop {
@@ -1380,6 +1450,9 @@ impl VfsFile for UnixFile {
     fn lock(&mut self, level: LockLevel) -> Result<()> {
         if self.level >= level {
             return Ok(());
+        }
+        if self.dotlock.is_some() {
+            return self.dotlock_lock(level);
         }
         if self.inode.is_none() {
             return Ok(()); // nolockLock
@@ -1491,6 +1564,9 @@ impl VfsFile for UnixFile {
 
     /// `unixUnlock`
     fn unlock(&mut self, level: LockLevel) -> Result<()> {
+        if self.dotlock.is_some() {
+            return self.dotlock_unlock(level);
+        }
         if self.inode.is_none() {
             return Ok(()); // nolockUnlock
         }
@@ -1499,6 +1575,11 @@ impl VfsFile for UnixFile {
 
     /// `unixCheckReservedLock`
     fn check_reserved_lock(&mut self) -> Result<bool> {
+        if let Some(path) = &self.dotlock {
+            // dotlockCheckReservedLock
+            return Ok(self.level < LockLevel::Shared
+                && std::fs::symlink_metadata(bytes_to_path(path)).is_ok());
+        }
         let Some(inode) = self.inode.clone() else {
             return Ok(false);
         };
@@ -1620,7 +1701,7 @@ impl VfsFile for UnixFile {
     }
 
     fn has_shm(&self) -> bool {
-        true
+        self.shm_ok
     }
 
     /// `unixShmMap`
@@ -1824,6 +1905,11 @@ impl Drop for UnixFile {
     fn drop(&mut self) {
         if self.shm.is_some() {
             self.shm_disconnect(false);
+        }
+        if self.dotlock.is_some() {
+            // dotlockClose
+            let _ = self.dotlock_unlock(LockLevel::None);
+            return;
         }
         let Some(inode) = self.inode.clone() else {
             return; // nolockClose: just close the descriptor

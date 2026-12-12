@@ -351,15 +351,93 @@ pub fn expr_can_be_null(db: &Connection, e: &Expr) -> bool {
     }
 }
 
-/// `sqlite3ExprCompare` (without bound parameters: `pParse` is never
-/// passed by name resolution).  0 for the same, 1 for the same but for a
-/// COLLATE, 2 for different.
+/// What `sqlite3ExprCompare` needs of `pParse`: whether plans may depend on
+/// bound values, the values bound to the statement being prepared again,
+/// and the parameters it looked at (to mark with
+/// `sqlite3VdbeReprepareOnBind` afterwards).
+#[derive(Debug, Default)]
+pub struct VarCtx {
+    /// `SQLITE_EnableQPSG` is set.
+    pub qpsg: bool,
+    /// The bound values of `pReprepare`.
+    pub vars: Option<Vec<crate::vdbe::Mem>>,
+    /// The parameters compared.
+    pub marks: std::cell::RefCell<Vec<i32>>,
+}
+
+impl VarCtx {
+    /// The context of `p`.
+    pub fn of(p: &Parse) -> VarCtx {
+        VarCtx {
+            qpsg: p.qpsg(),
+            vars: p.reprepare_vars.clone(),
+            marks: std::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    /// Mark the parameters compared in `p`'s program.
+    pub fn apply(&self, p: &mut Parse) {
+        for &v in self.marks.borrow().iter() {
+            p.reprepare_on_bind(v, false);
+        }
+    }
+}
+
+/// `exprCompareVariable`: 0 if parameter `var` is bound to the value of the
+/// constant `e`, 2 otherwise.
+fn expr_compare_variable(c: &VarCtx, var: &Expr, e: &Expr) -> i32 {
+    if e.op == tk::VARIABLE && var.i_column == e.i_column {
+        return 0;
+    }
+    if c.qpsg {
+        return 2;
+    }
+    let Some(r) = super::exprcode::value_from_expr_top(e, crate::utf::Encoding::Utf8, aff::BLOB)
+    else {
+        return 2;
+    };
+    let i_var = i32::from(var.i_column);
+    c.marks.borrow_mut().push(i_var);
+    let l = c
+        .vars
+        .as_ref()
+        .and_then(|v| v.get(usize::try_from(i_var - 1).ok()?))
+        .filter(|v| v.value_type() != crate::vdbe::mem::datatype::NULL);
+    match l {
+        Some(l) => {
+            let mut l = l.clone();
+            if l.value_type() == crate::vdbe::mem::datatype::TEXT {
+                l.value_text(crate::utf::Encoding::Utf8);
+            }
+            if crate::vdbe::mem::mem_compare(&l, &r, None) != 0 {
+                2
+            } else {
+                0
+            }
+        }
+        None => 2,
+    }
+}
+
+/// `sqlite3ExprCompare` without `pParse`.  0 for the same, 1 for the same
+/// but for a COLLATE, 2 for different.
 pub fn expr_compare(a: Option<&Expr>, b: Option<&Expr>, i_tab: i32) -> i32 {
+    expr_compare_v(None, a, b, i_tab)
+}
+
+/// `sqlite3ExprCompare`, with `pParse` (`c`): a parameter in `a` matches a
+/// constant of `b` that has its bound value.
+pub fn expr_compare_v(c: Option<&VarCtx>, a: Option<&Expr>, b: Option<&Expr>, i_tab: i32) -> i32 {
     let (a, b) = match (a, b) {
         (None, None) => return 0,
         (Some(a), Some(b)) => (a, b),
         _ => return 2,
     };
+    if let Some(c) = c {
+        if a.op == tk::VARIABLE {
+            return expr_compare_variable(c, a, b);
+        }
+    }
     let combined = a.flags | b.flags;
     if combined & ep::INT_VALUE != 0 {
         if a.flags & b.flags & ep::INT_VALUE != 0 && a.i_value == b.i_value {
@@ -368,10 +446,10 @@ pub fn expr_compare(a: Option<&Expr>, b: Option<&Expr>, i_tab: i32) -> i32 {
         return 2;
     }
     if a.op != b.op || a.op == tk::RAISE {
-        if a.op == tk::COLLATE && expr_compare(a.left.as_deref(), Some(b), i_tab) < 2 {
+        if a.op == tk::COLLATE && expr_compare_v(c, a.left.as_deref(), Some(b), i_tab) < 2 {
             return 1;
         }
-        if b.op == tk::COLLATE && expr_compare(Some(a), b.left.as_deref(), i_tab) < 2 {
+        if b.op == tk::COLLATE && expr_compare_v(c, Some(a), b.left.as_deref(), i_tab) < 2 {
             return 1;
         }
         if !(a.op == tk::AGG_COLUMN && b.op == tk::COLUMN && b.i_table < 0 && a.i_table == i_tab) {
@@ -416,11 +494,11 @@ pub fn expr_compare(a: Option<&Expr>, b: Option<&Expr>, i_tab: i32) -> i32 {
             return 2;
         }
         if combined & ep::FIXED_COL == 0
-            && expr_compare(a.left.as_deref(), b.left.as_deref(), i_tab) != 0
+            && expr_compare_v(c, a.left.as_deref(), b.left.as_deref(), i_tab) != 0
         {
             return 2;
         }
-        if expr_compare(a.right.as_deref(), b.right.as_deref(), i_tab) != 0 {
+        if expr_compare_v(c, a.right.as_deref(), b.right.as_deref(), i_tab) != 0 {
             return 2;
         }
         if expr_list_compare(a.list(), b.list(), i_tab) != 0 {
@@ -697,12 +775,19 @@ pub fn expr_affinity_tab(tab: &Table, e: &Expr) -> u8 {
 }
 
 /// `exprImpliesNotNull`
-fn expr_implies_not_null(p: &Expr, nn: &Expr, i_tab: i32, seen_not: bool) -> bool {
-    if expr_compare(Some(p), Some(nn), i_tab) == 0 {
+fn expr_implies_not_null(
+    c: Option<&VarCtx>,
+    p: &Expr,
+    nn: &Expr,
+    i_tab: i32,
+    seen_not: bool,
+) -> bool {
+    if expr_compare_v(c, Some(p), Some(nn), i_tab) == 0 {
         return nn.op != tk::NULL;
     }
     let left = || p.left.as_deref();
-    let rec = |x: Option<&Expr>, s: bool| x.is_some_and(|x| expr_implies_not_null(x, nn, i_tab, s));
+    let rec =
+        |x: Option<&Expr>, s: bool| x.is_some_and(|x| expr_implies_not_null(c, x, nn, i_tab, s));
     match p.op {
         tk::IN => {
             if seen_not && p.has(ep::X_IS_SELECT) {
@@ -749,17 +834,22 @@ fn expr_implies_not_null(p: &Expr, nn: &Expr, i_tab: i32, seen_not: bool) -> boo
 /// `sqlite3ExprImpliesExpr`: whether `e1` being true means `e2` is (C's
 /// `iif()` case is left out).
 pub fn expr_implies_expr(e1: &Expr, e2: &Expr, i_tab: i32) -> bool {
-    if expr_compare(Some(e1), Some(e2), i_tab) == 0 {
+    expr_implies_expr_v(None, e1, e2, i_tab)
+}
+
+/// `sqlite3ExprImpliesExpr` with `pParse` (see [`expr_compare_v`]).
+pub fn expr_implies_expr_v(c: Option<&VarCtx>, e1: &Expr, e2: &Expr, i_tab: i32) -> bool {
+    if expr_compare_v(c, Some(e1), Some(e2), i_tab) == 0 {
         return true;
     }
     if e2.op == tk::OR
-        && (expr_implies_expr(e1, e2.left.as_deref().expect("an operand"), i_tab)
-            || expr_implies_expr(e1, e2.right.as_deref().expect("an operand"), i_tab))
+        && (expr_implies_expr_v(c, e1, e2.left.as_deref().expect("an operand"), i_tab)
+            || expr_implies_expr_v(c, e1, e2.right.as_deref().expect("an operand"), i_tab))
     {
         return true;
     }
     if e2.op == tk::NOTNULL
-        && expr_implies_not_null(e1, e2.left.as_deref().expect("an operand"), i_tab, false)
+        && expr_implies_not_null(c, e1, e2.left.as_deref().expect("an operand"), i_tab, false)
     {
         return true;
     }
@@ -772,7 +862,12 @@ pub fn expr_implies_expr(e1: &Expr, e2: &Expr, i_tab: i32) -> bool {
                     || (x.has(ep::INT_VALUE) && x.i_value == 0)
             };
             if l.a.len() == 2 || (l.a.len() == 3 && l.a[2].expr.as_deref().is_some_and(not_true)) {
-                return expr_implies_expr(l.a[0].expr.as_deref().expect("a condition"), e2, i_tab);
+                return expr_implies_expr_v(
+                    c,
+                    l.a[0].expr.as_deref().expect("a condition"),
+                    e2,
+                    i_tab,
+                );
             }
         }
     }

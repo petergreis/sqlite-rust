@@ -67,6 +67,31 @@ pub fn p4_table(tab: &Table) -> P4 {
                 col_flags: c.col_flags,
             })
             .collect(),
+        ..Default::default()
+    }))
+}
+
+/// `P4_INDEX` for index `ix` of table `tab`.
+pub fn p4_index(ix: &super::schema::Index, tab: &Table) -> P4 {
+    let mut expr_mask = 0u64;
+    for (i, &c) in ix
+        .ai_column
+        .iter()
+        .take(ix.n_column.min(64) as usize)
+        .enumerate()
+    {
+        if c == super::schema::XN_EXPR
+            || (c >= 0 && tab.cols[c as usize].col_flags & super::schema::colflag::VIRTUAL != 0)
+        {
+            expr_mask |= 1u64 << i;
+        }
+    }
+    P4::Index(Arc::new(SchemaObject {
+        name: String::from_utf8_lossy(&ix.name).into_owned(),
+        has_rowid: tab.has_rowid(),
+        cols: Vec::new(),
+        n_column: ix.n_column,
+        expr_mask,
     }))
 }
 

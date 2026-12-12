@@ -1039,6 +1039,8 @@ fn code_function(p: &mut Parse, e: &mut Expr, target: i32) -> i32 {
             unreachable!()
         };
         return code_inline_function(p, l, id, target);
+    } else if flags & (func::DIRECT | func::UNSAFE) != 0 {
+        super::resolve::expr_function_usable(p, e, flags);
     }
     let mut const_mask: u32 = 0;
     let mut coll: Option<Arc<CollSeq>> = None;
@@ -2661,7 +2663,8 @@ pub fn code_generated_column(
     if col.col_flags & super::schema::colflag::VIRTUAL != 0
         && tab.tab_flags & super::schema::tf::STRICT != 0
     {
-        p.vdbe().add_op3(op::TYPE_CHECK, reg_out, 1, 0);
+        p.vdbe()
+            .add_op3(op::TYPE_CHECK, reg_out, 1, 2 + i_col as i32);
         p.vdbe().append_p4(super::insert::p4_table(tab));
     } else if col.affinity >= aff::TEXT {
         p.vdbe()

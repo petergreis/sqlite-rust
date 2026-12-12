@@ -11,8 +11,10 @@ plain `tclsh` instead, and the library is reached through a pipe:
   of the SQLite API (open, prepare, bind, step, finalize, ...) goes to a
   server process as a request.  SQL functions and collations written in
   TCL are called back over the same pipe.  File operations of the tests
-  (deleting and copying databases, writing corrupt bytes into them) go
-  through the server too.  Testfixture commands for fault injection,
+  (deleting and copying databases and directories, writing corrupt bytes
+  into them, truncating them, making symbolic links with `file link` or
+  `exec ln -s`) go through the server too, so the replay does them at the
+  same moment.  Testfixture commands for fault injection,
   custom VFSes and the like are stubs, or missing; a test file stops at
   the first one it needs.
 * `server.c` is the server, built on the C library.  It logs every

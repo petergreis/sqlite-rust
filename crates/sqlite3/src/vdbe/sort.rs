@@ -521,7 +521,18 @@ impl Sorter {
         }
         self.list.clear();
         let file = self.file.as_mut().expect("opened");
-        file.write(&out, self.file_eof)?;
+        // vdbePmaWriteBlob: in pieces that end on multiples of the page
+        // size, as C's PMA writer buffers them.
+        let pgsz = self.pgsz.max(1) as i64;
+        let mut off = self.file_eof;
+        let mut rest = &out[..];
+        while !rest.is_empty() {
+            let room = (pgsz - off % pgsz) as usize;
+            let n = room.min(rest.len());
+            file.write(&rest[..n], off)?;
+            off += n as i64;
+            rest = &rest[n..];
+        }
         self.file_eof += out.len() as i64;
         self.n_spill += out.len() as u64;
         self.n_pma += 1;

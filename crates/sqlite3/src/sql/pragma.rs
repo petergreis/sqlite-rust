@@ -1946,14 +1946,7 @@ fn integrity_check(
                     p.vdbe()
                         .add_op4_int(op::FOUND, jcur, ck_uniq, r1, i32::from(x.n_column));
                     let jmp2 = p.vdbe().add_op3(op::I_FIND_KEY, jcur, ck_uniq, r1);
-                    p.vdbe().change_p4(
-                        -1,
-                        P4::Index(std::sync::Arc::new(crate::vdbe::program::SchemaObject {
-                            name: String::from_utf8_lossy(&x.name).into_owned(),
-                            has_rowid: t.has_rowid(),
-                            cols: Vec::new(),
-                        })),
-                    );
+                    p.vdbe().change_p4(-1, super::insert::p4_index(x, t));
                     let msg = format!(
                         "index {} stores an imprecise floating-point value for row ",
                         bstr(&x.name)
@@ -2069,6 +2062,7 @@ fn integrity_check(
                     name: String::from_utf8_lossy(&t.name).into_owned(),
                     has_rowid: t.has_rowid(),
                     cols: Vec::new(),
+                    ..Default::default()
                 },
             )));
             let a1 = p.vdbe().add_op1(op::IS_NULL, 3);

@@ -579,6 +579,7 @@ pub fn generate_row_delete(
                 name: String::from_utf8_lossy(&tab.name).into_owned(),
                 has_rowid: tab.has_rowid(),
                 cols: Vec::new(),
+                ..Default::default()
             })));
         }
         if e_mode != ONEPASS_OFF {
@@ -650,14 +651,7 @@ pub fn generate_row_index_delete(
         };
         p.vdbe()
             .add_op3(op::IDX_DELETE, i_idx_cur + i as i32, r1, p3);
-        p.vdbe().change_p4(
-            -1,
-            P4::Index(Arc::new(SchemaObject {
-                name: String::from_utf8_lossy(&ix.name).into_owned(),
-                has_rowid: tab.has_rowid(),
-                cols: Vec::new(),
-            })),
-        );
+        p.vdbe().change_p4(-1, super::insert::p4_index(ix, tab));
         p.vdbe().change_p5(if ix.uniq_not_null {
             ix.n_key_col
         } else {

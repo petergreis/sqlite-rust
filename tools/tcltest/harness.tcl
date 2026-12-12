@@ -546,7 +546,7 @@ proc ::file {sub args} {
       foreach a $args { if {$a ne "-force" && $a ne "--"} { lappend paths $a } }
       foreach p $paths {
         if {[::harness_file isdirectory $p]} {
-          ::harness_file delete -force -- $p
+          ::srv::call frmdir [::srv::u8 $p]
         } else {
           ::srv::call fdelete [::srv::u8 $p]
         }
@@ -561,6 +561,18 @@ proc ::file {sub args} {
       ::srv::call f$sub [::srv::u8 $from] [::srv::u8 $to]
       return {}
     }
+    link {
+      set paths {}
+      foreach a $args { if {![string match -* $a]} { lappend paths $a } }
+      if {[llength $paths] == 2} {
+        lassign $paths link target
+        if {[lindex [::srv::call flink [::srv::u8 $link] [::srv::u8 $target]] 1] ne "0"} {
+          error "could not create new link \"$link\""
+        }
+        return $target
+      }
+      return [uplevel 1 [list ::harness_file link {*}$args]]
+    }
     mkdir {
       foreach p $args { ::srv::call fmkdir [::srv::u8 $p] }
       return {}
@@ -569,6 +581,19 @@ proc ::file {sub args} {
       return [uplevel 1 [list ::harness_file $sub {*}$args]]
     }
   }
+}
+# [exec ln -s TARGET LINK] makes a symbolic link: send it to the server so
+# the replay makes it too.
+rename ::exec ::harness_exec
+proc ::exec {args} {
+  if {[llength $args] == 4 && [lindex $args 0] eq "ln" && [lindex $args 1] eq "-s"} {
+    lassign [lrange $args 2 3] target link
+    if {[lindex [::srv::call flink [::srv::u8 $link] [::srv::u8 $target]] 1] ne "0"} {
+      error "ln: failed to create symbolic link '$link'"
+    }
+    return {}
+  }
+  return [uplevel 1 [list ::harness_exec {*}$args]]
 }
 rename ::open ::harness_open
 rename ::close ::harness_close
@@ -589,6 +614,19 @@ proc ::close {ch args} {
     set data [read $f]
     ::harness_close $f
     ::srv::call fput [::srv::u8 $path] $data
+  }
+  return $r
+}
+
+# [chan truncate] of a file opened for writing: the server truncates it
+# too, so the replay sees the file shrink at the same moment.
+rename ::chan ::harness_chan
+proc ::chan {sub args} {
+  set r [uplevel 1 [list ::harness_chan $sub {*}$args]]
+  if {$sub eq "truncate" && [info exists ::H(open,[lindex $args 0])]} {
+    set ch [lindex $args 0]
+    set n [expr {[llength $args] > 1 ? [lindex $args 1] : [tell $ch]}]
+    ::srv::call ftruncate [::srv::u8 $::H(open,$ch)] $n
   }
   return $r
 }

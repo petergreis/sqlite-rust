@@ -8,6 +8,7 @@
 **
 ** Build: gcc -O1 -I<amal> server.c <amal>/sqlite3.c -lm -o tclsrv
 */
+#define _GNU_SOURCE
 #include "sqlite3.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,6 +16,7 @@
 #include <unistd.h>
 #include <stdint.h>
 #include <sys/stat.h>
+#include <ftw.h>
 
 #define MAXF 4096
 typedef struct { int n; char *z[MAXF]; int len[MAXF]; } Frame;
@@ -110,6 +112,9 @@ static int tclCmp(void *p, int n1, const void *z1, int n2, const void *z2){
   return res;
 }
 
+static int rmEntry(const char *p, const struct stat *s, int t, struct FTW *w){
+  (void)s; (void)t; (void)w; remove(p); return 0;
+}
 static void reply_rc(int rc){ Frame o={0}; fr_str(&o,"ok"); fr_int(&o,rc); send(&o); fr_free(&o); }
 
 /* Handle one request; returns 0 at a "ret"/"reterr" (left in *f). */
@@ -221,6 +226,8 @@ static int handle(Frame *f){
     int op = !strcmp(f->z[1],"save") ? SQLITE_TESTCTRL_PRNG_SAVE
            : !strcmp(f->z[1],"restore") ? SQLITE_TESTCTRL_PRNG_RESTORE : SQLITE_TESTCTRL_PRNG_RESET;
     sqlite3_test_control(op); reply_rc(0); return 1;
+  }else if(!strcmp(c,"frmdir")){      /* frmdir DIR: delete a directory tree */
+    nftw(f->z[1], rmEntry, 16, FTW_DEPTH|FTW_PHYS); reply_rc(0); return 1;
   }else if(!strcmp(c,"fdelete")){
     unlink(f->z[1]); reply_rc(0); return 1;
   }else if(!strcmp(c,"fsize")){
@@ -246,6 +253,8 @@ static int handle(Frame *f){
     reply_rc(rc); return 1;
   }else if(!strcmp(c,"frename")){
     reply_rc(rename(f->z[1], f->z[2])!=0); return 1;
+  }else if(!strcmp(c,"flink")){       /* flink LINK TARGET: symbolic link */
+    reply_rc(symlink(f->z[2], f->z[1])!=0); return 1;
   }else if(!strcmp(c,"fmkdir")){
     reply_rc(mkdir(f->z[1], 0777)!=0); return 1;
   }else if(!strcmp(c,"ftruncate")){

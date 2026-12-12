@@ -973,13 +973,7 @@ impl Resolver<'_, '_> {
                     if self.top().nc_flags & ncf::FROM_DDL != 0 {
                         e.flags |= ep::FROM_DDL;
                     }
-                    // sqlite3ExprFunctionUsable
-                    if e.has(ep::FROM_DDL)
-                        && (d.flags & func::DIRECT != 0
-                            || self.p.db.flags & crate::connection::flags::TRUSTED_SCHEMA == 0)
-                    {
-                        self.p.error_msg(format!("unsafe use of {}()", fname()));
-                    }
+                    expr_function_usable(self.p, e, d.flags);
                 }
             }
         }
@@ -2084,4 +2078,18 @@ pub fn create_column_expr(
         }
     }
     e
+}
+
+/// `sqlite3ExprFunctionUsable`: an error if function call `e` (of a
+/// function with `flags`) comes from the schema and may not be used there.
+pub fn expr_function_usable(p: &mut Parse, e: &Expr, flags: u32) {
+    if (e.has(ep::FROM_DDL) || p.prep_flags & crate::vdbe::api::prep::FROM_DDL != 0)
+        && (flags & func::DIRECT != 0 || p.db.flags & crate::connection::flags::TRUSTED_SCHEMA == 0)
+    {
+        let name = e.token.as_deref().unwrap_or_default().to_vec();
+        p.error_msg(format!(
+            "unsafe use of {}()",
+            crate::util::bstr::bstr(&name)
+        ));
+    }
 }
