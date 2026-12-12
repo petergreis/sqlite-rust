@@ -783,6 +783,9 @@ fn column_type_impl(p: &Parse, chain: &[&SrcList], e: &Expr) -> Option<Vec<u8>> 
 /// `sqlite3SubqueryColumnTypes`: the affinities, types and collations of
 /// the columns of `tab`, from the result set of `s`.
 pub fn subquery_column_types(p: &mut Parse, tab: &Shared<Table>, s: &Select, aff_default: u8) {
+    if p.in_rename_object() {
+        return;
+    }
     let parts = parts_left_to_right(s);
     let left = parts[0];
     let Some(a) = left.e_list.as_deref() else {
@@ -921,6 +924,8 @@ pub fn view_get_column_names(p: &mut Parse, tref: &TabRef) -> bool {
     if let Some(mut sel) = sel {
         let n_tab = p.n_tab;
         let n_select = p.n_select;
+        let e_parse_mode = p.e_parse_mode;
+        p.e_parse_mode = super::parse::parse_mode::NORMAL;
         if let Some(src) = sel.src.as_deref_mut() {
             assign_cursors(p, src);
         }
@@ -928,6 +933,7 @@ pub fn view_get_column_names(p: &mut Parse, tref: &TabRef) -> bool {
         let sel_tab = result_set_of_select(p, &mut sel, aff::NONE);
         p.n_tab = n_tab;
         p.n_select = n_select;
+        p.e_parse_mode = e_parse_mode;
         let check = with_tab(p.db, tref, |t| t.check.clone()).flatten();
         match sel_tab {
             None => {
@@ -1327,13 +1333,22 @@ fn expand_stars(p: &mut Parse, s: &mut Select, sel_flags: u32) {
                         continue;
                     }
                     let right = expr(tk::ID, Some(&z_name));
-                    let mut ex = if n_src > 1
+                    let mut ex = if (n_src > 1
                         && (from.fg.jointype & jt::LTORJ == 0
                             || z_tname.is_some()
                             || sel_flags & sf::NESTED_FROM != 0
-                            || !in_any_using_clause(&z_name, src, i, n_src - i - 1))
+                            || !in_any_using_clause(&z_name, src, i, n_src - i - 1)))
+                        || p.in_rename_object()
                     {
                         let left = expr(tk::ID, Some(&z_tab_name));
+                        if p.in_rename_object() {
+                            if let Some(el) = e.left.as_deref() {
+                                p.rename_token_remap(
+                                    super::rename::key_expr(&left),
+                                    super::rename::key_expr(el),
+                                );
+                            }
+                        }
                         let mut x = p_expr(p, tk::DOT, Some(left), Some(right));
                         if let Some(zs) = &z_schema_name {
                             let left = expr(tk::ID, Some(zs));
@@ -1346,7 +1361,7 @@ fn expand_stars(p: &mut Parse, s: &mut Select, sel_flags: u32) {
                     ex.w = err_ofst;
                     let mut l = list_append(new, Some(ex));
                     let x = l.a.last_mut().expect("an item");
-                    if sel_flags & sf::NESTED_FROM != 0 {
+                    if sel_flags & sf::NESTED_FROM != 0 && !p.in_rename_object() {
                         if let Some(nf) = nested.filter(|nf| j < nf.a.len()) {
                             x.z_ename = nf.a[j].z_ename.clone();
                         } else {

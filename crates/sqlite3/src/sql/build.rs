@@ -251,6 +251,9 @@ pub fn start_table(
                 return;
             }
         }
+        if p.in_rename_object() {
+            p.rename_token_map(super::rename::key_name(&name), &t);
+        }
         name_tok = t;
     }
     p.s_name_token = name_tok;
@@ -261,11 +264,13 @@ pub fn start_table(
     }
     // (Authorization comes with the authorizer.)
     let z_db = p.db.dbs[i_db].name.clone().into_bytes();
-    if super::prepare::read_schema(p) != ErrorCode::OK {
+    // (A rename or vtab-declaring parse makes no such checks.)
+    let special = p.e_parse_mode != 0;
+    if !special && super::prepare::read_schema(p) != ErrorCode::OK {
         p.check_schema = true;
         return;
     }
-    if let Some(t) = find_table(p.db, &name, Some(&z_db)) {
+    if let Some(t) = find_table(p.db, &name, Some(&z_db)).filter(|_| !special) {
         if !no_err {
             let what = if t.is_view() { "view" } else { "table" };
             let n = bstr(p.text(&name_tok));
@@ -278,7 +283,7 @@ pub fn start_table(
         p.check_schema = true;
         return;
     }
-    if find_index(p.db, &name, Some(&z_db)).is_some() {
+    if !special && find_index(p.db, &name, Some(&z_db)).is_some() {
         p.error_msg(format!("there is already an index named {}", bstr(&name)));
         p.check_schema = true;
         return;
@@ -878,7 +883,7 @@ pub fn change_cookie(p: &mut Parse, i_db: usize) {
 /// `sqlite3NestedParse`: compile `fmt` (formatted as `sqlite3MPrintf`
 /// would) into the program being made, as part of this statement.
 pub fn nested_parse(p: &mut Parse, fmt: &str, args: &[Arg<'_>]) {
-    if p.n_err > 0 {
+    if p.n_err > 0 || p.e_parse_mode != 0 {
         return;
     }
     let max = i64::from(p.limit(limit::LENGTH));
@@ -909,7 +914,12 @@ pub fn add_column(p: &mut Parse, name: Token, ty: Token) {
     }
     let sql = p.sql.clone();
     let text = |t: &Token| -> &[u8] { t.z.map_or(&[][..], |z| &sql[z..z + t.n]) };
-    let mut s_name: &[u8] = dequote_token(text(&name));
+    let rename = p.in_rename_object();
+    let mut s_name: &[u8] = if rename {
+        text(&name)
+    } else {
+        dequote_token(text(&name))
+    };
     let mut s_type: &[u8] = text(&ty);
     // GENERATED ALWAYS may have been taken for part of the type.
     if s_type.len() >= 16 && strnicmp(Some(&s_type[s_type.len() - 6..]), Some(b"always"), 6) == 0 {
@@ -955,12 +965,22 @@ pub fn add_column(p: &mut Parse, name: Token, ty: Token) {
         p.error_msg(format!("duplicate column name: {}", bstr(&z)));
         return;
     }
-    let t = p.new_table.as_deref_mut().expect("the new table");
     let mut col = Column {
         h_name: str_ihash(&z),
         name: z,
         ..Default::default()
     };
+    if rename {
+        // (C maps the token as given, without the dequoting.)
+        let mut tok = name;
+        if let Some(z0) = tok.z {
+            let raw = &p.sql[z0..z0 + tok.n];
+            let n = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+            tok.n = n;
+        }
+        p.rename_token_map(super::rename::key_name(&col.name), &tok);
+    }
+    let t = p.new_table.as_deref_mut().expect("the new table");
     let i = t.cols.len();
     t.cols.push(Column::default());
     if s_type.is_empty() {
@@ -1046,6 +1066,10 @@ pub fn add_default_value(p: &mut Parse, e: PExpr, start: usize, end: usize) {
         let t = p.new_table.as_deref_mut().expect("the new table");
         column_set_expr(t, i, d);
         // (DEFAULT clauses are authorized when not reading a schema.)
+        e = x.left.take().expect("the default");
+    }
+    if p.in_rename_object() {
+        super::rename::expr_unmap(p, Some(&mut e));
     }
 }
 
@@ -1143,8 +1167,16 @@ pub fn add_primary_key(
             }
         }
     }
-    let t = p.new_table.as_deref_mut().expect("the new table");
+    let t = p.new_table.as_deref().expect("the new table");
     let col_is_integer = i_col.is_some_and(|i| t.cols[i].e_ctype == coltype::INTEGER);
+    if n_term == 1 && col_is_integer && sort_order != so::DESC && p.in_rename_object() {
+        if let Some(e) = list.as_deref().and_then(|l| l.a[0].expr.as_deref()) {
+            let from = super::rename::key_expr(skip_collate(e));
+            let to = super::rename::key_ipkey(t);
+            p.rename_token_remap(to, from);
+        }
+    }
+    let t = p.new_table.as_deref_mut().expect("the new table");
     if n_term == 1 && col_is_integer && sort_order != so::DESC {
         t.i_pkey = i_col.expect("a column") as i16;
         t.key_conf = on_error;
@@ -1220,7 +1252,7 @@ pub fn locate_coll_seq(p: &mut Parse, name: &[u8]) -> bool {
 
 /// `sqlite3AddCollateType`
 pub fn add_collate_type(p: &mut Parse, tok: &Token) {
-    if p.new_table.is_none() {
+    if p.new_table.is_none() || p.in_rename_object() {
         return;
     }
     let Some(z) = name_from_token(p, Some(tok)) else {
@@ -1358,6 +1390,22 @@ pub fn create_foreign_key(
         is_deferred: 0,
         actions: [(flags_ & 0xff) as u8, ((flags_ >> 8) & 0xff) as u8],
     };
+    if p.in_rename_object() {
+        use super::rename::{key_name, key_opt_name};
+        p.rename_token_map(key_name(&fk.to), to);
+        if let Some(f) = &from {
+            for (i, it) in f.a.iter().enumerate() {
+                let to_key = &fk.cols[i] as *const (i32, Option<Vec<u8>>) as usize;
+                p.rename_token_remap(to_key, key_opt_name(&it.z_ename));
+            }
+        }
+        if let Some(tc) = &to_cols {
+            for (i, it) in tc.a.iter().take(n_col).enumerate() {
+                p.rename_token_remap(key_opt_name(&fk.cols[i].1), key_opt_name(&it.z_ename));
+            }
+        }
+    }
+    let t = p.new_table.as_deref().expect("the new table");
     let i_db = t.i_db;
     let from_name = t.name.clone();
     let t = p.new_table.as_deref_mut().expect("the new table");
@@ -1703,6 +1751,11 @@ fn end_table_code(
     };
     let has_select = select.is_some();
     if let Some(s) = select {
+        if p.e_parse_mode != 0 {
+            p.rc = ErrorCode::ERROR;
+            p.n_err += 1;
+            return;
+        }
         let i_csr = p.n_tab;
         p.n_tab += 1;
         let reg_yield = p.n_mem + 1;
@@ -1887,6 +1940,14 @@ fn convert_to_without_rowid(p: &mut Parse) {
         let mut l = list_append(None, Some(expr_alloc(tk::ID, Some(&name), false)));
         l.a[0].sort_flags = p.i_pk_sort_order;
         let key_conf = t.key_conf;
+        if p.e_parse_mode >= super::parse::parse_mode::RENAME {
+            let to = super::rename::key_expr(l.a[0].expr.as_deref().expect("the column"));
+            let from = super::rename::key_ipkey(t);
+            if let Some(r) = p.rename.iter_mut().find(|r| r.p == from) {
+                r.p = to;
+            }
+        }
+        let t = p.new_table.as_deref_mut().expect("the new table");
         t.i_pkey = -1;
         create_index(
             p,
@@ -2155,11 +2216,14 @@ fn create_index_inner(
         if check_object_name(p, &n, b"index", &tab.name) {
             return;
         }
-        if !p.init_busy() && find_table(p.db, &n, Some(&z_db_name)).is_some() {
+        if !p.in_rename_object()
+            && !p.init_busy()
+            && find_table(p.db, &n, Some(&z_db_name)).is_some()
+        {
             p.error_msg(format!("there is already a table named {}", bstr(&n)));
             return;
         }
-        if find_index(p.db, &n, Some(&z_db_name)).is_some() {
+        if !p.in_rename_object() && find_index(p.db, &n, Some(&z_db_name)).is_some() {
             if !if_not_exist {
                 p.error_msg(format!("index {} already exists", bstr(&n)));
             } else if p.init_busy() {
@@ -2173,7 +2237,11 @@ fn create_index_inner(
         z_name = n;
     } else {
         let n = tab.indexes.len() + 1;
-        let mut z = b"sqlite_autoindex_".to_vec();
+        let mut z = if p.e_parse_mode != 0 {
+            b"sqlite_butoindex_".to_vec()
+        } else {
+            b"sqlite_autoindex_".to_vec()
+        };
         z.extend_from_slice(&tab.name);
         z.extend_from_slice(format!("_{n}").as_bytes());
         z_name = z;
@@ -2218,7 +2286,9 @@ fn create_index_inner(
     } else {
         0
     };
-    let mut list_taken = false;
+    // (In a rename parse aColExpr takes the whole list, to keep its
+    // tokens.)
+    let mut list_taken = p.in_rename_object();
     let mut i = 0;
     while i < usize::from(x.n_key_col) {
         let e = list.a[i].expr.as_deref_mut().expect("an index column");
@@ -2330,6 +2400,7 @@ fn create_index_inner(
         // A PRIMARY KEY or UNIQUE constraint that repeats an earlier one
         // makes no new index.
         let t = p.new_table.as_deref_mut().expect("the new table");
+        let mut found = None;
         for old in &mut t.indexes {
             if old.n_key_col != x.n_key_col {
                 continue;
@@ -2350,14 +2421,23 @@ fn create_index_inner(
                 if idx_type == idxtype::PRIMARYKEY {
                     old.idx_type = idx_type;
                 }
-                if conflict {
-                    p.error_msg("conflicting ON CONFLICT clauses specified");
-                }
-                return;
+                found = Some(conflict);
+                break;
             }
         }
+        if let Some(conflict) = found {
+            if conflict {
+                p.error_msg("conflicting ON CONFLICT clauses specified");
+            }
+            if p.in_rename_object() {
+                p.new_index.insert(0, Box::new(x));
+            }
+            return;
+        }
     }
-    if p.init_busy() {
+    if p.in_rename_object() {
+        // (Neither linked nor coded.)
+    } else if p.init_busy() {
         if tbl_name.is_some() {
             x.tnum = p.db.init.new_tnum;
             let dup = tab_now.indexes.iter().any(|o| o.tnum == x.tnum);
@@ -2430,6 +2510,8 @@ fn create_index_inner(
     if p.init_busy() || tbl_name.is_none() {
         let t = target_table(p, &tgt).expect("the table");
         t.indexes.insert(0, x);
+    } else if p.in_rename_object() {
+        p.new_index.insert(0, Box::new(x));
     }
 }
 
@@ -2440,7 +2522,25 @@ pub fn create_view(
     begin: &Token,
     n1: &Token,
     n2: &Token,
-    c_names: Option<Box<ExprList>>,
+    mut c_names: Option<Box<ExprList>>,
+    select: Option<Box<Select>>,
+    is_temp: bool,
+    no_err: bool,
+) {
+    create_view_inner(p, begin, n1, n2, &c_names, select, is_temp, no_err);
+    // create_view_fail:
+    if p.in_rename_object() {
+        super::rename::expr_list_unmap(p, c_names.as_deref_mut());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_view_inner(
+    p: &mut Parse,
+    begin: &Token,
+    n1: &Token,
+    n2: &Token,
+    c_names: &Option<Box<ExprList>>,
     select: Option<Box<Select>>,
     is_temp: bool,
     no_err: bool,
@@ -2465,7 +2565,12 @@ pub fn create_view(
         return;
     }
     select.sel_flags |= sf::VIEW;
-    let dup = select_dup(&select, true);
+    let dup = if p.in_rename_object() {
+        // (Kept as parsed: its tokens are mapped.)
+        select
+    } else {
+        select_dup(&select, true)
+    };
     let chk = c_names.as_deref().map(|l| list_dup_flags(l, true));
     let t = p.new_table.as_deref_mut().expect("the new table");
     t.kind = TableKind::View { select: Some(dup) };

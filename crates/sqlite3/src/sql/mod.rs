@@ -30,6 +30,7 @@ pub mod parse;
 pub mod pragma;
 pub mod pragma_tab;
 pub mod prepare;
+pub mod rename;
 pub mod resolve;
 pub mod schema;
 pub mod schema_dump;

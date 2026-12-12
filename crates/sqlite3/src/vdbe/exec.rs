@@ -2313,10 +2313,17 @@ impl Vdbe {
                         };
                         if let FuncImpl::Connection(f) = func.imp.clone() {
                             let r = f(db, &mut self.mem[p2 as usize..p2 as usize + argc]);
-                            self.mem[p3 as usize].set_null();
-                            if let Err((rc, msg)) = r {
-                                self.set_error(msg);
-                                break 'run Abort::Error(rc);
+                            match r {
+                                Ok(mut m) => {
+                                    // (sqlite3VdbeChangeEncoding, as after any function.)
+                                    m.change_encoding(db.enc);
+                                    self.mem[p3 as usize] = m;
+                                }
+                                Err((rc, msg)) => {
+                                    self.mem[p3 as usize].set_null();
+                                    self.set_error(msg);
+                                    break 'run Abort::Error(rc);
+                                }
                             }
                             pc = next;
                             continue;
@@ -2794,7 +2801,8 @@ impl Vdbe {
                             P4::Str(z) => Some(z.clone()),
                             _ => None,
                         };
-                        let r = crate::sql::prepare::parse_schema(db, p1 as usize, w.as_deref());
+                        let r =
+                            crate::sql::prepare::parse_schema(db, p1 as usize, w.as_deref(), p5);
                         if w.is_none() {
                             self.expired = 0;
                         }

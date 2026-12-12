@@ -163,7 +163,18 @@ impl<'p, 'a> Grammar<'p, 'a> {
     /// Whether the CREATE actions build their objects: while a schema is
     /// read, or when code is generated.
     fn builds(&self) -> bool {
-        self.p.init_busy() || self.p.code_select
+        self.p.init_busy() || self.p.code_select || self.p.e_parse_mode != 0
+    }
+
+    /// `IN_RENAME_OBJECT && A`: map the name of the FROM item `s` made
+    /// to the token `t`.
+    fn map_src_name(&mut self, s: &Option<Box<SrcList>>, t: &Token) {
+        if self.p.in_rename_object() {
+            if let Some(s) = s {
+                let k = crate::sql::rename::key_opt_name(&s.a[0].z_name);
+                self.p.rename_token_map(k, t);
+            }
+        }
     }
 
     /// Print `f`'s trees under "#rule N", if tree tracing is on.
@@ -951,16 +962,22 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             116 | 131 /* dbnm ::=, indexed_opt ::= */ => Minor::Tok(no_token()),
             118 /* fullname ::= nm */ | 120 /* xfullname ::= nm */ => {
                 let t = r[0].minor.tok();
-                Minor::Src(src_list_append(self.p, None, Some(&t), None))
+                let s = src_list_append(self.p, None, Some(&t), None);
+                self.map_src_name(&s, &t);
+                Minor::Src(s)
             }
             119 /* fullname ::= nm DOT nm */ | 121 /* xfullname ::= nm DOT nm */ => {
                 let (a, b) = (r[0].minor.tok(), r[2].minor.tok());
-                Minor::Src(src_list_append(self.p, None, Some(&a), Some(&b)))
+                let s = src_list_append(self.p, None, Some(&a), Some(&b));
+                self.map_src_name(&s, &b);
+                Minor::Src(s)
             }
             122 /* xfullname ::= nm AS nm */ => {
                 let (a, z) = (r[0].minor.tok(), r[2].minor.tok());
                 let mut s = src_list_append(self.p, None, Some(&a), None);
-                if let Some(s) = &mut s {
+                if self.p.in_rename_object() {
+                    self.map_src_name(&s, &a);
+                } else if let Some(s) = &mut s {
                     s.a[0].z_alias = name_from_token(self.p, Some(&z));
                 }
                 Minor::Src(s)
@@ -968,7 +985,9 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             123 /* xfullname ::= nm DOT nm AS nm */ => {
                 let (a, b, z) = (r[0].minor.tok(), r[2].minor.tok(), r[4].minor.tok());
                 let mut s = src_list_append(self.p, None, Some(&a), Some(&b));
-                if let Some(s) = &mut s {
+                if self.p.in_rename_object() {
+                    self.map_src_name(&s, &b);
+                } else if let Some(s) = &mut s {
                     s.a[0].z_alias = name_from_token(self.p, Some(&z));
                 }
                 Minor::Src(s)
@@ -1210,6 +1229,9 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 let t2 = token_expr(self.p, tk::ID, &r[2].minor.tok());
                 let t3 = token_expr(self.p, tk::ID, &r[4].minor.tok());
                 let t4 = p_expr(self.p, tk::DOT, Some(t2), Some(t3));
+                if self.p.in_rename_object() {
+                    self.p.rename_token_remap(0, crate::sql::rename::key_expr(&t1));
+                }
                 Minor::Expr(Some(p_expr(self.p, tk::DOT, Some(t1), Some(t4))))
             }
             183 /* term ::= NULL|FLOAT|BLOB */ | 184 /* term ::= STRING */
@@ -1455,6 +1477,12 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     build::create_index(
                         self.p, Some(&x), Some(&d), src, l, u, Some(&s), w, so::ASC, ne, idxtype::APPDEF,
                     );
+                    if self.p.in_rename_object() {
+                        if let Some(ix) = self.p.new_index.first() {
+                            let k = crate::sql::rename::key_name(&ix.name);
+                            self.p.rename_token_map(k, &y);
+                        }
+                    }
                 }
                 Minor::None
             }
@@ -1925,13 +1953,16 @@ impl<'p, 'a> Grammar<'p, 'a> {
     }
 
     /// `expr in_op LP exprlist RP`
-    fn in_list(&mut self, a: Box<Expr>, not: i32, y: Option<Box<ExprList>>) -> Box<Expr> {
+    fn in_list(&mut self, mut a: Box<Expr>, not: i32, y: Option<Box<ExprList>>) -> Box<Expr> {
         let Some(mut y) = y else {
             // x IN () is false, and x NOT IN () true, unless x has a function
             // (which might be an aggregate).
             let mut b = expr(tk::STRING, Some(if not != 0 { b"true" } else { b"false" }));
             id_to_true_false(&mut b);
             return if !a.has(ep::HAS_FUNC) {
+                if self.p.in_rename_object() {
+                    crate::sql::rename::expr_unmap(self.p, Some(&mut a));
+                }
                 b
             } else {
                 p_expr(

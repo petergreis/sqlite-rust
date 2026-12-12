@@ -1,8 +1,8 @@
-//! ALTER TABLE (`alter.c`): the code generators.  Each rewrites the
-//! `CREATE` statements kept in `sqlite_schema` with nested UPDATEs that call
-//! the internal functions `sqlite_rename_table()`, `sqlite_drop_column()`
-//! and the rest; those functions run when the program does, and come with
-//! the SQL functions in Phase 7.
+//! ALTER TABLE (`alter.c`): the code generators, and the constraint
+//! functions they call.  Each generator rewrites the `CREATE` statements
+//! kept in `sqlite_schema` with nested UPDATEs that call the internal
+//! functions `sqlite_rename_table()`, `sqlite_drop_column()` and the
+//! rest; those that parse the statements are in `sql/rename.rs`.
 
 use super::ast::*;
 use super::build::{
@@ -14,15 +14,20 @@ use super::schema::{colflag, tf, Table, TableKind};
 use super::select::name_from_token;
 use super::tk;
 use crate::btree::meta;
+use crate::connection::Connection;
+use crate::error::ErrorCode;
 use crate::parse::token::Tk;
 use crate::parse::tokenize::get_token;
 use crate::printf::Arg;
+use crate::utf::Encoding;
 use crate::util::bstr::bstr;
 use crate::util::ctype::{is_quote, is_space};
 use crate::util::strings::strnicmp;
 use crate::vdbe::exec::OPFLAG_SAVEPOSITION;
 use crate::vdbe::mem::aff;
+use crate::vdbe::mem::datatype;
 use crate::vdbe::opcodes::op;
+use crate::vdbe::Mem;
 
 /// `INITFLAG_AlterRename`
 const INITFLAG_ALTER_RENAME: u16 = 0x0001;
@@ -774,4 +779,321 @@ pub fn add_constraint(
         ],
     );
     rename_reload_schema(p, i_db, INITFLAG_ALTER_DROP_CONS);
+}
+
+// ---------------------------------------------------------------------------
+// The SQL functions the ALTER TABLE programs call
+// ---------------------------------------------------------------------------
+
+/// A function result or error, for [`crate::vdbe::func::FuncImpl::Connection`].
+type FnResult = Result<Mem, (ErrorCode, Vec<u8>)>;
+
+/// `sqlite3_result_error(ctx, msg)`
+fn fn_error(msg: impl Into<Vec<u8>>) -> FnResult {
+    Err((ErrorCode::ERROR, msg.into()))
+}
+
+/// `sqlite3_result_error_code(ctx, rc)`
+fn fn_error_code(rc: ErrorCode) -> FnResult {
+    Err((rc, rc.errstr().as_bytes().to_vec()))
+}
+
+/// `sqlite3_result_text(ctx, z, -1, ...)`
+fn fn_text(z: &[u8]) -> FnResult {
+    let z = &z[..z.iter().position(|&c| c == 0).unwrap_or(z.len())];
+    Ok(Mem::from_text(z, Encoding::Utf8))
+}
+
+/// `sqlite3_value_text`
+fn arg_text(m: &mut Mem) -> Option<Vec<u8>> {
+    m.value_text(Encoding::Utf8).map(<[u8]>::to_vec)
+}
+
+/// `sqlite3GetToken(&z[off], &t)` (a NUL ends the text).
+fn token_at(z: &[u8], off: usize) -> (usize, Tk) {
+    get_token(z.get(off..).unwrap_or(&[]))
+}
+
+/// `getConstraintToken`: the length of the next token after spaces and
+/// comments, treating a parenthesized group as one `TK_LP` token.
+pub(crate) fn get_constraint_token(z: &[u8], off: usize) -> (usize, Tk) {
+    let mut i = 0;
+    let mut t;
+    loop {
+        let (n, tt) = token_at(z, off + i);
+        i += n;
+        t = tt;
+        if t != Tk::Space && t != Tk::Comment {
+            break;
+        }
+    }
+    if t == Tk::Lp {
+        let mut n_nest = 1;
+        while n_nest > 0 {
+            let (n, tt) = token_at(z, off + i);
+            i += n;
+            t = tt;
+            if t == Tk::Lp {
+                n_nest += 1;
+            } else if t == Tk::Rp {
+                t = Tk::Lp;
+                n_nest -= 1;
+            } else if t == Tk::Illegal {
+                break;
+            }
+        }
+    }
+    (i, t)
+}
+
+/// `getWhitespace`: the length of the spaces and comments at `z[off..]`.
+fn get_whitespace(z: &[u8], off: usize) -> usize {
+    let mut n_ret = 0;
+    loop {
+        let (n, t) = token_at(z, off + n_ret);
+        if t != Tk::Space && t != Tk::Comment {
+            return n_ret;
+        }
+        n_ret += n;
+    }
+}
+
+/// `getConstraint`: the length of the constraint whose first token
+/// (`e_tok`) has been read, up to the next constraint or the end of the
+/// column or table definition.
+fn get_constraint(z: &[u8], off: usize, mut e_tok: Tk) -> usize {
+    let mut i_off = 0;
+    if e_tok == Tk::Foreign {
+        i_off = get_constraint(z, off, Tk::Illegal);
+        let (n, t) = get_constraint_token(z, off + i_off);
+        i_off += n;
+        e_tok = t;
+    }
+    if e_tok == Tk::References {
+        let (n, _) = get_constraint_token(z, off + i_off);
+        i_off += n;
+    }
+    loop {
+        let (n, t) = get_constraint_token(z, off + i_off);
+        if matches!(
+            t,
+            Tk::Constraint
+                | Tk::Primary
+                | Tk::Not
+                | Tk::Unique
+                | Tk::Check
+                | Tk::Default
+                | Tk::Collate
+                | Tk::References
+                | Tk::Foreign
+                | Tk::Rp
+                | Tk::Comma
+                | Tk::Illegal
+                | Tk::As
+                | Tk::Generated
+        ) {
+            return i_off;
+        }
+        i_off += n;
+    }
+}
+
+/// `quotedCompare`: whether the possibly quoted `quote` names `cmp`
+/// (case-insensitively).  An illegal token never does.
+fn quoted_equal(t: Tk, quote: &[u8], cmp: &[u8]) -> bool {
+    if t == Tk::Illegal {
+        return false;
+    }
+    let q = &quote[..quote.iter().position(|&c| c == 0).unwrap_or(quote.len())];
+    let z = crate::util::strings::dequote(q).unwrap_or_else(|| q.to_vec());
+    crate::util::strings::str_icmp(&z, cmp) == 0
+}
+
+/// `skipCreateTable`: the offset just past the `(` of a CREATE TABLE.
+fn skip_create_table(z: &[u8]) -> Result<usize, (ErrorCode, Vec<u8>)> {
+    let mut off = 0;
+    loop {
+        let (n, t) = token_at(z, off);
+        off += n;
+        if t == Tk::Lp {
+            return Ok(off);
+        }
+        if t == Tk::Illegal {
+            return Err((
+                ErrorCode::CORRUPT,
+                ErrorCode::CORRUPT.errstr().as_bytes().to_vec(),
+            ));
+        }
+    }
+}
+
+/// `dropConstraintFunc`: `sqlite_drop_constraint(SQL, NAME)` removes the
+/// constraint NAME from the CREATE TABLE text SQL; with an integer N for
+/// NAME, the NOT NULL constraint of column N.
+pub fn drop_constraint_func(_db: &mut Connection, argv: &mut [Mem]) -> FnResult {
+    let Some(z) = arg_text(&mut argv[0]) else {
+        return Ok(Mem::null());
+    };
+    let mut i_off = skip_create_table(&z)?;
+    let (i_not_null, z_cons) = if argv[1].value_type() == datatype::INTEGER {
+        (argv[1].int_value() as i32, None)
+    } else {
+        (-1, arg_text(&mut argv[1]))
+    };
+    let z_cons = z_cons.map(|c| c[..c.iter().position(|&x| x == 0).unwrap_or(c.len())].to_vec());
+    let mut i_start = 0usize;
+    let mut i_end: i64 = 0;
+    let mut ii = 0;
+    while i_end == 0 {
+        loop {
+            i_start = i_off;
+            let (n, mut t) = get_constraint_token(&z, i_off);
+            i_off += n;
+            if t == Tk::Constraint && (z_cons.is_some() || i_not_null == ii) {
+                let mut cmp_eq = false;
+                i_off += get_whitespace(&z, i_off);
+                let (n_tok, tt) = get_constraint_token(&z, i_off);
+                if let Some(c) = &z_cons {
+                    cmp_eq = quoted_equal(tt, &z[i_off..i_off + n_tok], c);
+                }
+                i_off += n_tok;
+                let (n_tok, tt) = get_constraint_token(&z, i_off);
+                t = tt;
+                if matches!(
+                    t,
+                    Tk::Constraint
+                        | Tk::Default
+                        | Tk::Collate
+                        | Tk::Comma
+                        | Tk::Rp
+                        | Tk::Generated
+                        | Tk::As
+                ) {
+                    t = Tk::Check;
+                } else {
+                    i_off += n_tok;
+                    i_off += get_constraint(&z, i_off, t);
+                }
+                if cmp_eq || (i_not_null >= 0 && t == Tk::Not) {
+                    if t != Tk::Not && t != Tk::Check && t != Tk::References && t != Tk::Foreign {
+                        let c = z_cons.as_deref().unwrap_or_default();
+                        return fn_error(
+                            [b"constraint may not be dropped: ".as_slice(), c].concat(),
+                        );
+                    }
+                    i_end = i_off as i64;
+                    break;
+                }
+            } else if t == Tk::Not && i_not_null == ii {
+                i_end = (i_off + get_constraint(&z, i_off, Tk::Illegal)) as i64;
+                break;
+            } else if t == Tk::Rp || t == Tk::Illegal {
+                i_end = -1;
+                break;
+            } else if t == Tk::Comma {
+                break;
+            }
+        }
+        ii += 1;
+    }
+    if i_end <= 0 {
+        if let Some(c) = z_cons {
+            return fn_error([b"no such constraint: ".as_slice(), &c].concat());
+        }
+        // DROP NOT NULL on a column without one is a no-op.
+        return fn_text(&z);
+    }
+    let mut i_end = i_end as usize;
+    let mut space: &[u8] = b" ";
+    i_end += get_whitespace(&z, i_end);
+    let (_, t) = token_at(&z, i_end);
+    if t == Tk::Rp || t == Tk::Comma {
+        space = b"";
+        if i_start > 0 && z[i_start - 1] == b',' {
+            i_start -= 1;
+        }
+    }
+    let rest = z.get(i_end..).unwrap_or_default();
+    fn_text(&[&z[..i_start], space, rest].concat())
+}
+
+/// `addConstraintFunc`: `sqlite_add_constraint(SQL, CONS, ICOL)` adds the
+/// constraint text CONS to column ICOL of the CREATE TABLE text SQL, or
+/// as a table constraint if ICOL is negative.
+pub fn add_constraint_func(_db: &mut Connection, argv: &mut [Mem]) -> FnResult {
+    let z = arg_text(&mut argv[0]).unwrap_or_default();
+    let z_cons = arg_text(&mut argv[1]).unwrap_or_default();
+    let z_cons = &z_cons[..z_cons.iter().position(|&c| c == 0).unwrap_or(z_cons.len())];
+    let i_col = argv[2].int_value() as i32;
+    if argv[0].value_type() == datatype::NULL {
+        return Ok(Mem::null());
+    }
+    let mut i_off = skip_create_table(&z)?;
+    let mut t = Tk::Illegal;
+    let mut ii = 0;
+    while ii <= i_col || (i_col < 0 && t != Tk::Rp) {
+        let (n, _) = get_constraint_token(&z, i_off);
+        i_off += n;
+        loop {
+            let (n_tok, tt) = get_constraint_token(&z, i_off);
+            t = tt;
+            if t == Tk::Comma || t == Tk::Rp {
+                break;
+            }
+            if t == Tk::Illegal {
+                return fn_error_code(ErrorCode::CORRUPT);
+            }
+            i_off += n_tok;
+        }
+        ii += 1;
+    }
+    i_off += get_whitespace(&z, i_off);
+    let mut out = z[..i_off].to_vec();
+    if i_col < 0 {
+        out.push(b',');
+    }
+    out.push(b' ');
+    out.extend_from_slice(z_cons);
+    let rest = z.get(i_off..).unwrap_or_default();
+    out.extend_from_slice(&rest[..rest.iter().position(|&c| c == 0).unwrap_or(rest.len())]);
+    fn_text(&out)
+}
+
+/// `findConstraintFunc`: `sqlite_find_constraint(SQL, NAME)` is 1 if the
+/// CREATE TABLE text SQL has a constraint named NAME.
+pub fn find_constraint_func(_db: &mut Connection, argv: &mut [Mem]) -> FnResult {
+    let (Some(z), Some(c)) = (arg_text(&mut argv[0]), arg_text(&mut argv[1])) else {
+        return Ok(Mem::null());
+    };
+    let c = &c[..c.iter().position(|&x| x == 0).unwrap_or(c.len())];
+    let mut i_off = 0;
+    loop {
+        let (n, t) = token_at(&z, i_off);
+        i_off += n;
+        if t == Tk::Lp || t == Tk::Illegal {
+            break;
+        }
+    }
+    loop {
+        let (n, t) = get_constraint_token(&z, i_off);
+        i_off += n;
+        if t == Tk::Constraint {
+            i_off += get_whitespace(&z, i_off);
+            let (n_tok, t) = get_constraint_token(&z, i_off);
+            if quoted_equal(t, &z[i_off..i_off + n_tok], c) {
+                return Ok(Mem::from_int(1));
+            }
+        } else if t == Tk::Illegal {
+            break;
+        }
+    }
+    Ok(Mem::from_int(0))
+}
+
+/// `failConstraintFunc`: `sqlite_fail(MSG, CODE)` fails with MSG and the
+/// error code CODE.
+pub fn fail_func(_db: &mut Connection, argv: &mut [Mem]) -> FnResult {
+    let msg = arg_text(&mut argv[0]).unwrap_or_default();
+    let code = argv[1].int_value() as i32;
+    Err((ErrorCode(code), msg))
 }

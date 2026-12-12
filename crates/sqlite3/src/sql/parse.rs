@@ -12,6 +12,27 @@ use super::schema::{Table, Trigger};
 /// have names.
 const VNBMC: usize = 2;
 
+/// `PARSE_MODE_*`: what [`Parse::e_parse_mode`] says the parse is for.
+pub mod parse_mode {
+    /// `PARSE_MODE_NORMAL`
+    pub const NORMAL: u8 = 0;
+    /// `PARSE_MODE_DECLARE_VTAB`
+    pub const DECLARE_VTAB: u8 = 1;
+    /// `PARSE_MODE_RENAME`
+    pub const RENAME: u8 = 2;
+    /// `PARSE_MODE_UNMAP`
+    pub const UNMAP: u8 = 3;
+}
+
+/// `RenameToken`: the token an object (by address) was parsed from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenameToken {
+    /// `p`: the object's key (0: forgotten).
+    pub p: usize,
+    /// `t`
+    pub t: Token,
+}
+
 /// The state of one compilation (`Parse`).
 #[derive(Debug)]
 pub struct Parse<'a> {
@@ -67,6 +88,16 @@ pub struct Parse<'a> {
     pub new_trigger: Option<Box<Trigger>>,
     /// `pNewTable`: the table a CREATE TABLE or VIEW is building.
     pub new_table: Option<Box<Table>>,
+    /// `pNewIndex`: in a rename parse, the index a CREATE INDEX built
+    /// (and, after a CREATE TABLE, its UNIQUE and PRIMARY KEY indexes are
+    /// on the table).
+    pub new_index: Vec<Box<super::schema::Index>>,
+    /// `eParseMode`: [`parse_mode`].
+    pub e_parse_mode: u8,
+    /// `pRename`: in a rename parse, which token each name or expression
+    /// came from (the newest first).  The keys are the addresses of the
+    /// objects (see [`super::rename`]), as C uses its pointers.
+    pub rename: Vec<RenameToken>,
     /// `u1.cr.constraintName`
     pub constraint_name: Token,
     /// `sNameToken`: the name of the object a CREATE makes.
@@ -346,6 +377,9 @@ impl<'a> Parse<'a> {
             subq_columns: Vec::new(),
             subq_subrtns: Vec::new(),
             unsupported: None,
+            new_index: Vec::new(),
+            e_parse_mode: 0,
+            rename: Vec::new(),
         }
     }
 
@@ -384,6 +418,27 @@ impl<'a> Parse<'a> {
         self.z_err_msg = Some(msg);
         self.rc = ErrorCode::ERROR;
         self.with.clear();
+    }
+
+    /// `IN_RENAME_OBJECT`: parsing to rename something (ALTER TABLE).
+    pub fn in_rename_object(&self) -> bool {
+        self.e_parse_mode >= parse_mode::RENAME
+    }
+
+    /// `sqlite3RenameTokenMap`: remember that the object `key` came from
+    /// token `t`.
+    pub fn rename_token_map(&mut self, key: usize, t: &Token) {
+        if self.e_parse_mode != parse_mode::UNMAP {
+            self.rename.insert(0, RenameToken { p: key, t: *t });
+        }
+    }
+
+    /// `sqlite3RenameTokenRemap`: the token of object `from` now belongs
+    /// to object `to` (0: to none).
+    pub fn rename_token_remap(&mut self, to: usize, from: usize) {
+        if let Some(r) = self.rename.iter_mut().find(|r| r.p == from) {
+            r.p = to;
+        }
     }
 
     /// `db->init.busy`: whether a schema is being read.

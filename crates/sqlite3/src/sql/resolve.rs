@@ -523,6 +523,9 @@ impl Resolver<'_, '_> {
                             continue;
                         }
                     }
+                    if self.p.in_rename_object() && it.z_alias.is_some() {
+                        self.p.rename_token_remap(0, super::rename::key_ytab(e));
+                    }
                 }
                 if let Some(j) = self.column_index(k, &tref, z_col) {
                     let mut skip = false;
@@ -626,8 +629,18 @@ impl Resolver<'_, '_> {
                         if i_col < n_col {
                             cnt += 1;
                             m = None;
-                            e.i_table = reg_data + i32::from(ut.column_to_storage(i_col as i16));
-                            e_new_op = tk::REGISTER;
+                            if self.p.in_rename_object() {
+                                e.i_column = i_col as i16;
+                                e.y = ExprY::Tab(TabRef::Schema {
+                                    i_db: ut.i_db,
+                                    name: ut.name.clone(),
+                                });
+                                e_new_op = tk::COLUMN;
+                            } else {
+                                e.i_table =
+                                    reg_data + i32::from(ut.column_to_storage(i_col as i16));
+                                e_new_op = tk::REGISTER;
+                            }
                         }
                     }
                 }
@@ -727,6 +740,9 @@ impl Resolver<'_, '_> {
                             return Wrc::Abort;
                         }
                         self.resolve_alias(k, j, e, n_subquery);
+                        if self.p.in_rename_object() {
+                            self.p.rename_token_remap(0, super::rename::key_expr(e));
+                        }
                         // lookupname_end
                         for c in &mut self.stack[k..] {
                             c.n_ref += 1;
@@ -900,7 +916,8 @@ impl Resolver<'_, '_> {
                 {
                     no_such_func = 2;
                     def = None;
-                } else if d.flags & (func::DIRECT | func::UNSAFE) != 0 {
+                } else if d.flags & (func::DIRECT | func::UNSAFE) != 0 && !self.p.in_rename_object()
+                {
                     if self.top().nc_flags & ncf::FROM_DDL != 0 {
                         e.flags |= ep::FROM_DDL;
                     }
@@ -914,50 +931,53 @@ impl Resolver<'_, '_> {
                 }
             }
         }
-        let nc_flags = self.top().nc_flags;
-        if def.as_ref().is_some_and(|d| !d.has_value) && has_win {
-            self.p.error_msg(format!(
-                "{}() may not be used as a window function",
-                fname()
-            ));
-            self.top().n_nc_err += 1;
-        } else if (is_agg && nc_flags & ncf::ALLOW_AGG == 0)
-            || (is_agg && def.as_ref().is_some_and(|d| d.flags & func::WINDOW != 0) && !has_win)
-            || (is_agg && has_win && nc_flags & ncf::ALLOW_WIN == 0)
-        {
-            let z_type = if def.as_ref().is_some_and(|d| d.flags & func::WINDOW != 0) || has_win {
-                "window"
-            } else {
-                "aggregate"
-            };
-            self.p
-                .error_msg(format!("misuse of {z_type} function {}()", fname()));
-            self.top().n_nc_err += 1;
-            is_agg = false;
-        } else if no_such_func != 0
-            && (self.p.db.init.busy == 0 || (no_such_func == 2 && self.p.db.init.busy == 2))
-        {
-            self.p.error_msg(format!("no such function: {}", fname()));
-            self.top().n_nc_err += 1;
-        } else if wrong_num_args {
-            self.p.error_msg(format!(
-                "wrong number of arguments to function {}()",
-                fname()
-            ));
-            self.top().n_nc_err += 1;
-        } else if !is_agg && e.has(ep::WIN_FUNC) {
-            self.p.error_msg(format!(
-                "FILTER may not be used with non-aggregate {}()",
-                fname()
-            ));
-            self.top().n_nc_err += 1;
-        } else if !is_agg && e.left.is_some() {
-            order_by_aggregate_error(self.p, e);
-            self.top().n_nc_err += 1;
-        }
-        if is_agg {
-            let clear = ncf::ALLOW_WIN | if has_win { 0 } else { ncf::ALLOW_AGG };
-            self.top().nc_flags &= !clear;
+        if !self.p.in_rename_object() {
+            let nc_flags = self.top().nc_flags;
+            if def.as_ref().is_some_and(|d| !d.has_value) && has_win {
+                self.p.error_msg(format!(
+                    "{}() may not be used as a window function",
+                    fname()
+                ));
+                self.top().n_nc_err += 1;
+            } else if (is_agg && nc_flags & ncf::ALLOW_AGG == 0)
+                || (is_agg && def.as_ref().is_some_and(|d| d.flags & func::WINDOW != 0) && !has_win)
+                || (is_agg && has_win && nc_flags & ncf::ALLOW_WIN == 0)
+            {
+                let z_type = if def.as_ref().is_some_and(|d| d.flags & func::WINDOW != 0) || has_win
+                {
+                    "window"
+                } else {
+                    "aggregate"
+                };
+                self.p
+                    .error_msg(format!("misuse of {z_type} function {}()", fname()));
+                self.top().n_nc_err += 1;
+                is_agg = false;
+            } else if no_such_func != 0
+                && (self.p.db.init.busy == 0 || (no_such_func == 2 && self.p.db.init.busy == 2))
+            {
+                self.p.error_msg(format!("no such function: {}", fname()));
+                self.top().n_nc_err += 1;
+            } else if wrong_num_args {
+                self.p.error_msg(format!(
+                    "wrong number of arguments to function {}()",
+                    fname()
+                ));
+                self.top().n_nc_err += 1;
+            } else if !is_agg && e.has(ep::WIN_FUNC) {
+                self.p.error_msg(format!(
+                    "FILTER may not be used with non-aggregate {}()",
+                    fname()
+                ));
+                self.top().n_nc_err += 1;
+            } else if !is_agg && e.left.is_some() {
+                order_by_aggregate_error(self.p, e);
+                self.top().n_nc_err += 1;
+            }
+            if is_agg {
+                let clear = ncf::ALLOW_WIN | if has_win { 0 } else { ncf::ALLOW_AGG };
+                self.top().nc_flags &= !clear;
+            }
         }
         if let ExprX::List(l) = &mut e.x {
             walk_expr_list(self, Some(l));
@@ -969,14 +989,16 @@ impl Resolver<'_, '_> {
                 }
             }
             if has_win && self.p.n_err == 0 {
-                let d = def.expect("a window function");
+                let d = def.clone();
                 let ExprY::Win(win) = &mut e.y else {
                     unreachable!()
                 };
                 // sqlite3WindowUpdate
-                let defn = self.top().win_defn.take();
-                window_update(self.p, defn.as_deref(), win, &d);
-                self.top().win_defn = defn;
+                if let (false, Some(d)) = (self.p.in_rename_object(), &d) {
+                    let defn = self.top().win_defn.take();
+                    window_update(self.p, defn.as_deref(), win, d);
+                    self.top().win_defn = defn;
+                }
                 walk_expr_list(self, win.partition.as_deref_mut());
                 walk_expr_list(self, win.order_by.as_deref_mut());
                 walk_expr(self, win.filter.as_deref_mut());
@@ -1144,6 +1166,12 @@ pub fn window_update(
 }
 
 impl Walker for Resolver<'_, '_> {
+    /// (C's walkers that know their parse walk window definitions in a
+    /// rename.)
+    fn walks_win_defn(&self) -> bool {
+        self.p.in_rename_object()
+    }
+
     /// `resolveExprStep`
     fn expr(&mut self, e: &mut Expr) -> Wrc {
         match e.op {
@@ -1161,6 +1189,9 @@ impl Walker for Resolver<'_, '_> {
                 let an_ref: Vec<i32> = self.stack.iter().rev().take(8).map(|c| c.n_ref).collect();
                 if let Some(l) = e.left.as_deref_mut() {
                     walk_expr_nn(self, l);
+                }
+                if self.p.in_rename_object() {
+                    return Wrc::Prune;
                 }
                 if e.left
                     .as_deref()
@@ -1181,6 +1212,7 @@ impl Walker for Resolver<'_, '_> {
                 return Wrc::Prune;
             }
             tk::ID | tk::DOT => {
+                let mut rename_keys = None;
                 let (z_db, z_tab, col, dq);
                 if e.op == tk::ID {
                     z_db = None;
@@ -1191,17 +1223,27 @@ impl Walker for Resolver<'_, '_> {
                     self.not_valid_if("the \".\" operator", ncf::IDX_EXPR | ncf::GEN_COL, None);
                     let left = e.left.as_deref().expect("a table name");
                     let right = e.right.as_deref().expect("a column name");
+                    use super::rename::key_expr;
                     if right.op == tk::ID {
                         z_db = None;
                         z_tab = left.token.clone();
                         col = right.token.clone().unwrap_or_default();
                         dq = right.has(ep::DBL_QUOTED);
+                        rename_keys = Some((key_expr(right), key_expr(left)));
                     } else {
                         z_db = left.token.clone();
-                        z_tab = right.left.as_deref().and_then(|x| x.token.clone());
+                        let l2 = right.left.as_deref();
+                        z_tab = l2.and_then(|x| x.token.clone());
                         let r = right.right.as_deref().expect("a column name");
                         col = r.token.clone().unwrap_or_default();
                         dq = r.has(ep::DBL_QUOTED);
+                        rename_keys = l2.map(|l2| (key_expr(r), key_expr(l2)));
+                    }
+                }
+                if self.p.in_rename_object() {
+                    if let Some((kr, kl)) = rename_keys {
+                        self.p.rename_token_remap(super::rename::key_expr(e), kr);
+                        self.p.rename_token_remap(super::rename::key_ytab(e), kl);
                     }
                 }
                 return self.lookup_name(z_db, z_tab, dq, &col, e);
@@ -1582,6 +1624,24 @@ impl Resolver<'_, '_> {
                 }
             }
         }
+        if self.p.in_rename_object() {
+            let mut defn = self.top().win_defn.take();
+            let mut failed = false;
+            let mut w = defn.as_deref_mut();
+            while let Some(x) = w {
+                if self.resolve_expr_list_names(x.order_by.as_deref_mut())
+                    || self.resolve_expr_list_names(x.partition.as_deref_mut())
+                {
+                    failed = true;
+                    break;
+                }
+                w = x.next_win.as_deref_mut();
+            }
+            self.top().win_defn = defn;
+            if failed {
+                return true;
+            }
+        }
         self.top().nc_flags |= ncf::ALLOW_AGG | ncf::ALLOW_WIN;
         if p.sel_flags & sf::CONVERTED != 0 {
             let src = self.top().src.as_mut();
@@ -1678,6 +1738,9 @@ pub fn resolve_order_group_by_alias(
     z_type: &str,
 ) -> bool {
     let Some(ob) = ob else { return false };
+    if p.in_rename_object() {
+        return false;
+    }
     if ob.a.len() as i64 > i64::from(p.limit(crate::connection::limit::COLUMN)) {
         p.error_msg(format!("too many terms in {z_type} BY clause"));
         return true;
@@ -1777,9 +1840,21 @@ fn compound_order_by(p: &mut Parse, s: &mut Select, ob: &mut ExprList) -> bool {
                 if i_col == 0 {
                     let mut dup = expr_dup(e);
                     i_col = order_by_term_to_expr_list(p, sel, &mut dup);
+                    if p.in_rename_object() && i_col > 0 {
+                        // (So that ALTER TABLE can edit the column names
+                        // in the term itself.)
+                        let em = super::expr::skip_collate_and_likely_mut(
+                            ob.a[i].expr.as_deref_mut().expect("a term"),
+                        );
+                        order_by_term_to_expr_list(p, sel, em);
+                    }
                 }
             }
-            if i_col > 0 {
+            if i_col > 0 && p.in_rename_object() {
+                let it = &mut ob.a[i];
+                it.i_order_by_col = i_col as u16;
+                it.done = true;
+            } else if i_col > 0 {
                 let mut n = expr_int32(i_col as i32);
                 let it = &mut ob.a[i];
                 let top = it.expr.as_deref_mut().expect("a term");

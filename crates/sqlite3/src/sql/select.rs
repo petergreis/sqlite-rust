@@ -159,6 +159,16 @@ pub fn append_from_term(
         return None;
     }
     let mut list = src_list_append(p, list, table, database)?;
+    if p.in_rename_object() {
+        let item = list.a.last().expect("an item");
+        if item.z_name.is_some() {
+            let tok = match database {
+                Some(d) if d.z.is_some() => d,
+                _ => table.expect("a table name"),
+            };
+            p.rename_token_map(super::rename::key_opt_name(&item.z_name), tok);
+        }
+    }
     let alias_name = if alias.n > 0 {
         name_from_token(p, Some(alias))
     } else {
@@ -250,9 +260,15 @@ pub fn append_list(p: &mut Parse, mut p1: Box<SrcList>, p2: Option<Box<SrcList>>
 }
 
 /// `sqlite3IdListAppend`
-pub fn id_list_append(p: &Parse, list: Option<Box<IdList>>, t: &Token) -> Box<IdList> {
+pub fn id_list_append(p: &mut Parse, list: Option<Box<IdList>>, t: &Token) -> Box<IdList> {
     let mut l = list.unwrap_or_default();
     l.a.push(name_from_token(p, Some(t)));
+    if p.in_rename_object() {
+        if let Some(Some(n)) = l.a.last() {
+            let k = super::rename::key_name(n);
+            p.rename_token_map(k, t);
+        }
+    }
     l
 }
 

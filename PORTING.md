@@ -894,7 +894,7 @@ statements see the tables earlier ones made), run in order.  The steps:
 | `window.c` (the tree builders) | `sql/window.rs` | ✅ | `sqlite3WindowAlloc`, `WindowAssemble`, `WindowChain`, `WindowAttach`, `windowFind`, `WindowOffsetExpr`. |
 | `window.c` (the rewrite and the code) | `sql/window_code.rs` | 8a ✅ | See step 8 above. |
 | `build.c` (transactions and savepoints) | `sql/trans.rs` | 8b ✅ | See step 8 above.  The authorizer comes with Phase 7. |
-| `alter.c` (code generation) | `sql/alter.rs` | 8h | The SQL functions (`renameColumnFunc` and the rest, with the rename-token map) come with Phase 7.  See step 8 above. |
+| `alter.c` | `sql/alter.rs`, `sql/rename.rs` | ✅ | The code generators (8h) and, since Phase 7, the SQL functions: the constraint ones (`sqlite_drop_constraint()` ...) in `alter.rs`, and the rename-token machinery with `sqlite_rename_column()`, `sqlite_rename_table()`, `sqlite_rename_quotefix()`, `sqlite_rename_test()` and `sqlite_drop_column()` in `rename.rs`. |
 | `pragma.c`, `pragma.h` | `sql/pragma.rs`, `sql/pragma_tab.rs` | 8f, 8g (most) | See step 8 above. |
 | `analyze.c` (ANALYZE's code) | `sql/analyze_code.rs` | 8e ✅ | See step 8 above. |
 | `trigger.c` (CREATE TRIGGER's code), `attach.c` (`codeAttach`), `vacuum.c` (`sqlite3Vacuum`), `build.c` (`sqlite3Reindex`) | `sql/trigger.rs`, `sql/attach.rs`, `sql/vacuum.rs`, `sql/build.rs` | 8d ✅ | See step 8 above. |
@@ -1086,12 +1086,13 @@ Checks for step 8:
   could not be yet: `bAscKeyBug` is only set on indexes C fills again
   with REINDEX (caught after 8d), and `DBFLAG_PreferBuiltin` only matters
   once applications can define functions (Phase 7).
-* Phase 7 steps 1 to 3: 18,063 statements run with the same results as
-  C (`golden_exec`; about 600 of them from `exec_extra.sql`: every
+* Phase 7 steps 1 to 3: 18,604 statements run with the same results as
+  C (`golden_exec`; about 660 of them from `exec_extra.sql`: every
   function of `func.c`, the 434 `datetest` cases of `date.test` and
-  `date3.test`, VACUUM in its forms, and the JSON functions), 4,202
-  skipped after something not supported yet: CREATE VIRTUAL TABLE (58
-  scripts), ALTER TABLE's functions and a few PRAGMAs.  The code test still matches all
+  `date3.test`, VACUUM in its forms, the JSON functions, and ALTER TABLE
+  renaming and dropping across tables, indexes, views and triggers),
+  3,716 skipped after something not supported yet: CREATE VIRTUAL TABLE
+  (61 scripts) and a few PRAGMAs.  The code test still matches all
   21,233 statements.
 * After 8h: 21,233 statements compared (17,029 programs, 4,204
   errors), all matching: the corpus's ALTER TABLE statements (182 of 184;
@@ -1340,8 +1341,24 @@ Steps:
    gives the function context in the middle of building a string are
    held in the `JsonString` until the function returns.  `iDepth` stays
    a wrapping `u16`, as `jsonCreateEditSubstructure` can take it below
-   zero.  Still to come: `sqlite3_create_function_v2` and collations
-   (`callback.c`), `carray.c`, and the ALTER TABLE functions.
+   zero.  Then ALTER TABLE's functions: the constraint editors work on
+   tokens alone; the renames parse each CREATE statement in
+   `PARSE_MODE_RENAME` (`Parse::e_parse_mode`), where the parser, the
+   name resolver, `build.c`'s actions and the trigger builder remember
+   which token each name came from (`Parse::rename`, C's `pRename`) and
+   keep the trees they would otherwise copy, as C's 65 `IN_RENAME_OBJECT`
+   tests have them do.  C keys that map by pointer; the port keys it by
+   address too (`sql/rename.rs`): an `Expr` node's, a name's text's (a
+   `Vec<u8>` keeps its buffer while moved), or one past an object's for
+   a second key on it.  Keys are only compared.  Where C compares a
+   name's table by pointer (`pExpr->y.pTab == pTab`), the port compares
+   `TabRef`s, `Owner` standing for the table whose CHECK, index or
+   generated column is walked.  Functions that need the connection
+   (`FuncImpl::Connection`) now return a value.  `OP_ParseSchema` passes
+   its P5 (`INITFLAG_Alter*`) on, so a schema an ALTER broke is reported
+   as C does ("error in table t after drop column: ...").  Still to
+   come: `sqlite3_create_function_v2` and collations (`callback.c`) and
+   `carray.c`.
 3. ✅ A results golden test (`tools/golden/exec_golden.c`, built with the
    unpatched amalgamation of a default build; `tests/golden_exec.rs`):
    both run the corpus, a new in-memory database per script, and compare

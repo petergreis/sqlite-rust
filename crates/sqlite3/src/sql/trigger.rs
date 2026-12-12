@@ -113,7 +113,7 @@ pub fn begin_trigger(
     if check_object_name(p, &z_name, b"trigger", &tab.name) {
         return;
     }
-    if p.db.dbs[i_db].schema.trig_hash.find(&z_name).is_some() {
+    if !p.in_rename_object() && p.db.dbs[i_db].schema.trig_hash.find(&z_name).is_some() {
         if !no_err {
             let n = bstr(p.text(&name_tok));
             p.error_msg(format!("trigger {n} already exists"));
@@ -153,9 +153,22 @@ pub fn begin_trigger(
     } else {
         tr_tm
     };
+    let rename = p.in_rename_object();
+    let tab_table = table.a[0].z_name.clone().unwrap_or_default();
+    if rename {
+        p.rename_token_remap(
+            super::rename::key_name(&tab_table),
+            super::rename::key_opt_name(&table.a[0].z_name),
+        );
+    }
+    let when = if rename {
+        when
+    } else {
+        expr_dup_flags(when.as_deref(), true)
+    };
     p.new_trigger = Some(Box::new(Trigger {
         name: z_name,
-        table: table.a[0].z_name.clone().unwrap_or_default(),
+        table: tab_table,
         op,
         tr_tm: if tr_tm == tk::BEFORE {
             TRIGGER_BEFORE
@@ -163,7 +176,7 @@ pub fn begin_trigger(
             TRIGGER_AFTER
         },
         b_returning: false,
-        when: expr_dup_flags(when.as_deref(), true),
+        when,
         columns,
         i_db,
         i_tab_db,
@@ -193,6 +206,10 @@ pub fn finish_trigger(p: &mut Parse, steps: Vec<TriggerStep>, all: Token) {
     let name = trig.name.clone();
     let mut fix = DbFixer::new(p, i_db, "trigger", name.clone());
     if fix.fix_trigger_steps(&mut trig.steps) || fix.fix_expr(trig.when.as_deref_mut()) {
+        return;
+    }
+    if p.in_rename_object() {
+        p.new_trigger = Some(trig);
         return;
     }
     if !p.init_busy() {
@@ -252,9 +269,16 @@ fn step_allocate(
         );
         return None;
     }
+    let src = src_list_dup(&tab, true);
+    if p.in_rename_object() {
+        p.rename_token_remap(
+            super::rename::key_opt_name(&src.a[0].z_name),
+            super::rename::key_opt_name(&tab.a[0].z_name),
+        );
+    }
     Some(TriggerStep {
         op,
-        src: Some(src_list_dup(&tab, true)),
+        src: Some(src),
         span: Some(trigger_span_dup(&p.sql, start, end)),
         ..Default::default()
     })
@@ -289,7 +313,11 @@ pub fn insert_step(
     end: usize,
 ) -> Option<TriggerStep> {
     let mut st = step_allocate(p, tk::INSERT, tab, start, end)?;
-    st.select = select.as_deref().map(|s| select_dup(s, true));
+    st.select = if p.in_rename_object() {
+        select
+    } else {
+        select.as_deref().map(|s| select_dup(s, true))
+    };
     st.id_list = columns;
     st.orconf = orconf;
     if let Some(u) = &upsert {
@@ -312,11 +340,20 @@ pub fn update_step(
     end: usize,
 ) -> Option<TriggerStep> {
     let mut st = step_allocate(p, tk::UPDATE, tab, start, end)?;
-    st.expr_list = list.as_deref().map(|l| list_dup_flags(l, true));
-    st.where_ = expr_dup_flags(where_.as_deref(), true);
+    let rename = p.in_rename_object();
+    let mut from_dup;
+    if rename {
+        st.expr_list = list;
+        st.where_ = where_;
+        from_dup = from;
+    } else {
+        st.expr_list = list.as_deref().map(|l| list_dup_flags(l, true));
+        st.where_ = expr_dup_flags(where_.as_deref(), true);
+        from_dup = from.as_deref().map(|f| src_list_dup(f, true));
+    }
     st.orconf = orconf;
-    let mut from_dup = from.as_deref().map(|f| src_list_dup(f, true));
-    if let Some(fd) = from_dup.take() {
+    let wrap = if rename { None } else { from_dup.take() };
+    if let Some(fd) = wrap {
         let sub = select_new(
             p,
             None,
@@ -355,7 +392,11 @@ pub fn delete_step(
     end: usize,
 ) -> Option<TriggerStep> {
     let mut st = step_allocate(p, tk::DELETE, tab, start, end)?;
-    st.where_ = expr_dup_flags(where_.as_deref(), true);
+    st.where_ = if p.in_rename_object() {
+        where_
+    } else {
+        expr_dup_flags(where_.as_deref(), true)
+    };
     st.orconf = oe::DEFAULT;
     Some(st)
 }

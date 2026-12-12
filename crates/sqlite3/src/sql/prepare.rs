@@ -41,6 +41,9 @@ struct InitData {
     rc: ErrorCode,
     err: Option<Vec<u8>>,
     mx_page: u32,
+    /// `mInitFlags`: `INITFLAG_Alter*` while ALTER TABLE reloads a
+    /// schema.
+    m_init_flags: u16,
 }
 
 /// The text of a column, as C's `sqlite3_exec` hands it on: up to the
@@ -51,8 +54,29 @@ fn cstr(v: &Option<Vec<u8>>) -> Option<&[u8]> {
 }
 
 /// `corruptSchema`: the first error is kept.
-fn corrupt_schema(db: &Connection, d: &mut InitData, name: Option<&[u8]>, extra: Option<&[u8]>) {
+fn corrupt_schema(
+    db: &Connection,
+    d: &mut InitData,
+    ty: Option<&[u8]>,
+    name: Option<&[u8]>,
+    extra: Option<&[u8]>,
+) {
     if d.err.is_some() {
+        return;
+    }
+    if d.m_init_flags & 0x0007 != 0 {
+        const ALTER_TYPE: [&[u8]; 4] =
+            [b"rename", b"drop column", b"add column", b"drop constraint"];
+        let mut z = b"error in ".to_vec();
+        z.extend_from_slice(ty.unwrap_or_default());
+        z.push(b' ');
+        z.extend_from_slice(name.unwrap_or_default());
+        z.extend_from_slice(b" after ");
+        z.extend_from_slice(ALTER_TYPE[usize::from(d.m_init_flags & 0x0007) - 1]);
+        z.extend_from_slice(b": ");
+        z.extend_from_slice(extra.unwrap_or_default());
+        d.err = Some(z);
+        d.rc = ErrorCode::ERROR;
         return;
     }
     if db.flags & flags::WRITE_SCHEMA != 0 {
@@ -101,7 +125,7 @@ fn init_callback(db: &mut Connection, d: &mut InitData, argv: &SchemaRow) -> boo
     let a: [Option<&[u8]>; 5] = std::array::from_fn(|i| cstr(&argv[i]));
     let is_create = a[4].is_some_and(|s| s.len() >= 2 && s[..2].eq_ignore_ascii_case(b"cr"));
     if a[3].is_none() {
-        corrupt_schema(db, d, a[1], None);
+        corrupt_schema(db, d, a[0], a[1], None);
     } else if is_create {
         let sql = a[4].expect("the sql");
         let saved = db.init.i_db;
@@ -110,12 +134,12 @@ fn init_callback(db: &mut Connection, d: &mut InitData, argv: &SchemaRow) -> boo
             Some(n) => {
                 db.init.new_tnum = n;
                 if n > d.mx_page && d.mx_page > 0 {
-                    corrupt_schema(db, d, a[1], Some(b"invalid rootpage"));
+                    corrupt_schema(db, d, a[0], a[1], Some(b"invalid rootpage"));
                 }
             }
             None => {
                 db.init.new_tnum = 0;
-                corrupt_schema(db, d, a[1], Some(b"invalid rootpage"));
+                corrupt_schema(db, d, a[0], a[1], Some(b"invalid rootpage"));
             }
         }
         db.init.orphan_trigger = false;
@@ -132,22 +156,22 @@ fn init_callback(db: &mut Connection, d: &mut InitData, argv: &SchemaRow) -> boo
                     d.rc = rc;
                 }
                 if rc != ErrorCode::INTERRUPT && rc.0 & 0xff != ErrorCode::LOCKED.0 {
-                    corrupt_schema(db, d, a[1], Some(&msg));
+                    corrupt_schema(db, d, a[0], a[1], Some(&msg));
                 }
             }
         } else if tail < sql.len() {
-            corrupt_schema(db, d, a[1], None);
+            corrupt_schema(db, d, a[0], a[1], None);
         }
         db.init.az_init = Default::default();
     } else if a[1].is_none() || a[4].is_some_and(|s| !s.is_empty()) {
-        corrupt_schema(db, d, a[1], None);
+        corrupt_schema(db, d, a[0], a[1], None);
     } else {
         // An index made by a UNIQUE or PRIMARY KEY constraint: its row
         // gives its root page.
         let z_db = db.dbs[i_db].name.clone().into_bytes();
         let name = a[1].expect("the name");
         match find_index(db, name, Some(&z_db)).map(|(d, _, x)| (d, x.name.clone())) {
-            None => corrupt_schema(db, d, a[1], Some(b"orphan index")),
+            None => corrupt_schema(db, d, a[0], a[1], Some(b"orphan index")),
             Some((di, xn)) => {
                 let tnum = get_uint32(a[3].expect("the rootpage"));
                 let x = db.dbs[di].schema.find_index_mut(&xn).expect("the index");
@@ -156,7 +180,7 @@ fn init_callback(db: &mut Connection, d: &mut InitData, argv: &SchemaRow) -> boo
                 let t = db.dbs[di].schema.tbl_hash.find(&table).expect("the table");
                 let dup = t.indexes.iter().filter(|o| o.tnum == tnum).count() > 1;
                 if tnum_bad(tnum, d.mx_page) || dup {
-                    corrupt_schema(db, d, a[1], Some(b"invalid rootpage"));
+                    corrupt_schema(db, d, a[0], a[1], Some(b"invalid rootpage"));
                 }
             }
         }
@@ -299,13 +323,26 @@ pub fn init_one(
     i_db: usize,
     src: RowSource,
 ) -> Result<(), (ErrorCode, Option<Vec<u8>>)> {
+    init_one_flags(db, i_db, src, 0)
+}
+
+/// [`init_one`] with `mInitFlags`.
+fn init_one_flags(
+    db: &mut Connection,
+    i_db: usize,
+    src: RowSource,
+    m_init_flags: u16,
+) -> Result<(), (ErrorCode, Option<Vec<u8>>)> {
     let fixed = db.m_db_flags & DBFLAG_ENCODING_FIXED;
-    db.init.busy = 1;
+    // (2: an ALTER TABLE's reload, stricter about function names; C tests
+    // the INITFLAG_AlterAdd bits, so a rename or drop column is one too.)
+    db.init.busy = 1 + u8::from(m_init_flags & 0x0003 != 0);
     let mut d = InitData {
         i_db,
         rc: ErrorCode::OK,
         err: None,
         mx_page: 0,
+        m_init_flags,
     };
     let tab = schema_table(i_db).to_vec();
     let first: SchemaRow = [
@@ -677,11 +714,12 @@ pub fn parse_schema(
     db: &mut Connection,
     i_db: usize,
     where_: Option<&[u8]>,
+    p5: u16,
 ) -> Result<(), (ErrorCode, Option<Vec<u8>>)> {
     let Some(w) = where_ else {
         db.dbs[i_db].schema_clear();
         db.m_db_flags &= !DBFLAG_SCHEMA_KNOWN_OK;
-        let r = init_one(db, i_db, RowSource::File);
+        let r = init_one_flags(db, i_db, RowSource::File, p5);
         db.m_db_flags |= DBFLAG_SCHEMA_CHANGE;
         return r;
     };
@@ -700,6 +738,7 @@ pub fn parse_schema(
         rc: ErrorCode::OK,
         err: None,
         mx_page,
+        m_init_flags: 0,
     };
     db.init.busy = 1;
     let mut n_row = 0;

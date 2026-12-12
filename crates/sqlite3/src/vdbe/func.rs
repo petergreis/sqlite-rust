@@ -48,16 +48,21 @@ pub enum FuncImpl {
     Scalar(Arc<ScalarFn>),
     /// An aggregate or window function.
     Aggregate(Arc<dyn AggregateFunction>),
-    /// An internal function that changes the connection (`sqlite_attach()`
-    /// and `sqlite_detach()`): it gets the connection and the arguments,
-    /// and fails with a code and a message.
+    /// An internal function that needs the connection itself
+    /// (`sqlite_attach()`, `sqlite_detach()`, ALTER TABLE's
+    /// `sqlite_rename_table()` ...): it gets the connection and the
+    /// arguments, and returns its result or fails with a code and a
+    /// message.
     Connection(Arc<ConnectionFn>),
 }
 
+/// What a [`FuncImpl::Connection`] function returns: its result, or an
+/// error code and message.
+pub type ConnFnResult = Result<Mem, (ErrorCode, Vec<u8>)>;
+
 /// The implementation of a [`FuncImpl::Connection`] function.
-pub type ConnectionFn = dyn Fn(&mut crate::connection::Connection, &mut [Mem]) -> Result<(), (ErrorCode, Vec<u8>)>
-    + Send
-    + Sync;
+pub type ConnectionFn =
+    dyn Fn(&mut crate::connection::Connection, &mut [Mem]) -> ConnFnResult + Send + Sync;
 
 impl PartialEq for FuncImpl {
     /// The same implementation object.

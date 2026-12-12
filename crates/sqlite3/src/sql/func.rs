@@ -1858,6 +1858,12 @@ fn scalar(f: impl Fn(&mut FuncContext<'_>, &mut [Mem]) + Send + Sync + 'static) 
     FuncImpl::Scalar(Arc::new(f))
 }
 
+fn conn(
+    f: fn(&mut crate::connection::Connection, &mut [Mem]) -> crate::vdbe::func::ConnFnResult,
+) -> FuncImpl {
+    FuncImpl::Connection(Arc::new(f))
+}
+
 fn aggregate(f: impl AggregateFunction + 'static) -> FuncImpl {
     FuncImpl::Aggregate(Arc::new(f))
 }
@@ -1936,6 +1942,15 @@ pub fn builtin_impl(name: &str, n_arg: i16) -> FuncImpl {
         ("nth_value", _) => aggregate(WindowFunc(WinKind::NthValue)),
         ("first_value", _) => aggregate(WindowFunc(WinKind::FirstValue)),
         ("lead" | "lag", _) => aggregate(WindowFunc(WinKind::Noop)),
+        ("sqlite_drop_constraint", _) => conn(super::alter::drop_constraint_func),
+        ("sqlite_add_constraint", _) => conn(super::alter::add_constraint_func),
+        ("sqlite_find_constraint", _) => conn(super::alter::find_constraint_func),
+        ("sqlite_fail", _) => conn(super::alter::fail_func),
+        ("sqlite_rename_column", _) => conn(super::rename::rename_column_func),
+        ("sqlite_rename_table", _) => conn(super::rename::rename_table_func),
+        ("sqlite_rename_test", _) => conn(super::rename::rename_test_func),
+        ("sqlite_rename_quotefix", _) => conn(super::rename::rename_quotefix_func),
+        ("sqlite_drop_column", _) => conn(super::rename::drop_column_func),
         _ => super::json::json_impl(name).unwrap_or(FuncImpl::None),
     }
 }

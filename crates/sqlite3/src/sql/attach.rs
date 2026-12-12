@@ -298,7 +298,7 @@ fn arg_text(m: &mut crate::vdbe::Mem) -> Vec<u8> {
 fn attach_func(
     db: &mut crate::connection::Connection,
     argv: &mut [crate::vdbe::Mem],
-) -> Result<(), (crate::error::ErrorCode, Vec<u8>)> {
+) -> Result<crate::vdbe::Mem, (crate::error::ErrorCode, Vec<u8>)> {
     use crate::error::ErrorCode;
     let z_file = arg_text(&mut argv[0]);
     let z_name = arg_text(&mut argv[1]);
@@ -372,7 +372,7 @@ fn attach_func(
         };
         return Err((rc, m.into_bytes()));
     }
-    Ok(())
+    Ok(crate::vdbe::Mem::null())
 }
 
 /// `sqlite3DbIsNamed`
@@ -385,7 +385,7 @@ fn db_is_named(db: &crate::connection::Connection, i: usize, name: &[u8]) -> boo
 fn detach_func(
     db: &mut crate::connection::Connection,
     argv: &mut [crate::vdbe::Mem],
-) -> Result<(), (crate::error::ErrorCode, Vec<u8>)> {
+) -> Result<crate::vdbe::Mem, (crate::error::ErrorCode, Vec<u8>)> {
     use crate::error::ErrorCode;
     let z_name = arg_text(&mut argv[0]);
     let err = |m: String| Err((ErrorCode::ERROR, m.into_bytes()));
@@ -405,7 +405,7 @@ fn detach_func(
         return err(format!("database {} is locked", bstr(&z_name)));
     }
     collapse_database(db, i);
-    Ok(())
+    Ok(crate::vdbe::Mem::null())
 }
 
 /// `detachTempTriggers`, `sqlite3BtreeClose` and

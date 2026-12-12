@@ -15,9 +15,12 @@ pub const OPT_WINDOW_FUNC: u32 = 0x0000_0002;
 
 /// `sqlite3WindowOffsetExpr`: a frame offset must be constant; anything
 /// else becomes NULL (and fails later, when the window is coded).
-fn offset_expr(e: PExpr) -> PExpr {
+fn offset_expr(p: &mut Parse, e: PExpr) -> PExpr {
     let mut e = e?;
     if !is_constant(None, &mut e) {
+        if p.in_rename_object() {
+            super::rename::expr_unmap(p, Some(&mut e));
+        }
         return Some(expr_alloc(tk::NULL, None, false));
     }
     Some(e)
@@ -48,8 +51,8 @@ pub fn window_alloc(
     } else {
         e_exclude
     };
-    let end = offset_expr(end);
-    let start = offset_expr(start);
+    let end = offset_expr(p, end);
+    let start = offset_expr(p, start);
     Some(Box::new(Window {
         e_frm_type: e_type,
         e_start,

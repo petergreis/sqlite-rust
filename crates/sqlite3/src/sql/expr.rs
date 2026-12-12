@@ -162,7 +162,9 @@ pub fn expr_and(p: &mut Parse, left: PExpr, right: PExpr) -> PExpr {
         (l, None) => l,
         (Some(l), Some(r)) => {
             let f = l.flags | r.flags;
-            if f & (ep::OUTER_ON | ep::INNER_ON | ep::IS_FALSE | ep::HAS_FUNC) == ep::IS_FALSE {
+            if f & (ep::OUTER_ON | ep::INNER_ON | ep::IS_FALSE | ep::HAS_FUNC) == ep::IS_FALSE
+                && !p.in_rename_object()
+            {
                 Some(expr_int32(0))
             } else {
                 Some(p_expr(p, tk::AND, Some(l), Some(r)))
@@ -509,17 +511,32 @@ pub fn list_append_vector(
     e: PExpr,
 ) -> Option<Box<ExprList>> {
     let i_first = list.as_ref().map_or(0, |l| l.a.len());
-    let Some(e) = e else { return list };
+    let Some(mut e) = e else { return list };
     let n_id = columns.a.len();
     if e.op != tk::SELECT {
         let n = vector_size(&e);
         if n_id != n {
             p.error_msg(format!("{n_id} columns assigned {n} values"));
+            if p.in_rename_object() {
+                super::rename::expr_unmap(p, Some(&mut e));
+            }
             return list;
         }
     }
     for (i, name) in columns.a.into_iter().enumerate() {
-        let sub = for_vector_field(p, &e, i, n_id);
+        let sub = if e.op == tk::VECTOR && p.in_rename_object() {
+            // (A vector UPDATE in a trigger: the field itself, tokens and
+            // all.)
+            match &mut e.x {
+                ExprX::List(l) => l.a[i]
+                    .expr
+                    .take()
+                    .unwrap_or_else(|| Box::new(Expr::new(tk::NULL))),
+                _ => for_vector_field(p, &e, i, n_id),
+            }
+        } else {
+            for_vector_field(p, &e, i, n_id)
+        };
         let mut l = list_append(list, Some(sub));
         l.a.last_mut().expect("appended").z_ename = name;
         list = Some(l);
@@ -530,7 +547,11 @@ pub fn list_append_vector(
             // The first field owns the sub-select (C: pRight == pLeft).
             first.right = Some(e);
             first.i_table = n_id as i32;
+            return list;
         }
+    }
+    if p.in_rename_object() {
+        super::rename::expr_unmap(p, Some(&mut e));
     }
     list
 }
@@ -554,7 +575,7 @@ pub fn set_sort_order(l: Option<&mut ExprList>, sort_order: i32, nulls: i32) {
 }
 
 /// `sqlite3ExprListSetName`
-pub fn set_name(p: &Parse, l: Option<&mut ExprList>, name: &Token, dequote_it: bool) {
+pub fn set_name(p: &mut Parse, l: Option<&mut ExprList>, name: &Token, dequote_it: bool) {
     let Some(l) = l else { return };
     let item = l.a.last_mut().expect("an item");
     let t = p.text(name);
@@ -563,6 +584,10 @@ pub fn set_name(p: &Parse, l: Option<&mut ExprList>, name: &Token, dequote_it: b
     } else {
         t.to_vec()
     });
+    if dequote_it && p.in_rename_object() {
+        let k = super::rename::key_opt_name(&item.z_ename);
+        p.rename_token_map(k, name);
+    }
 }
 
 /// `sqlite3DbSpanDup`: the text from `start` to `end`, without the space
@@ -652,6 +677,24 @@ pub fn skip_collate_and_likely(mut e: &Expr) -> &Expr {
         } else {
             break;
         }
+    }
+    e
+}
+
+/// [`skip_collate_and_likely`], for changing the node.
+pub fn skip_collate_and_likely_mut(e: &mut Expr) -> &mut Expr {
+    let into_list = e.has(ep::UNLIKELY)
+        && matches!(&e.x, ExprX::List(l) if l.a.first().is_some_and(|it| it.expr.is_some()));
+    let into_left =
+        !e.has(ep::UNLIKELY) && e.has(ep::SKIP) && e.op == tk::COLLATE && e.left.is_some();
+    if into_list {
+        let ExprX::List(l) = &mut e.x else {
+            unreachable!()
+        };
+        return skip_collate_and_likely_mut(l.a[0].expr.as_deref_mut().expect("an argument"));
+    }
+    if into_left {
+        return skip_collate_and_likely_mut(e.left.as_deref_mut().expect("a COLLATE operand"));
     }
     e
 }
@@ -773,7 +816,7 @@ pub fn assign_var_number(p: &mut Parse, e: &mut Expr, n: usize) {
 }
 
 /// `tokenExpr` (`parse.y`): a leaf for a single token.
-pub fn token_expr(p: &Parse, op: u8, t: &Token) -> Box<Expr> {
+pub fn token_expr(p: &mut Parse, op: u8, t: &Token) -> Box<Expr> {
     let mut e = Expr::new(op);
     e.flags = ep::LEAF;
     e.i_agg = 0; // (C leaves it unset; it is never read)
@@ -783,7 +826,11 @@ pub fn token_expr(p: &Parse, op: u8, t: &Token) -> Box<Expr> {
         dequote_expr(&mut e);
     }
     e.n_height = 1;
-    Box::new(e)
+    let e = Box::new(e);
+    if p.in_rename_object() {
+        p.rename_token_map(super::rename::key_expr(&e), t);
+    }
+    e
 }
 
 /// `sqlite3PExprIsNull` (`parse.y`): `x ISNULL` or `x NOTNULL`, folded to a
