@@ -862,6 +862,13 @@ statements see the tables earlier ones made), run in order.  The steps:
    port keeps the database's in `Db::stand_in` when it has no b-tree.
    `sqlite3OpenTempDatabase` gives such a connection a stand-in TEMP
    b-tree; opening a real one comes with Phase 7.
+   8g ✅ (the checks): `PRAGMA integrity_check`, `quick_check` (with a
+   limit on errors or a table to check) and `foreign_key_check`, in
+   `sql/pragma.rs`.  The `xIntegrity` pass over virtual tables comes with
+   Phase 8.  Like C, the check of an index's collating sequences
+   compares with the BINARY pointer, so a column named `COLLATE BINARY`
+   in the schema is checked too (`Index::coll_dflt` says which were not
+   named).
 
 | C source | Rust | Status | Notes |
 |---|---|---|---|
@@ -875,7 +882,7 @@ statements see the tables earlier ones made), run in order.  The steps:
 | `window.c` (the tree builders) | `sql/window.rs` | ✅ | `sqlite3WindowAlloc`, `WindowAssemble`, `WindowChain`, `WindowAttach`, `windowFind`, `WindowOffsetExpr`. |
 | `window.c` (the rewrite and the code) | `sql/window_code.rs` | 8a ✅ | See step 8 above. |
 | `build.c` (transactions and savepoints) | `sql/trans.rs` | 8b ✅ | See step 8 above.  The authorizer comes with Phase 7. |
-| `pragma.c`, `pragma.h` | `sql/pragma.rs`, `sql/pragma_tab.rs` | 8f (most) | See step 8 above. |
+| `pragma.c`, `pragma.h` | `sql/pragma.rs`, `sql/pragma_tab.rs` | 8f, 8g (most) | See step 8 above. |
 | `analyze.c` (ANALYZE's code) | `sql/analyze_code.rs` | 8e ✅ | See step 8 above. |
 | `trigger.c` (CREATE TRIGGER's code), `attach.c` (`codeAttach`), `vacuum.c` (`sqlite3Vacuum`), `build.c` (`sqlite3Reindex`) | `sql/trigger.rs`, `sql/attach.rs`, `sql/vacuum.rs`, `sql/build.rs` | 8d ✅ | See step 8 above. |
 | `build.c` (CREATE and DROP TABLE, INDEX and VIEW; `sqlite3NestedParse`), `trigger.c` (DROP TRIGGER), `fkey.c` (`sqlite3FkDropTable`) | `sql/build.rs`, `sql/trigger.rs`, `sql/fkey.rs` | 8c ✅ | See step 8 above.  Shadow tables and DROP of a virtual table come with Phase 8. |
@@ -1066,6 +1073,17 @@ Checks for step 8:
   could not be yet: `bAscKeyBug` is only set on indexes C fills again
   with REINDEX (caught after 8d), and `DBFLAG_PreferBuiltin` only matters
   once applications can define functions (Phase 7).
+* After 8g: 20,908 statements compared (16,807 programs, 4,101
+  errors), all matching: the 83 integrity checks of the corpus too, and
+  41 more statements in `code_extra.sql` (which must come before its
+  `PRAGMA case_sensitive_like`, after which the test skips the rest).
+  Still skipped: PRAGMA 7 (`database_list`, `lock_status`,
+  `function_list`, `compile_options`), CREATE VIRTUAL TABLE 256, ALTER
+  TABLE 184.  Planted bugs for 8g: 20; 19 caught (four once
+  `code_extra.sql` gained a NUMERIC column, three CHECK constraints, a
+  foreign key whose columns are in another order than its parent index,
+  and names that did not clash with step 7g's tables).  One cannot be
+  yet: skipping a virtual table's foreign keys (Phase 8).
 * After 8f: 20,787 statements compared (16,690 programs, 4,097
   errors), all matching: every PRAGMA of the corpus but 90 (the
   integrity checks, `database_list`, `lock_status`, `function_list`,

@@ -35,6 +35,8 @@ const DEFAULT_CACHE_SIZE: i32 = -2000;
 const MAX_DB: i32 = 12;
 /// `SQLITE_MAX_MMAP_SIZE` (Linux and macOS, 64-bit)
 const MAX_MMAP_SIZE: i64 = 0x7fff_0000;
+/// `SQLITE_INTEGRITY_CHECK_ERROR_MAX`
+const INTEGRITY_CHECK_ERROR_MAX: i32 = 100;
 /// `PAGER_SYNCHRONOUS_MASK`
 const SYNCHRONOUS_MASK: i32 = 0x07;
 
@@ -945,12 +947,34 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
             let n = p.db.busy_timeout;
             return_single_int(p, i64::from(n));
         }
+        typ::FOREIGN_KEY_CHECK => foreign_key_check(p, i_db, zr, z_db.as_deref()),
+        typ::INTEGRITY_CHECK => {
+            let quick = z_left[0].eq_ignore_ascii_case(&b'q');
+            let i_db = if id2.z.is_none() { None } else { Some(i_db) };
+            let mut mx_err = INTEGRITY_CHECK_ERROR_MAX;
+            let mut obj_tab: Option<super::schema::Table> = None;
+            if let Some(z) = zr {
+                let raw = value.map(|t| p.text(t).to_vec()).unwrap_or_default();
+                match get_int32(&raw) {
+                    Some(n) => {
+                        mx_err = if n <= 0 { INTEGRITY_CHECK_ERROR_MAX } else { n };
+                    }
+                    None => {
+                        let zdb = i_db.map(|d| p.db.dbs[d].name.clone().into_bytes());
+                        if let Some((d, name)) = locate_table(p, 0, z, zdb.as_deref()) {
+                            obj_tab = p.db.dbs[d].schema.tbl_hash.find(&name).cloned();
+                        }
+                    }
+                }
+            }
+            integrity_check(p, quick, i_db, mx_err, obj_tab.as_ref());
+        }
         // (TABLE_LIST and DATABASE_LIST need the b-trees' file names and
         // view column counts compiled at prepare time, COLLATION_LIST,
         // FUNCTION_LIST and MODULE_LIST the registries of Phase 7 and 8,
         // COMPILE_OPTIONS the compile-time options, LOCK_STATUS the file
-        // locks, TEMP_STORE_DIRECTORY a writable directory; FOREIGN_KEY_CHECK,
-        // INTEGRITY_CHECK and OPTIMIZE come next.)
+        // locks, TEMP_STORE_DIRECTORY a writable directory; OPTIMIZE comes
+        // next.)
         _ => {
             p.not_yet("PRAGMA");
         }
@@ -1090,4 +1114,551 @@ fn index_info(p: &mut Parse, pragma: &PragmaName, z: &[u8], z_db: Option<&[u8]>)
         let n = p.n_mem;
         p.vdbe().add_op2(op::RESULT_ROW, 1, n);
     }
+}
+
+/// `sqlite3TouchRegister`
+fn touch_register(p: &mut Parse, i_reg: i32) {
+    if p.n_mem < i_reg {
+        p.n_mem = i_reg;
+    }
+}
+
+/// PRAGMA foreign_key_check: report each row of `[z_db.]z_right` (or of
+/// every table of database `i_db`) whose foreign key has no parent row.
+fn foreign_key_check(p: &mut Parse, i_db: usize, z_right: Option<&[u8]>, z_db: Option<&[u8]>) {
+    use super::schema::Table;
+    let reg_result = p.n_mem + 1;
+    p.n_mem += 4;
+    p.n_mem += 1;
+    let reg_row = p.n_mem;
+    let mut z_db: Option<Vec<u8>> = z_db.map(<[u8]>::to_vec);
+    let tables: Vec<Option<Table>> = match z_right {
+        Some(z) => {
+            let found = locate_table(p, 0, z, z_db.as_deref());
+            vec![found.and_then(|(d, n)| p.db.dbs[d].schema.tbl_hash.find(&n).cloned())]
+        }
+        None => p.db.dbs[i_db]
+            .schema
+            .tbl_hash
+            .iter()
+            .map(|(_, t)| Some(t.clone()))
+            .collect(),
+    };
+    for t in tables {
+        let Some(tab) = t else { continue };
+        if !tab.is_ordinary() || tab.fkeys().is_empty() {
+            continue;
+        }
+        let t_db = tab.i_db;
+        z_db = Some(p.db.dbs[t_db].name.clone().into_bytes());
+        p.code_verify_schema(t_db);
+        p.table_lock(t_db, tab.tnum, false, &tab.name);
+        touch_register(p, tab.cols.len() as i32 + reg_row);
+        p.open_table(0, t_db, &tab, op::OPEN_READ);
+        p.vdbe()
+            .add_op4(op::STRING8, 0, reg_result, 0, P4::Str(tab.name.clone()));
+        // (C's list of foreign keys is newest first.)
+        let fks: Vec<_> = tab.fkeys().iter().rev().cloned().collect();
+        let mut failed = false;
+        let mut i = 1;
+        for fk in &fks {
+            let parent = find_table(p.db, &fk.to, z_db.as_deref()).cloned();
+            if let Some(parent) = parent {
+                p.table_lock(t_db, parent.tnum, false, &parent.name);
+                match super::fkey::locate_index(p, &parent, fk, false) {
+                    Ok((None, _)) => p.open_table(i, t_db, &parent, op::OPEN_READ),
+                    Ok((Some(k), _)) => {
+                        let ix = parent.indexes[k].clone();
+                        p.vdbe()
+                            .add_op3(op::OPEN_READ, i, ix.tnum as i32, t_db as i32);
+                        p.set_p4_key_info(&ix);
+                    }
+                    Err(()) => {
+                        failed = true;
+                        break;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if failed {
+            break;
+        }
+        if p.n_tab < i {
+            p.n_tab = i;
+        }
+        let addr_top = p.vdbe().add_op1(op::REWIND, 0);
+        for (i, fk) in (1..).zip(fks.iter()) {
+            let parent = find_table(p.db, &fk.to, z_db.as_deref()).cloned();
+            let mut idx = None;
+            let mut ai_cols: Option<Vec<i32>> = None;
+            if let Some(parent) = &parent {
+                if let Ok((k, cols)) = super::fkey::locate_index(p, parent, fk, true) {
+                    idx = k.map(|k| parent.indexes[k].clone());
+                    ai_cols = cols;
+                }
+            }
+            let addr_ok = p.make_label();
+            let n_col = fk.cols.len() as i32;
+            touch_register(p, reg_row + n_col);
+            for j in 0..fk.cols.len() {
+                let i_col = ai_cols.as_ref().map_or(fk.cols[j].0, |a| a[j]);
+                super::exprcode::code_get_column_of_table(p, &tab, 0, i_col, reg_row + j as i32);
+                p.vdbe().add_op2(op::IS_NULL, reg_row + j as i32, addr_ok);
+            }
+            if let (Some(ix), Some(parent)) = (&idx, &parent) {
+                let aff = super::where_::index_affinity_str(parent, ix);
+                p.vdbe().add_op4(
+                    op::AFFINITY,
+                    reg_row,
+                    n_col,
+                    0,
+                    P4::str_n(Some(&aff), n_col),
+                );
+                p.vdbe().add_op4_int(op::FOUND, i, addr_ok, reg_row, n_col);
+            } else if parent.is_some() {
+                let jmp = p.current_addr() + 2;
+                p.vdbe().add_op3(op::SEEK_ROWID, i, jmp, reg_row);
+                p.vdbe().add_op2(op::GOTO, 0, addr_ok);
+            }
+            if tab.has_rowid() {
+                p.vdbe().add_op2(op::ROWID, 0, reg_result + 1);
+            } else {
+                p.vdbe().add_op2(op::NULL, 0, reg_result + 1);
+            }
+            multi_load(
+                p,
+                reg_result + 2,
+                vec![Ml::S(Some(fk.to.clone())), Ml::I(i - 1)],
+                true,
+            );
+            p.vdbe().add_op2(op::RESULT_ROW, reg_result, 4);
+            p.resolve_label(addr_ok);
+        }
+        let v = p.vdbe();
+        v.add_op2(op::NEXT, 0, addr_top + 1);
+        v.jump_here(addr_top);
+    }
+}
+
+/// `integrityCheckResultRow`: report the message in register 3, and stop
+/// when no more errors may be reported.  The address of the `OP_IfPos`.
+fn integrity_check_result_row(p: &mut Parse) -> i32 {
+    let v = p.vdbe();
+    v.add_op2(op::RESULT_ROW, 3, 1);
+    let here = v.current_addr();
+    let addr = v.add_op3(op::IF_POS, 1, here + 2, 1);
+    v.add_op0(op::HALT);
+    addr
+}
+
+/// `sqlite3VdbeLoadString`
+fn load_string(p: &mut Parse, reg: i32, z: &[u8]) -> i32 {
+    p.vdbe()
+        .add_op4(op::STRING8, 0, reg, 0, P4::Str(z.to_vec()))
+}
+
+/// PRAGMA integrity_check and quick_check (`quick`): of database `i_db`,
+/// or every database; of table `obj_tab` only, if given; at most `mx_err`
+/// errors.
+#[allow(clippy::too_many_lines)]
+fn integrity_check(
+    p: &mut Parse,
+    quick: bool,
+    i_db: Option<usize>,
+    mx_err: i32,
+    obj_tab: Option<&super::schema::Table>,
+) {
+    use super::schema::{coltype, Table};
+    use crate::vdbe::mem::aff;
+    p.n_mem = 6;
+    p.vdbe().add_op2(op::INTEGER, mx_err - 1, 1);
+    let skip = |t: &Table| match obj_tab {
+        Some(o) => !(o.i_db == t.i_db && o.name == t.name),
+        None => t.tab_flags & super::schema::tf::IMPOSTER != 0,
+    };
+    for i in 0..p.db.dbs.len() {
+        if i_db.is_some_and(|d| d != i) {
+            continue;
+        }
+        p.code_verify_schema(i);
+        p.ok_const_factor = false;
+        let tabs: Vec<Table> = p.db.dbs[i]
+            .schema
+            .tbl_hash
+            .iter()
+            .map(|(_, t)| t.clone())
+            .filter(|t| !skip(t))
+            .collect();
+        let mut roots: Vec<u32> = Vec::new();
+        if obj_tab.is_some() {
+            roots.push(0);
+        }
+        for t in &tabs {
+            if t.has_rowid() {
+                roots.push(t.tnum);
+            }
+            for x in &t.indexes {
+                roots.push(x.tnum);
+            }
+        }
+        let cnt = roots.len() as i32;
+        if cnt == i32::from(obj_tab.is_some()) {
+            continue;
+        }
+        touch_register(p, 8 + cnt);
+        p.vdbe().add_op3(op::NULL, 0, 8, 8 + cnt);
+        p.clear_temp_reg_cache();
+        let v = p.vdbe();
+        v.add_op4(op::INTEGRITY_CK, 1, cnt, 8, P4::IntArray(roots));
+        v.change_p5(i as u16);
+        let addr = v.add_op1(op::IS_NULL, 2);
+        let msg = format!("*** in database {} ***\n", p.db.dbs[i].name);
+        let v = p.vdbe();
+        v.add_op4(op::STRING8, 0, 3, 0, P4::Str(msg.into_bytes()));
+        v.add_op3(op::CONCAT, 2, 3, 3);
+        integrity_check_result_row(p);
+        p.vdbe().jump_here(addr);
+        // The number of entries of each index.
+        let mut cnt = i32::from(obj_tab.is_some());
+        load_string(p, 2, b"wrong # of entries in index ");
+        for t in &tabs {
+            let i_tab = if t.has_rowid() {
+                cnt += 1;
+                cnt - 1
+            } else {
+                cnt + t
+                    .indexes
+                    .iter()
+                    .position(|x| x.is_primary_key())
+                    .unwrap_or(0) as i32
+            };
+            for x in &t.indexes {
+                if x.part_idx_where.is_none() {
+                    let addr = p.vdbe().add_op3(op::EQ, 8 + cnt, 0, 8 + i_tab);
+                    load_string(p, 4, &x.name);
+                    p.vdbe().add_op3(op::CONCAT, 4, 2, 3);
+                    integrity_check_result_row(p);
+                    p.vdbe().jump_here(addr);
+                }
+                cnt += 1;
+            }
+        }
+        // The rows and index entries of each table.
+        for t in &tabs {
+            if !t.is_ordinary() {
+                continue;
+            }
+            let (pk, r2) = if quick || t.has_rowid() {
+                (None, 0)
+            } else {
+                let pk = t.indexes[t.primary_key_index().expect("a primary key")].clone();
+                let n = i32::from(pk.n_key_col);
+                let r2 = p.get_temp_range(n);
+                p.vdbe().add_op3(op::NULL, 1, r2, r2 + n - 1);
+                (Some(pk), r2)
+            };
+            let (_, i_data_cur, i_idx_cur) =
+                super::delete::open_table_and_indices(p, t, op::OPEN_READ, 0, 1, None);
+            p.vdbe().add_op2(op::INTEGER, 0, 7);
+            for j in 0..t.indexes.len() {
+                p.vdbe().add_op2(op::INTEGER, 0, 8 + j as i32);
+            }
+            p.vdbe().add_op2(op::REWIND, i_data_cur, 0);
+            let loop_top = p.vdbe().add_op2(op::ADD_IMM, 7, 1);
+            let mx_col = if t.has_rowid() {
+                let mut m = -1;
+                for c in &t.cols {
+                    if c.col_flags & colflag::VIRTUAL == 0 {
+                        m += 1;
+                    }
+                }
+                if m == i32::from(t.i_pkey) {
+                    m -= 1;
+                }
+                m
+            } else {
+                let k = t.primary_key_index().expect("a primary key");
+                i32::from(t.indexes[k].n_column) - 1
+            };
+            if mx_col >= 0 {
+                let v = p.vdbe();
+                v.add_op3(op::COLUMN, i_data_cur, mx_col, 3);
+                v.typeof_column(3);
+            }
+            if !quick {
+                if let Some(pk) = &pk {
+                    let n = i32::from(pk.n_key_col);
+                    let a1 = p.vdbe().add_op4_int(op::IDX_GT, i_data_cur, 0, r2, n);
+                    p.vdbe().add_op1(op::IS_NULL, r2);
+                    let msg = format!("row not in PRIMARY KEY order for {}", bstr(&t.name));
+                    p.vdbe()
+                        .add_op4(op::STRING8, 0, 3, 0, P4::Str(msg.into_bytes()));
+                    integrity_check_result_row(p);
+                    p.vdbe().jump_here(a1);
+                    p.vdbe().jump_here(a1 + 1);
+                    for j in 0..usize::from(pk.n_key_col) {
+                        super::wherecode::load_index_column(p, t, pk, i_data_cur, j, r2 + j as i32);
+                    }
+                }
+            }
+            let strict = t.tab_flags & super::schema::tf::STRICT != 0;
+            for (j, c) in t.cols.iter().enumerate() {
+                if j as i16 == t.i_pkey {
+                    continue;
+                }
+                let do_type_check = if strict {
+                    c.e_ctype > coltype::ANY
+                } else {
+                    c.affinity > aff::BLOB
+                };
+                if c.not_null == 0 && !do_type_check {
+                    continue;
+                }
+                let mut p4 = 5; // SQLITE_NULL
+                let (p1, p3);
+                if c.col_flags & colflag::VIRTUAL != 0 {
+                    super::exprcode::code_get_column_of_table(p, t, i_data_cur, j as i32, 3);
+                    p1 = -1;
+                    p3 = 3;
+                } else {
+                    if c.i_dflt != 0 {
+                        if let Some(e) = t.column_expr(j) {
+                            if let Some(m) =
+                                super::exprcode::value_from_expr(e, p.db.enc, c.affinity)
+                            {
+                                p4 = m.value_type();
+                            }
+                        }
+                    }
+                    p1 = i_data_cur;
+                    p3 = if t.has_rowid() {
+                        i32::from(t.column_to_storage(j as i16))
+                    } else {
+                        let k = t.primary_key_index().expect("a primary key");
+                        super::schema::table_column_to_index(&t.indexes[k], j as i16)
+                            .map_or(-1, |x| x as i32)
+                    };
+                }
+                let label_error = p.make_label();
+                let label_ok = p.make_label();
+                if c.not_null != 0 {
+                    let jmp2 = p.vdbe().add_op4_int(op::IS_TYPE, p1, label_ok, p3, p4);
+                    let jmp3 = if p1 < 0 {
+                        p.vdbe().change_p5(0x0f);
+                        jmp2
+                    } else {
+                        p.vdbe().change_p5(0x0d);
+                        p.vdbe().add_op3(op::COLUMN, p1, p3, 3);
+                        super::exprcode::column_default(p, t, j, 3);
+                        p.vdbe().add_op2(op::NOT_NULL, 3, label_ok)
+                    };
+                    let msg = format!("NULL value in {}.{}", bstr(&t.name), bstr(&c.name));
+                    p.vdbe()
+                        .add_op4(op::STRING8, 0, 3, 0, P4::Str(msg.into_bytes()));
+                    if do_type_check {
+                        let v = p.vdbe();
+                        v.add_op2(op::GOTO, 0, label_error);
+                        v.jump_here(jmp2);
+                        v.jump_here(jmp3);
+                    }
+                }
+                if strict && do_type_check {
+                    const MASK: [u16; 6] = [0x1f, 0x18, 0x11, 0x11, 0x13, 0x14];
+                    p.vdbe().add_op4_int(op::IS_TYPE, p1, label_ok, p3, p4);
+                    p.vdbe().change_p5(MASK[usize::from(c.e_ctype) - 1]);
+                    let msg = format!(
+                        "non-{} value in {}.{}",
+                        bstr(super::schema::STD_TYPE[usize::from(c.e_ctype) - 1]),
+                        bstr(&t.name),
+                        bstr(&c.name)
+                    );
+                    p.vdbe()
+                        .add_op4(op::STRING8, 0, 3, 0, P4::Str(msg.into_bytes()));
+                } else if !strict && c.affinity == aff::TEXT {
+                    p.vdbe().add_op4_int(op::IS_TYPE, p1, label_ok, p3, p4);
+                    p.vdbe().change_p5(0x1c);
+                    let msg = format!("NUMERIC value in {}.{}", bstr(&t.name), bstr(&c.name));
+                    p.vdbe()
+                        .add_op4(op::STRING8, 0, 3, 0, P4::Str(msg.into_bytes()));
+                } else if !strict && c.affinity >= aff::NUMERIC {
+                    p.vdbe().add_op4_int(op::IS_TYPE, p1, label_ok, p3, p4);
+                    p.vdbe().change_p5(0x1b);
+                    if p1 >= 0 {
+                        super::exprcode::code_get_column_of_table(p, t, i_data_cur, j as i32, 3);
+                    }
+                    p.vdbe()
+                        .add_op4(op::AFFINITY, 3, 1, 0, P4::Str(b"C".to_vec()));
+                    p.vdbe().add_op4_int(op::IS_TYPE, -1, label_ok, 3, p4);
+                    p.vdbe().change_p5(0x1c);
+                    let msg = format!("TEXT value in {}.{}", bstr(&t.name), bstr(&c.name));
+                    p.vdbe()
+                        .add_op4(op::STRING8, 0, 3, 0, P4::Str(msg.into_bytes()));
+                }
+                p.resolve_label(label_error);
+                integrity_check_result_row(p);
+                p.resolve_label(label_ok);
+            }
+            if t.check.is_some() && p.db.flags & flags::IGNORE_CHECKS == 0 {
+                let mut chk =
+                    super::expr::list_dup_flags(t.check.as_deref().expect("CHECK"), false);
+                let addr_ck_fault = p.make_label();
+                let addr_ck_ok = p.make_label();
+                p.i_self_tab = i_data_cur + 1;
+                for it in &mut chk.a {
+                    if let Some(e) = it.expr.as_deref_mut() {
+                        super::exprcode::owner_to_schema(e, t);
+                    }
+                }
+                p.owner_tabs.push(t.clone());
+                for k in (1..chk.a.len()).rev() {
+                    if let Some(e) = chk.a[k].expr.as_deref_mut() {
+                        super::exprcode::if_false(p, e, addr_ck_fault, 0);
+                    }
+                }
+                if let Some(e) = chk.a[0].expr.as_deref_mut() {
+                    super::exprcode::if_true(p, e, addr_ck_ok, super::codegen::JUMPIFNULL);
+                }
+                p.owner_tabs.pop();
+                p.resolve_label(addr_ck_fault);
+                p.i_self_tab = 0;
+                let msg = format!("CHECK constraint failed in {}", bstr(&t.name));
+                p.vdbe()
+                    .add_op4(op::STRING8, 0, 3, 0, P4::Str(msg.into_bytes()));
+                integrity_check_result_row(p);
+                p.resolve_label(addr_ck_ok);
+            }
+            if !quick {
+                let mut prior: Option<super::schema::Index> = None;
+                let mut r1 = -1;
+                for (j, x) in t.indexes.iter().enumerate() {
+                    if pk.as_ref().is_some_and(|k| k.name == x.name) {
+                        continue;
+                    }
+                    let ck_uniq = p.make_label();
+                    let (rb, jmp3) = super::delete::generate_index_key(
+                        p,
+                        t,
+                        x,
+                        i_data_cur,
+                        0,
+                        false,
+                        true,
+                        prior.as_ref(),
+                        r1,
+                    );
+                    r1 = rb;
+                    prior = Some(x.clone());
+                    let jcur = i_idx_cur + j as i32;
+                    p.vdbe().add_op2(op::ADD_IMM, 8 + j as i32, 1);
+                    p.vdbe()
+                        .add_op4_int(op::FOUND, jcur, ck_uniq, r1, i32::from(x.n_column));
+                    let jmp2 = p.vdbe().add_op3(op::I_FIND_KEY, jcur, ck_uniq, r1);
+                    p.vdbe().change_p4(
+                        -1,
+                        P4::Index(std::sync::Arc::new(crate::vdbe::program::SchemaObject {
+                            name: String::from_utf8_lossy(&x.name).into_owned(),
+                            has_rowid: t.has_rowid(),
+                        })),
+                    );
+                    let msg = format!(
+                        "index {} stores an imprecise floating-point value for row ",
+                        bstr(&x.name)
+                    );
+                    p.vdbe()
+                        .add_op4(op::STRING8, 0, 3, 0, P4::Str(msg.into_bytes()));
+                    p.vdbe().add_op3(op::CONCAT, 7, 3, 3);
+                    integrity_check_result_row(p);
+                    p.vdbe().add_op2(op::GOTO, 0, ck_uniq);
+                    p.vdbe().jump_here(jmp2);
+                    load_string(p, 3, b"row ");
+                    p.vdbe().add_op3(op::CONCAT, 7, 3, 3);
+                    load_string(p, 4, b" missing from index ");
+                    p.vdbe().add_op3(op::CONCAT, 4, 3, 3);
+                    let jmp5 = load_string(p, 4, &x.name);
+                    p.vdbe().add_op3(op::CONCAT, 4, 3, 3);
+                    let jmp4 = integrity_check_result_row(p);
+                    p.resolve_label(ck_uniq);
+                    if t.has_rowid() {
+                        p.vdbe().add_op2(op::IDX_ROWID, jcur, 3);
+                        let jmp7 = p
+                            .vdbe()
+                            .add_op3(op::EQ, 3, 0, r1 + i32::from(x.n_column) - 1);
+                        load_string(p, 3, b"rowid not at end-of-record for row ");
+                        p.vdbe().add_op3(op::CONCAT, 7, 3, 3);
+                        load_string(p, 4, b" of index ");
+                        p.vdbe().add_op2(op::GOTO, 0, jmp5 - 1);
+                        p.vdbe().jump_here(jmp7);
+                    }
+                    let mut label6 = 0;
+                    for kk in 0..usize::from(x.n_key_col) {
+                        // (C compares with the pointer sqlite3StrBINARY: a
+                        // collation named in the schema, even BINARY, is
+                        // checked.)
+                        if x.coll_dflt.get(kk).copied().unwrap_or(true) {
+                            continue;
+                        }
+                        if label6 == 0 {
+                            label6 = p.make_label();
+                        }
+                        p.vdbe().add_op3(op::COLUMN, jcur, kk as i32, 3);
+                        p.vdbe().add_op3(op::NE, 3, label6, r1 + kk as i32);
+                    }
+                    if label6 != 0 {
+                        let jmp6 = p.vdbe().add_op0(op::GOTO);
+                        p.resolve_label(label6);
+                        load_string(p, 3, b"row ");
+                        p.vdbe().add_op3(op::CONCAT, 7, 3, 3);
+                        load_string(p, 4, b" values differ from index ");
+                        p.vdbe().add_op2(op::GOTO, 0, jmp5 - 1);
+                        p.vdbe().jump_here(jmp6);
+                    }
+                    if x.on_error != oe::NONE {
+                        let uniq_ok = p.make_label();
+                        for kk in 0..usize::from(x.n_key_col) {
+                            let i_col = x.ai_column[kk];
+                            if i_col >= 0 && t.cols[i_col as usize].not_null != 0 {
+                                continue;
+                            }
+                            p.vdbe().add_op2(op::IS_NULL, r1 + kk as i32, uniq_ok);
+                        }
+                        let jmp6 = p.vdbe().add_op1(op::NEXT, jcur);
+                        p.vdbe().add_op2(op::GOTO, 0, uniq_ok);
+                        p.vdbe().jump_here(jmp6);
+                        p.vdbe()
+                            .add_op4_int(op::IDX_GT, jcur, uniq_ok, r1, i32::from(x.n_key_col));
+                        load_string(p, 3, b"non-unique entry in index ");
+                        p.vdbe().add_op2(op::GOTO, 0, jmp5);
+                        p.resolve_label(uniq_ok);
+                    }
+                    p.vdbe().jump_here(jmp4);
+                    super::delete::resolve_part_idx_label(p, jmp3);
+                }
+            }
+            let v = p.vdbe();
+            v.add_op2(op::NEXT, i_data_cur, loop_top);
+            v.jump_here(loop_top - 1);
+            if let Some(pk) = &pk {
+                p.release_temp_range(r2, i32::from(pk.n_key_col));
+            }
+        }
+        // (The xIntegrity pass over virtual tables comes with Phase 8.)
+    }
+    let v = p.vdbe();
+    let a = v.current_addr();
+    v.add_op2(op::ADD_IMM, 1, 1 - mx_err);
+    v.add_op2(op::IF_NOT_ZERO, 1, a + 4);
+    v.add_op4(op::STRING8, 0, 3, 0, P4::Str(b"ok".to_vec()));
+    v.add_op2(op::RESULT_ROW, 3, 1);
+    v.add_op0(op::HALT);
+    v.add_op4(
+        op::STRING8,
+        0,
+        3,
+        0,
+        P4::Str(ErrorCode::CORRUPT.errstr().as_bytes().to_vec()),
+    );
+    v.add_op2(op::GOTO, 0, a + 3);
+    let here = v.current_addr();
+    v.change_p3(0, here - 2);
 }
