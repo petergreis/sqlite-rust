@@ -283,6 +283,31 @@ impl Connection {
         }
     }
 
+    /// `sqlite3RegisterLikeFunctions`: register `like()` with two and three
+    /// arguments for this connection, case-sensitive or not (`PRAGMA
+    /// case_sensitive_like`), marked `SQLITE_FUNC_LIKE` (and
+    /// `SQLITE_FUNC_CASE`) for the LIKE optimization.
+    pub fn register_like_functions(&mut self, case_sensitive: bool) {
+        use super::expr::func::{CASE, ENCMASK, LIKE, UNSAFE};
+        let flags = if case_sensitive { LIKE | CASE } else { LIKE };
+        for n_arg in 2..=3 {
+            let imp =
+                FuncImpl::Scalar(Arc::new(super::func::like_func_with(false, case_sensitive)));
+            if self.create_func("like", n_arg, 1, imp, false).is_err() {
+                continue;
+            }
+            if let Some(u) = self.funcs.iter_mut().find(|u| {
+                u.def.name == "like"
+                    && i32::from(u.def.n_arg) == n_arg
+                    && u.def.func_flags & ENCMASK == 1
+            }) {
+                let mut d = (*u.def).clone();
+                d.func_flags = (d.func_flags | flags) & !UNSAFE;
+                u.def = Arc::new(d);
+            }
+        }
+    }
+
     /// `sqlite3CreateFunc`
     fn create_func(
         &mut self,

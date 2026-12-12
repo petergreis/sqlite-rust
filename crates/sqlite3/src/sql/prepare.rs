@@ -798,10 +798,9 @@ pub fn parse_schema(
             rc
         }
     };
+    // (A callback that stops the scan makes it SQLITE_ABORT, as
+    // sqlite3_exec does.)
     let mut rc = if rc == ErrorCode::OK { d.rc } else { rc };
-    if rc == ErrorCode::ABORT && d.rc != ErrorCode::OK {
-        rc = d.rc;
-    }
     if rc == ErrorCode::OK && n_row == 0 {
         rc = ErrorCode::CORRUPT;
     }

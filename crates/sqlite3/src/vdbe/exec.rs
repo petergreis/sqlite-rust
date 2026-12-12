@@ -1880,8 +1880,7 @@ impl Vdbe {
                         if i64::from(n) > limit_length {
                             break 'run Abort::TooBig;
                         }
-                        let mut buf = vec![0u8; n as usize];
-                        tri!('run, bt.payload(bc, 0, &mut buf));
+                        let buf = tri!('run, bt.payload_zero_offset(bc, n));
                         let mut m = Mem::from_blob(&buf);
                         m.enc = self.mem[p2 as usize].enc;
                         self.mem[p2 as usize] = m;
@@ -2112,10 +2111,9 @@ impl Vdbe {
                             let m = &self.mem[p3 as usize];
                             let n_key = bt.payload_size(bc);
                             if n_key as usize == m.z.len() && m.flags & mf::BLOB != 0 {
-                                let mut buf = vec![0u8; n_key as usize];
-                                let rc = bt.payload(bc, 0, &mut buf);
-                                if rc.is_err() || buf == m.z {
-                                    tri!('run, rc);
+                                let r = bt.payload_zero_offset(bc, n_key);
+                                if r.as_ref().map_or(true, |b| *b == m.z) {
+                                    tri!('run, r);
                                     self.mem[p3 as usize].set_null();
                                     pc = next;
                                     continue;
@@ -2133,8 +2131,7 @@ impl Vdbe {
                         tri!('run, cursor_restore(c, bt));
                         if !c.null_row {
                             let n = bt.payload_size(bc);
-                            let mut buf = vec![0u8; n as usize];
-                            tri!('run, bt.payload(bc, 0, &mut buf));
+                            let buf = tri!('run, bt.payload_zero_offset(bc, n));
                             let rowid = tri!('run, idx_rowid(&buf));
                             if opcode == op::DEFERRED_SEEK {
                                 let map = match &self.ops[pc].p4 {
@@ -2182,8 +2179,7 @@ impl Vdbe {
                         if n_cell == 0 || n_cell > 0x7fff_ffff {
                             break 'run Abort::Error(ErrorCode::CORRUPT);
                         }
-                        let mut buf = vec![0u8; n_cell as usize];
-                        tri!('run, bt.payload(bc, 0, &mut buf));
+                        let buf = tri!('run, bt.payload_zero_offset(bc, n_cell));
                         let mut res = r.compare_with_skip(&buf, false);
                         if opcode & 1 == op::IDX_LT & 1 {
                             res = -res;
@@ -3475,8 +3471,7 @@ fn idx_key_compare(
     if n == 0 || n > 0x7fff_ffff {
         return Err(ErrorCode::CORRUPT);
     }
-    let mut buf = vec![0u8; n as usize];
-    bt.payload(c, 0, &mut buf)?;
+    let buf = bt.payload_zero_offset(c, n)?;
     Ok(r.compare_with_skip(&buf, false))
 }
 

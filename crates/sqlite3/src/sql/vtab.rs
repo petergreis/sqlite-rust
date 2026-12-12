@@ -570,6 +570,14 @@ pub fn savepoint(db: &mut Connection, op_: i32, i_savepoint: i32) -> VtabResult<
         if vt.i_savepoint.load(Ordering::Relaxed) > i_savepoint {
             let saved = db.flags & crate::connection::flags::DEFENSIVE;
             db.flags &= !crate::connection::flags::DEFENSIVE;
+            // A table whose own method runs the statement that opens or
+            // closes this savepoint (a write to a shadow table that has a
+            // trigger, say) is in the middle of that method: C calls it
+            // again here, which the port's tables are not built for, so
+            // it is left out.
+            if vt.is_busy() {
+                continue;
+            }
             let r = vt.lock().and_then(|mut v| match op_ {
                 SAVEPOINT_BEGIN => v.savepoint(db, i_savepoint),
                 SAVEPOINT_ROLLBACK => v.rollback_to(db, i_savepoint),

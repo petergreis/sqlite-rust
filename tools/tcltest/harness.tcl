@@ -54,6 +54,7 @@ namespace eval ::srv {
       switch -- [lindex $r 0] {
         call    { callback_func $r }
         cmp     { callback_cmp $r }
+        auth    { callback_auth $r }
         default { return $r }
       }
     }
@@ -133,6 +134,33 @@ proc ::srv::callback_func {r} {
   if {$t eq "int" && ![string is wideinteger -strict $res]} { set t text }
   if {$t eq "real" && ![string is double -strict $res]} { set t text }
   send [list ret [encode $t $res]]
+}
+# tclsqlite's auth_callback: the script gets the action's name and four
+# texts, and answers SQLITE_OK, SQLITE_DENY or SQLITE_IGNORE.
+set ::srv::AUTHNAMES {
+  SQLITE_COPY SQLITE_CREATE_INDEX SQLITE_CREATE_TABLE SQLITE_CREATE_TEMP_INDEX
+  SQLITE_CREATE_TEMP_TABLE SQLITE_CREATE_TEMP_TRIGGER SQLITE_CREATE_TEMP_VIEW
+  SQLITE_CREATE_TRIGGER SQLITE_CREATE_VIEW SQLITE_DELETE SQLITE_DROP_INDEX
+  SQLITE_DROP_TABLE SQLITE_DROP_TEMP_INDEX SQLITE_DROP_TEMP_TABLE
+  SQLITE_DROP_TEMP_TRIGGER SQLITE_DROP_TEMP_VIEW SQLITE_DROP_TRIGGER
+  SQLITE_DROP_VIEW SQLITE_INSERT SQLITE_PRAGMA SQLITE_READ SQLITE_SELECT
+  SQLITE_TRANSACTION SQLITE_UPDATE SQLITE_ATTACH SQLITE_DETACH
+  SQLITE_ALTER_TABLE SQLITE_REINDEX SQLITE_ANALYZE SQLITE_CREATE_VTABLE
+  SQLITE_DROP_VTABLE SQLITE_FUNCTION SQLITE_SAVEPOINT SQLITE_RECURSIVE
+}
+proc ::srv::callback_auth {r} {
+  set id [lindex $r 1]
+  set cmd $::db::FN($id)
+  lappend cmd [lindex $::srv::AUTHNAMES [lindex $r 2]]
+  foreach a [lrange $r 3 6] { lappend cmd [fromu8 [string range $a 1 end]] }
+  if {[catch {uplevel #0 $cmd} res]} { set res SQLITE_DENY }
+  switch -- $res {
+    SQLITE_OK     { set rc 0 }
+    SQLITE_DENY   { set rc 1 }
+    SQLITE_IGNORE { set rc 2 }
+    default       { set rc 999 }
+  }
+  send [list ret "i$rc"]
 }
 proc ::srv::callback_cmp {r} {
   set id [lindex $r 1]
@@ -312,9 +340,24 @@ proc ::db::eval {name level args} {
   return $result
 }
 
+# The subcommands of tclsqlite's database command, which accepts any
+# unique prefix of one (Tcl_GetIndexFromObj).
+set ::db::SUBS {
+  authorizer backup bind_fallback busy cache changes close collate
+  collation_needed commit_hook complete config copy deserialize
+  enable_load_extension errorcode erroroffset eval exists format function
+  incrblob interrupt last_insert_rowid nullvalue onecolumn preupdate profile
+  progress rekey restore rollback_hook serialize status timeout
+  total_changes trace trace_v2 transaction unlock_notify update_hook version
+  wal_hook
+}
 proc ::db::cmd {name sub args} {
   set level [expr {[info level] - 2}]
   set h [h $name]
+  if {[lsearch -exact $::db::SUBS $sub] < 0} {
+    set m [lsearch -all -inline -glob $::db::SUBS [string map {* \\* ? \\? [ \\[} $sub]*]
+    if {[llength $m] == 1} { set sub [lindex $m 0] }
+  }
   switch -- $sub {
     eval {
       return [uplevel 1 [list ::db::eval $name $level {*}$args]]
@@ -420,6 +463,20 @@ proc ::db::cmd {name sub args} {
       }
       return -code $code $res
     }
+    authorizer {
+      if {[llength $args] == 0} {
+        return [expr {[info exists ::db::DB($name,auth)] ? $::db::DB($name,auth) : ""}]
+      }
+      set script [lindex $args 0]
+      set ::db::DB($name,auth) $script
+      set id 0
+      if {$script ne ""} {
+        set id [incr ::db::nextfn]
+        set ::db::FN($id) $script
+      }
+      ::srv::call authorizer $h $id
+      return {}
+    }
     status { return 0 }
     default {
       error "harness: unsupported database subcommand \"$sub\""
@@ -440,7 +497,7 @@ configslower 1.0 conflict 1 crashtest 0 cte 1 curdir 1 cursorhints 0
 datetime 1 debug 0 decltype 1 default_autovacuum 0 default_ckptfullfsync 0
 deprecated 1 deserialize 1 direct_read 1 dirsync 1 diskio 1 explain 1
 fast_secure_delete 0 floatingpoint 1 foreignkey 1 fts3 0 fts3_unicode 0
-fts4_deferred 1 fts5 0 geopoly 0 gettable 1 has_codec 0 hiddencolumns 0
+fts4_deferred 1 fts5 1 geopoly 1 gettable 1 has_codec 0 hiddencolumns 0
 icu 0 icu_collations 0 incrblob 1 integrityck 1 json1 1 legacyformat 0
 lfs 1 like_match_blobs 1 like_opt 1 load_ext 0 localtime 1
 lock_proxy_pragmas 0 lookaside 1 malloc_usable_size 0 mathlib 0 mem3 0
@@ -449,8 +506,8 @@ multiplex_ext_overwrite 0 mutex 1 mutex_noop 0 normalize 0 null_trim 0
 offset_sql_func 0 or_opt 1 ordered_set_aggregates 0 ordered_set_funcs 0
 oversize_cell_check 0 pagecache_overflow_stats 1 pager_pragmas 1 pragma 1
 prefer_proxy_locking 0 preupdate 0 progress 1 rbu 0 reindex 1 rowid32 0
-rtree 0 rtree_int_only 0 scanstatus 0 schema_pragmas 1 schema_version 1
-secure_delete 0 session 0 setlk_timeout 0 shared_cache 1 snapshot 0
+rtree 1 rtree_int_only 0 scanstatus 0 schema_pragmas 1 schema_version 1
+secure_delete 0 session 0 setlk_timeout 0 shared_cache 0 snapshot 0
 sqllog 0 stat4 0 stmtvtab 0 subquery 1 tclvar 0 tempdb 1
 thread_misuse_warnings 0 threadsafe 1 threadsafe1 1 threadsafe2 0 trace 1
 trigger 1 truncate_opt 1 unlock_notify 0 update_delete_limit 0
@@ -487,12 +544,19 @@ array set ::cmdlinearg {
   backtrace 10 binarylog 0 soak 0 file-retries 0 file-retry-delay 0
   start {} match {} verbose 1 output {} testdir {}
 }
-set ::testdir [file normalize [file dirname $::H(testfile)]]
+# The directory of tester.tcl: the test's own, unless TCLTEST_TESTDIR
+# names it (tests of ext/ live elsewhere).
+if {[info exists ::env(TCLTEST_TESTDIR)]} {
+  set ::testdir [file normalize $::env(TCLTEST_TESTDIR)]
+} else {
+  set ::testdir [file normalize [file dirname $::H(testfile)]]
+}
 set ::cmdlinearg(TESTFIXTURE_HOME) $::testdir
 set ::cmdlinearg(INFO_SCRIPT) [file normalize $::H(testfile)]
 set ::argv0 [file normalize $::H(testfile)]
 
 # Plain tclsh has no testfixture-specific `puts` behaviour to keep.
+source [file join [file dirname [info script]] testapi.tcl]
 source $::testdir/tester.tcl
 
 # Fault injection needs a testfixture; those tests are left out.

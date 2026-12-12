@@ -308,8 +308,26 @@ impl Connection {
         sql: &'s [u8],
         prep_flags: u8,
     ) -> Result<(Option<Statement>, &'s [u8]), ErrorCode> {
-        let flags = prep::SAVESQL | (prep_flags & prep::MASK);
-        // sqlite3LockAndPrepare
+        self.lock_and_prepare(sql, prep::SAVESQL | (prep_flags & prep::MASK))
+    }
+
+    /// The legacy `sqlite3_prepare`: the statement keeps no copy of its
+    /// SQL, so it is not prepared again after a schema change (stepping
+    /// it then fails with `SQLITE_SCHEMA`), and an error from stepping it
+    /// is the generic `SQLITE_ERROR` until it is reset.
+    pub fn prepare_legacy<'s>(
+        &mut self,
+        sql: &'s [u8],
+    ) -> Result<(Option<Statement>, &'s [u8]), ErrorCode> {
+        self.lock_and_prepare(sql, 0)
+    }
+
+    /// `sqlite3LockAndPrepare`
+    fn lock_and_prepare<'s>(
+        &mut self,
+        sql: &'s [u8],
+        flags: u8,
+    ) -> Result<(Option<Statement>, &'s [u8]), ErrorCode> {
         let mut cnt = 0;
         let r = loop {
             match prepare(self, sql, flags, None) {

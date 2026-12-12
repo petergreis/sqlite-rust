@@ -1503,7 +1503,35 @@ fn generate_output_subroutine(
             p.vdbe().add_op1(op::YIELD, dest.i_sd_parm);
         }
         srt::DISCARD => {}
-        srt::QUEUE | srt::DIST_QUEUE => p.not_yet("a queue destination"),
+        srt::QUEUE | srt::DIST_QUEUE => {
+            // The rows of a recursive CTE's compound with ORDER BY go into
+            // its queue (an index on the ORDER BY key, a sequence number
+            // and the record).
+            let so = dest.order_by.clone().expect("a queue key");
+            let n_key = so.a.len() as i32;
+            let i_parm = dest.i_sd_parm;
+            let r1 = p.get_temp_reg();
+            let r2 = p.get_temp_range(n_key + 2);
+            let r3 = r2 + n_key + 1;
+            p.vdbe()
+                .add_op3(op::MAKE_RECORD, input.i_sdst, input.n_sdst, r3);
+            if dest.e_dest == srt::DIST_QUEUE {
+                p.vdbe().add_op2(op::IDX_INSERT, i_parm + 1, r3);
+            }
+            for (ii, it) in so.a.iter().enumerate() {
+                p.vdbe().add_op2(
+                    op::S_COPY,
+                    input.i_sdst + i32::from(it.i_order_by_col) - 1,
+                    r2 + ii as i32,
+                );
+            }
+            p.vdbe().add_op2(op::SEQUENCE, i_parm, r2 + n_key);
+            p.vdbe().add_op3(op::MAKE_RECORD, r2, n_key + 2, r1);
+            p.vdbe()
+                .add_op4_int(op::IDX_INSERT, i_parm, r1, r2, n_key + 2);
+            p.release_temp_reg(r1);
+            p.release_temp_range(r2, n_key + 2);
+        }
         _ => {
             p.vdbe().add_op2(op::RESULT_ROW, input.i_sdst, input.n_sdst);
         }

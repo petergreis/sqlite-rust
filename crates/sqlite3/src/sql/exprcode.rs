@@ -1141,9 +1141,31 @@ fn code_inline_function(p: &mut Parse, args: &mut ExprList, id: i32, target: i32
             p.vdbe().add_op2(op::INTEGER, r, target);
             target
         }
-        inline::EXPR_IMPLIES_EXPR | inline::IMPLIES_NONNULL_ROW => {
-            // (sqlite3ExprImpliesExpr and ...NonNullRow come with step 6.)
-            p.not_yet("a test function");
+        inline::EXPR_IMPLIES_EXPR => {
+            let c = super::exprinfo::VarCtx::of(p);
+            let r = super::exprinfo::expr_implies_expr_v(
+                Some(&c),
+                args.a[0].expr.as_deref().expect("an argument"),
+                args.a[1].expr.as_deref().expect("an argument"),
+                -1,
+            );
+            c.apply(p);
+            p.vdbe().add_op2(op::INTEGER, i32::from(r), target);
+            target
+        }
+        inline::IMPLIES_NONNULL_ROW => {
+            let a1 = args.a[1].expr.as_deref().expect("an argument");
+            if a1.op == tk::COLUMN {
+                let r = super::exprinfo::implies_non_null_row(
+                    p.db,
+                    args.a[0].expr.as_deref(),
+                    a1.i_table,
+                    true,
+                );
+                p.vdbe().add_op2(op::INTEGER, i32::from(r), target);
+            } else {
+                p.vdbe().add_op2(op::NULL, 0, target);
+            }
             target
         }
         inline::AFFINITY => {

@@ -472,6 +472,14 @@ impl VTable {
         }
     }
 
+    /// Whether a method of the table is running (its object is locked).
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.vtab.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        )
+    }
+
     /// The module's object, or `SQLITE_LOCKED` if a method of it is
     /// running (a method that reaches the same table again through SQL).
     pub fn lock(&self) -> VtabResult<MutexGuard<'_, Box<dyn VTab>>> {

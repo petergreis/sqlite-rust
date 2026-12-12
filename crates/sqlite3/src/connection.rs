@@ -291,8 +291,8 @@ pub struct Connection {
     pub m_db_flags: u32,
     /// `dbOptFlags`: the optimizations turned off (`SQLITE_TESTCTRL_OPTIMIZATIONS`).
     pub db_opt_flags: u32,
-    /// `PRAGMA case_sensitive_like` (C registers the LIKE and GLOB
-    /// functions again, `sqlite3RegisterLikeFunctions`).
+    /// The last `PRAGMA case_sensitive_like` setting (which registers
+    /// `like()` again for the connection, `sqlite3RegisterLikeFunctions`).
     pub case_sensitive_like: bool,
     /// `nAnalysisLimit`: `PRAGMA analysis_limit`, 0 for none.
     pub n_analysis_limit: i32,
@@ -664,9 +664,15 @@ impl Connection {
     /// that reads it (C's b-tree reads these from `sqlite3` directly).
     pub fn sync_btree_config(&mut self, i_db: usize) {
         let (n_savepoint, other_readers) = (self.n_savepoint.max(0) as usize, self.n_vdbe_read > 1);
+        let reset_database = self.flags & flags::RESET_DATABASE != 0;
+        let cell_size_check = self.flags & flags::CELL_SIZE_CK != 0;
+        let writable_schema = crate::sql::build::writable_schema(self);
         if let Some(bt) = self.dbs[i_db].bt.as_mut() {
             bt.db.n_savepoint = n_savepoint;
             bt.db.other_readers = other_readers;
+            bt.db.reset_database = reset_database;
+            bt.db.cell_size_check = cell_size_check;
+            bt.db.writable_schema = writable_schema;
         }
     }
 }

@@ -845,9 +845,9 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
         }
         typ::CASE_SENSITIVE_LIKE => {
             if let Some(z) = zr {
-                // (sqlite3RegisterLikeFunctions: the LIKE and GLOB
-                // functions come with Phase 7; the setting is kept.)
-                p.db.case_sensitive_like = get_boolean(z, 0);
+                let on = get_boolean(z, 0);
+                p.db.case_sensitive_like = on;
+                p.db.register_like_functions(on);
             }
         }
         typ::ENCODING => match zr {
@@ -1111,7 +1111,12 @@ fn change_temp_storage(p: &mut Parse, z: &[u8]) {
 /// error, inside a transaction).
 fn invalidate_temp_storage(p: &mut Parse) -> bool {
     if p.db.dbs.get(1).is_some_and(Db::has_bt) {
-        if !p.db.auto_commit {
+        if !p.db.auto_commit
+            || p.db.dbs[1]
+                .bt
+                .as_ref()
+                .is_some_and(|b| b.txn_state() != crate::btree::trans::NONE)
+        {
             p.error_msg("temporary storage cannot be changed from within a transaction");
             return false;
         }

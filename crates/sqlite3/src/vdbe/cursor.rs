@@ -252,6 +252,10 @@ pub fn column(
     a: &ColumnArgs<'_>,
 ) -> std::result::Result<Mem, ColumnErr> {
     let p2 = a.p2;
+    // A record just loaded whose header is all in the local payload: C
+    // jumps straight into the header loop (op_column_read_header), which
+    // reads at least one type even when the header holds none.
+    let mut fresh = false;
     'restart: loop {
         if c.cache_status != a.cache_ctr {
             if c.null_row {
@@ -290,6 +294,8 @@ pub fn column(
                 if hdr > 98307 || hdr > c.payload_size {
                     return Err(ColumnErr::Corrupt);
                 }
+            } else {
+                fresh = true;
             }
         } else if let Some((_, cur)) = c.bt_cursor() {
             let bt = bt.as_deref_mut().expect("a b-tree cursor");
@@ -303,7 +309,7 @@ pub fn column(
 
     let t;
     if c.n_hdr_parsed as usize <= p2 {
-        if c.i_hdr_offset < c.a_offset[0] {
+        if c.i_hdr_offset < c.a_offset[0] || fresh {
             // Read more of the header.
             let owned;
             let z: &[u8] = match &c.row {
@@ -311,9 +317,7 @@ pub fn column(
                 None => {
                     let bt = bt.as_deref_mut().expect("a b-tree cursor");
                     let (_, cur) = c.bt_cursor().expect("a b-tree cursor");
-                    let mut buf = vec![0u8; c.a_offset[0] as usize];
-                    bt.payload(cur, 0, &mut buf)?;
-                    owned = buf;
+                    owned = bt.payload_zero_offset(cur, c.a_offset[0])?;
                     &owned
                 }
             };
@@ -322,8 +326,10 @@ pub fn column(
             let mut h = c.i_hdr_offset as usize;
             let end = c.a_offset[0] as usize;
             loop {
-                let (tt, n) = if z[h] < 0x80 {
-                    (u32::from(z[h]), 1)
+                // (Past the end of the record, C reads on into the page;
+                // the record is corrupt then whatever it finds.)
+                let (tt, n) = if z.get(h).copied().unwrap_or(0) < 0x80 {
+                    (u32::from(z.get(h).copied().unwrap_or(0)), 1)
                 } else {
                     let (v, n) = crate::util::varint::get_varint32(&z[h..]);
                     (v, n)

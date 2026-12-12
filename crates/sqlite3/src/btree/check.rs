@@ -501,7 +501,9 @@ impl Btree {
             rc: ck.rc,
             n_err: ck.n_err,
             msg: if ck.n_err == 0 { None } else { Some(ck.msg) },
-            n_row,
+            // (An empty database is not checked: C leaves the counts as
+            // they were.)
+            n_row: if n_ck_page == 0 { Vec::new() } else { n_row },
         }
     }
 }

@@ -126,10 +126,31 @@ fn length_func(ctx: &mut FuncContext<'_>, argv: &mut [Mem]) {
         }
         TEXT => {
             let Some(z) = text(&mut argv[0]) else { return };
-            ctx.result_int(utf8_char_len(&z, None) as i64);
+            // Any byte from 0x80 up starts a character, and the
+            // continuation bytes (10xxxxxx) after it belong to it.
+            let (mut i, mut n) = (0, 0i64);
+            while i < z.len() && z[i] != 0 {
+                i = next_char_lenient(&z, i);
+                n += 1;
+            }
+            ctx.result_int(n);
         }
         _ => ctx.result_null(),
     }
+}
+
+/// The character after the one at `i`, by the rule `length()` and
+/// `substr()` use for malformed UTF-8 (C's tag-20260418-01): any byte from
+/// 0x80 up starts a character, and the continuation bytes after it belong
+/// to it.
+fn next_char_lenient(z: &[u8], mut i: usize) -> usize {
+    i += 1;
+    if z[i - 1] >= 0x80 {
+        while i < z.len() && z[i] & 0xc0 == 0x80 {
+            i += 1;
+        }
+    }
+    i
 }
 
 /// `bytelengthFunc`: `octet_length(X)`.
@@ -331,12 +352,12 @@ fn substr_func(ctx: &mut FuncContext<'_>, argv: &mut [Mem]) {
     if p0type != BLOB {
         let mut i = 0usize;
         while p1 > 0 && i < z.len() {
-            i = skip_utf8(&z, i).min(z.len());
+            i = next_char_lenient(&z, i);
             p1 -= 1;
         }
         let mut j = i;
         while p2 > 0 && j < z.len() {
-            j = skip_utf8(&z, j).min(z.len());
+            j = next_char_lenient(&z, j);
             p2 -= 1;
         }
         ctx.result_text(&z[i..j]);
@@ -677,12 +698,16 @@ pub fn strlike(pattern: Option<&[u8]>, string: Option<&[u8]>, esc: u32) -> i32 {
     }
 }
 
-/// `likeFunc`: `like(A,B[,E])` or `glob(A,B)` (`glob`).
-fn like_func(glob: bool) -> impl Fn(&mut FuncContext<'_>, &mut [Mem]) + Send + Sync {
+/// `likeFunc`: `like(A,B[,E])` or `glob(A,B)` (`glob`); `case_sensitive`
+/// selects `likeInfoAlt` for LIKE.
+pub(crate) fn like_func_with(
+    glob: bool,
+    case_sensitive: bool,
+) -> impl Fn(&mut FuncContext<'_>, &mut [Mem]) + Send + Sync {
     move |ctx, argv| {
         let mut info = if glob {
             GLOB_INFO
-        } else if ctx.db().is_some_and(|d| d.case_sensitive_like) {
+        } else if case_sensitive {
             LIKE_INFO_ALT
         } else {
             LIKE_INFO_NORM
@@ -751,7 +776,8 @@ fn errlog_func(_ctx: &mut FuncContext<'_>, argv: &mut [Mem]) {
     crate::log::log(ErrorCode(code), cstr(&msg));
 }
 
-/// `azCompileOpt`: the options C's default build reports.
+/// `azCompileOpt`: the options C's build reports, with the extensions the
+/// port has built in (FTS5, R-Tree, Geopoly).
 pub const COMPILE_OPTIONS: &[&str] = &[
     "ATOMIC_INTRINSICS=1",
     "COMPILER=gcc-13.3.0",
@@ -769,6 +795,9 @@ pub const COMPILE_OPTIONS: &[&str] = &[
     "DEFAULT_WAL_SYNCHRONOUS=2",
     "DEFAULT_WORKER_THREADS=0",
     "DIRECT_OVERFLOW_READ",
+    "ENABLE_FTS5",
+    "ENABLE_GEOPOLY",
+    "ENABLE_RTREE",
     "MALLOC_SOFT_LIMIT=1024",
     "MAX_ATTACHED=10",
     "MAX_COLUMN=2000",
@@ -1921,8 +1950,8 @@ pub fn builtin_impl(name: &str, n_arg: i16) -> FuncImpl {
         ("avg", _) => aggregate(SumFunc(SumKind::Avg)),
         ("count", _) => aggregate(CountFunc),
         ("group_concat" | "string_agg", _) => aggregate(GroupConcatFunc),
-        ("glob", _) => scalar(like_func(true)),
-        ("like", _) => scalar(like_func(false)),
+        ("glob", _) => scalar(like_func_with(true, false)),
+        ("like", _) => scalar(like_func_with(false, false)),
         ("sign", _) => scalar(sign_func),
         ("load_extension", _) => scalar(load_ext_func),
         ("julianday", _) => scalar(super::date::julianday_func),

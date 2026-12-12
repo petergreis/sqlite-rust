@@ -574,11 +574,18 @@ impl UnpackedRecord {
 
     /// `vdbeRecordCompareInt`
     fn compare_int(&mut self, a: &[u8], v: i64) -> i32 {
-        let base = (rd(a, 0) & 0x3f) as usize;
-        let t = rd(a, 1);
+        self.compare_int_in(a, a.len(), v)
+    }
+
+    /// `vdbeRecordCompareInt` on the record `buf[..n]` (see
+    /// [`compare_in`](crate::btree::UnpackedKey::compare_in)).
+    fn compare_int_in(&mut self, buf: &[u8], n: usize, v: i64) -> i32 {
+        let a = &buf[..n];
+        let base = (rd(buf, 0) & 0x3f) as usize;
+        let t = rd(buf, 1);
         let lhs: i64 = if (1..=6).contains(&t) {
             const SHIFT: [u32; 7] = [0, 56, 48, 40, 32, 16, 0];
-            (get8(a, base) as i64) >> SHIFT[t as usize]
+            (get8(buf, base) as i64) >> SHIFT[t as usize]
         } else if t == 8 || t == 9 {
             i64::from(t) - 8
         } else {
@@ -694,6 +701,15 @@ impl crate::btree::UnpackedKey for UnpackedRecord {
     }
     fn compare(&mut self, key: &[u8]) -> i32 {
         UnpackedRecord::compare(self, key)
+    }
+    fn compare_in(&mut self, buf: &[u8], n: usize) -> i32 {
+        let n = n.min(buf.len());
+        match self.fast {
+            // vdbeRecordCompareInt reads the integer where the header size
+            // byte (masked to 6 bits) says, even past a corrupt record.
+            Fast::Int(v) => self.compare_int_in(buf, n, v),
+            _ => UnpackedRecord::compare(self, &buf[..n]),
+        }
     }
     fn err_code(&self) -> ErrorCode {
         self.err_code

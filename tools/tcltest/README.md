@@ -31,16 +31,19 @@ random number generator, so a recording is the same every time.
 ## Recording
 
 ```sh
-gcc -O1 -I<amalgamation> server.c <amalgamation>/sqlite3.c -lm -o /tmp/tclsrv_c
-./record.sh /tmp/tclsrv_c <sqlite>/test /tmp/clogs ../../crates/tcltest/logs
+gcc -O1 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_GEOPOLY \
+  -I<amalgamation> server.c <amalgamation>/sqlite3.c -lm -o /tmp/tclsrv_c
+EXTDIR=<sqlite>/ext ./record.sh /tmp/tclsrv_c <sqlite>/test /tmp/clogs ../../crates/tcltest/logs
 ```
 
 `record.sh` runs every test file (except `bigsort.test`, which writes a
 3 GB database) in `/tmp/sqlite-tcltest/<name>` with `TZ=UTC`, then cuts
 each log to its first megabyte and gzips it into `crates/tcltest/logs`.
 `<name>.out` in the log directory is the test's own output (with C, about
-244,000 test cases run and 18,000 fail, nearly all because a testfixture
-command is missing).
+447,000 test cases run; 934 of the 1,225 files run to their end, the
+others stop at a testfixture command the harness does not have).
+`testapi.tcl` has the testfixture commands of the C API (`test1.c`); the
+shared cache, which the port leaves out, is never turned on.
 
 ## Running the TCL tests on the port directly
 
@@ -51,3 +54,11 @@ command is missing).
 ```
 
 `tclreplay LOG...` replays logs and prints how far each matches.
+
+## Looking at a difference
+
+`TCLTEST_SNAPSHOT=<test name>` makes both servers copy the files of the
+test directory when that test starts: `server.c` to
+`/tmp/tcltest-snapshot-c`, `tclreplay` to `/tmp/tcltest-snapshot`.  From
+there the statements of the test can be run on a copy of the database
+with each library to find where they part.

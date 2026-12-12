@@ -145,10 +145,7 @@ fn is_like_function(db: &crate::connection::Connection, e: &Expr) -> Option<([u8
         }
         wc[3] = z[0];
     }
-    // (PRAGMA case_sensitive_like registers like() again with
-    // SQLITE_FUNC_CASE.)
-    let case = f.flags & super::expr::func::CASE != 0
-        || (f.user.is_none() && f.name == "like" && db.case_sensitive_like);
+    let case = f.flags & super::expr::func::CASE != 0;
     Some((wc, !case))
 }
 

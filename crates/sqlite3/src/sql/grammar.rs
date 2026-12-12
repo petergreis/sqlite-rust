@@ -2104,7 +2104,7 @@ impl<'p, 'a> Driver for Grammar<'p, 'a> {
     }
 
     fn stop(&self) -> bool {
-        self.p.n_err > 0 || self.p.done
+        self.p.n_err > 0 || self.p.done || self.p.rc != ErrorCode::OK
     }
 
     fn tokenize_error(&mut self, e: TokenizeError) {

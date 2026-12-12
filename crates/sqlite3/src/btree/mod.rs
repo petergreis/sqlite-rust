@@ -733,6 +733,12 @@ pub trait UnpackedKey {
     /// from the b-tree with this key.  Negative if `key` is smaller,
     /// positive if larger; zero gives the key's `default_rc`.
     fn compare(&mut self, key: &[u8]) -> i32;
+    /// [`compare`](Self::compare) on the record `buf[..n]`, where `buf`
+    /// goes on past the record (to the end of its page): C's comparisons
+    /// may read past a corrupt record, and see those bytes.
+    fn compare_in(&mut self, buf: &[u8], n: usize) -> i32 {
+        self.compare(&buf[..n.min(buf.len())])
+    }
     /// `errCode`: set by [`compare`](Self::compare) when a record is
     /// corrupt or memory ran out.
     fn err_code(&self) -> ErrorCode;
@@ -1952,6 +1958,19 @@ impl Btree {
         &sh.pager.data(id)[start..start + amt]
     }
 
+    /// `sqlite3VdbeMemFromBtreeZeroOffset`: the first `amt` bytes of the
+    /// payload, straight from the page when they are all there (with no
+    /// checks of the cell), else through `sqlite3BtreePayload`.
+    pub fn payload_zero_offset(&mut self, c: CursorId, amt: u32) -> Result<Vec<u8>> {
+        let local = self.payload_fetch(c);
+        if amt as usize <= local.len() {
+            return Ok(local[..amt as usize].to_vec());
+        }
+        let mut buf = vec![0u8; amt as usize];
+        self.payload(c, 0, &mut buf)?;
+        Ok(buf)
+    }
+
     /// `sqlite3BtreeRowCountEst`
     pub fn row_count_est(&self, c: CursorId) -> i64 {
         let cur = self.cur(c);
@@ -2539,7 +2558,7 @@ fn index_cell_compare(m: &MemPage, d: &[u8], idx: usize, key: &mut dyn UnpackedK
         if p + n_cell >= end {
             return 99;
         }
-        key.compare(&d[p + 1..p + 1 + n_cell])
+        key.compare_in(&d[p + 1..], n_cell)
     } else if rd(d, p + 1) & 0x80 == 0 && {
         n_cell = ((n_cell & 0x7f) << 7) + rd(d, p + 1) as usize;
         n_cell <= m.max_local as usize
@@ -2547,7 +2566,7 @@ fn index_cell_compare(m: &MemPage, d: &[u8], idx: usize, key: &mut dyn UnpackedK
         if p + n_cell >= end {
             return 99;
         }
-        key.compare(&d[p + 2..p + 2 + n_cell])
+        key.compare_in(&d[p + 2..], n_cell)
     } else {
         99
     }
@@ -2615,7 +2634,7 @@ fn index_moveto(sh: &mut Shared, cur: &mut BtCursor, key: &mut dyn UnpackedKey) 
                     rc = Err(ErrorCode::CORRUPT);
                     break 'outer;
                 }
-                c = key.compare(&d[p + 1..p + 1 + n_cell]);
+                c = key.compare_in(&d[p + 1..], n_cell);
             } else if rd(d, p + 1) & 0x80 == 0
                 && {
                     n_cell = ((n_cell & 0x7f) << 7) + rd(d, p + 1) as usize;
@@ -2623,7 +2642,7 @@ fn index_moveto(sh: &mut Shared, cur: &mut BtCursor, key: &mut dyn UnpackedKey) 
                 }
                 && p + n_cell < end
             {
-                c = key.compare(&d[p + 2..p + 2 + n_cell]);
+                c = key.compare_in(&d[p + 2..], n_cell);
             } else {
                 let body = p - m.child_ptr_size as usize;
                 cur.info = m.parse_cell(d, body);
@@ -2641,7 +2660,7 @@ fn index_moveto(sh: &mut Shared, cur: &mut BtCursor, key: &mut dyn UnpackedKey) 
                     rc = Err(e);
                     break 'outer;
                 }
-                c = key.compare(&cell_key[..n]);
+                c = key.compare_in(&cell_key, n);
             }
             if c < 0 {
                 lwr = idx + 1;

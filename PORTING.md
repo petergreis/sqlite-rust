@@ -1705,15 +1705,29 @@ port (`tools/tcltest/README.md`):
   request and reply.  Both servers fix the time and seed the PRNG.
 * `crates/tcltest` is the server on the port, with the `tclsrv` binary
   (to run TCL tests on the port directly) and `tests/replay.rs`, which
-  replays every log (`crates/tcltest/logs`, cut to 1 MB each, 11 MB
+  replays every log (`crates/tcltest/logs`, cut to 1 MB each, 14 MB
   gzipped) and checks each reply against C's.  Logs listed in
   `known_differences.txt` must get at least as far as listed.
 
-The first recording runs about 244,000 test cases of 1,198 files (all but
-`bigsort.test`); 415 files stop early at a testfixture command the
-harness does not have (`sqlite3_prepare_v2`, `testvfs`, `register_echo_module`,
-`sqlite3_db_config`, ...), which is the next thing to widen.  All 1,198
-logs now replay to their end.  Fixed on the way:
+The recording covers the 1,198 files of `test/` (all but `bigsort.test`)
+and the 27 R-Tree and Geopoly files of `ext/rtree`, with the C library
+built with FTS5, R-Tree and Geopoly as the port has them.  The harness has
+the database commands of `tclsqlite.c` (with the authorizer) and, from
+`test1.c`, the statement API (`sqlite3_prepare*`, `sqlite3_step`,
+`sqlite3_column_*`, `sqlite3_bind_*`, ...), `sqlite3_open`/`close_v2`,
+`sqlite3_exec`, `sqlite3_db_config`, `sqlite3_limit` and a few test
+controls.  That runs about 447,000 test cases; 934 files run to their end,
+and the rest stop at a testfixture command the harness does not have:
+`testvfs` (VFSes written in TCL), `load_static_extension` (the extensions
+of `ext/misc`, not ported), the TCL virtual tables (`register_echo_module`,
+`register_tcl_module`), tests that start a second process
+(`do_multiclient_test`), and the FTS5 test commands (`sqlite3_fts5_*`, so
+the files of `ext/fts5/test` are not recorded yet).  All 1,225 logs replay
+to their end.  The C library is the reference, not the tests' expected
+results: where the harness differs from testfixture a test may fail on
+both sides alike.
+
+Fixed on the way:
 
 * Resolving a function call in ALTER TABLE's checks of the schema
   (`IN_RENAME_OBJECT`) did not treat a call with `FILTER` or an `ORDER BY`
@@ -1749,6 +1763,40 @@ logs now replay to their end.  Fixed on the way:
   tolerance); with `writable_schema` a missing entry is no longer an
   error.
 * The `unix-dotfile` VFS (lock directories) was missing.
+* `length()` and `substr()` count malformed UTF-8 as 3.54 does (any byte
+  from 0x80 up starts a character), which ALTER TABLE ADD COLUMN relies
+  on to rewrite a CREATE TABLE with such a name.
+* `PRAGMA case_sensitive_like` registers `like()` for the connection, as
+  `sqlite3RegisterLikeFunctions` does, so a user `like()` with any number
+  of arguments no longer hides the built-in one with two or three.
+* `temp_store` cannot change while the TEMP database has a read
+  transaction open (a SELECT on a TEMP table is running).
+* A recursive CTE whose compound with ORDER BY is merged wrote its rows
+  to the queue through the coroutine path (`generateOutputRow`), which
+  was missing.
+* `OP_ParseSchema` stopped by "too many schema objects" is `SQLITE_ABORT`,
+  as `sqlite3_exec` makes it.
+* `SQLITE_DBCONFIG_RESET_DATABASE` (and the cell-size check and
+  `writable_schema`) reach the b-tree when they change, so VACUUM resets
+  the database.
+* A write to a shadow table from inside a virtual table's method (an
+  R-Tree node with a trigger on it) opened a statement savepoint on the
+  same table, which the port reported as "virtual table in use"; the
+  table whose method is running is left out of that savepoint.
+* Corrupt databases: OP_Column reads at least one type from a record whose
+  header is all in the page (C jumps into the header loop), records are
+  read from the page without the cell checks when they fit there
+  (`sqlite3VdbeMemFromBtreeZeroOffset`), comparisons of an integer key
+  read past a corrupt record into the rest of the page as C's do, and
+  `PRAGMA integrity_check` of an empty database leaves the counts unset.
+* `PRAGMA compile_options` lists FTS5, R-Tree and Geopoly, which the port
+  has built in.
+* A statement prepared while the schema is being read (or under
+  `SQLITE_TESTCTRL_IMPOSTER`) that generates no code gives no statement,
+  and the parser stops right after it, as C does.
+* The test functions `expr_implies_expr()` and `implies_nonnull_row()`
+  (`SQLITE_TESTCTRL_INTERNAL_FUNCTIONS`).
+* `Connection::prepare_legacy` (`sqlite3_prepare`).
 
 Ported by hand earlier:
 

@@ -160,6 +160,12 @@ impl Parse<'_> {
         if self.nested > 0 || self.n_err > 0 {
             return;
         }
+        if self.v.is_none() && self.db.init.busy != 0 {
+            // (A schema statement while the schema is read, or under
+            // SQLITE_TESTCTRL_IMPOSTER: nothing to run.)
+            self.rc = crate::error::ErrorCode::DONE;
+            return;
+        }
         self.vdbe();
         let ret = self
             .ret

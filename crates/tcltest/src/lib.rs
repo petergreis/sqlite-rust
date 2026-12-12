@@ -86,7 +86,18 @@ struct State {
     open: Vec<bool>,
     /// Statements by handle, with their connection's handle.
     stmts: Vec<Option<(usize, Option<Statement>)>>,
+    /// Connections closed with `sqlite3_close_v2` while statements were
+    /// left: they live on, under handles from [`ZOMBIE_BASE`] up that the
+    /// caller never sees, until the last statement is finalized.
+    zombies: std::collections::HashMap<usize, Option<Connection>>,
+    next_zombie: usize,
+    /// Handles of opens that failed but were kept (`sqlite3_open` gives a
+    /// connection even then): the error code and message.
+    failed: std::collections::HashMap<usize, (ErrorCode, Vec<u8>)>,
 }
+
+/// The first handle of a zombie connection.
+const ZOMBIE_BASE: usize = 1 << 30;
 
 thread_local! {
     static STATE: RefCell<State> = RefCell::new(State::default());
@@ -122,6 +133,25 @@ fn num(f: &Frame, i: usize) -> i64 {
 
 fn text(f: &Frame, i: usize) -> String {
     String::from_utf8_lossy(f.get(i).map_or(&[][..], |x| &x[..])).into_owned()
+}
+
+/// A tagged text or blob, or `n` for none.
+fn tagged(tag: u8, v: Option<Vec<u8>>) -> Vec<u8> {
+    match v {
+        None => b"n".to_vec(),
+        Some(v) => {
+            let mut out = vec![tag];
+            out.extend_from_slice(&v);
+            out
+        }
+    }
+}
+
+/// A real value as the protocol sends it.
+fn real(d: f64) -> Vec<u8> {
+    let mut v = b"r".to_vec();
+    v.extend_from_slice(&d.to_ne_bytes());
+    v
 }
 
 /// A value as the protocol sends it.
@@ -177,6 +207,12 @@ fn with_db<R>(h: usize, lent: &mut Lent<'_>, f: impl FnOnce(&mut Connection) -> 
         if *lh == h {
             return Some(f(db));
         }
+    }
+    if h >= ZOMBIE_BASE {
+        let mut db = STATE.with(|st| st.borrow_mut().zombies.get_mut(&h).and_then(Option::take))?;
+        let r = f(&mut db);
+        STATE.with(|st| st.borrow_mut().zombies.insert(h, Some(db)));
+        return Some(r);
     }
     let mut db = STATE.with(|st| st.borrow_mut().dbs.get_mut(h).and_then(Option::take))?;
     let r = f(&mut db);
@@ -261,6 +297,44 @@ fn tcl_cmp(id: i64, a: &[u8], b: &[u8]) -> i32 {
     }
 }
 
+/// The TCL authorizer: "auth ID CODE A1 A2 A3 A4" (NULL as ""), and the
+/// code it answers.
+fn tcl_auth(id: i64, code: i32, a: [Option<&str>; 4]) -> i32 {
+    let mut f = vec![s("auth"), int(id), int(i64::from(code))];
+    for x in a {
+        f.push(tagged(b't', Some(x.unwrap_or("").as_bytes().to_vec())));
+    }
+    send(f);
+    let mut lent: Lent<'_> = None;
+    match serve_until_ret(&mut lent) {
+        Some(r) if r.first().map(Vec::as_slice) == Some(b"ret") && r.len() > 1 => {
+            std::str::from_utf8(&r[1][1.min(r[1].len())..])
+                .ok()
+                .and_then(|x| x.parse().ok())
+                .unwrap_or(999)
+        }
+        _ => 999,
+    }
+}
+
+/// A free connection handle (the lowest, as the C server picks), marked
+/// open.
+fn new_handle(st: &mut State) -> usize {
+    if st.dbs.is_empty() {
+        st.dbs.push(None);
+        st.open.push(false);
+    }
+    let h = (1..st.dbs.len())
+        .find(|&i| !st.open[i])
+        .unwrap_or(st.dbs.len());
+    if h == st.dbs.len() {
+        st.dbs.push(None);
+        st.open.push(false);
+    }
+    st.open[h] = true;
+    h
+}
+
 /// Handle one request.  `None` for a "ret" or "reterr" (the reply to a
 /// call back), which is returned in `Err`.
 fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
@@ -276,35 +350,83 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                 OpenFlags(flags),
                 (!vfs.is_empty()).then_some(vfs.as_str()),
             ) {
-                Ok(db) => STATE.with(|st| {
+                Ok(mut db) => STATE.with(|st| {
+                    // The extensions C has built in (sqlite3BuiltinExtensions).
+                    let _ = sqlite3::ext::fts5::init(&mut db);
+                    sqlite3::ext::rtree::init(&mut db);
+                    sqlite3::ext::rtree::geopoly::init(&mut db);
                     let mut st = st.borrow_mut();
-                    if st.dbs.is_empty() {
-                        st.dbs.push(None);
-                        st.open.push(false);
-                    }
-                    let h = (1..st.dbs.len())
-                        .find(|&i| !st.open[i])
-                        .unwrap_or(st.dbs.len());
-                    if h == st.dbs.len() {
-                        st.dbs.push(None);
-                        st.open.push(false);
-                    }
+                    let h = new_handle(&mut st);
                     st.dbs[h] = Some(db);
-                    st.open[h] = true;
                     vec![s("ok"), int(h as i64)]
                 }),
                 Err((rc, msg)) => {
                     // sqlite3_open_v2 returns the primary code unless the
                     // flags ask for extended ones (SQLITE_OPEN_EXRESCODE).
                     let mask = if flags & 0x0200_0000 != 0 { !0 } else { 0xff };
-                    vec![s("err"), int(i64::from(rc.0 & mask)), msg.into_bytes()]
+                    let mut out = vec![
+                        s("err"),
+                        int(i64::from(rc.0 & mask)),
+                        msg.clone().into_bytes(),
+                    ];
+                    if num(&f, 4) == 1 {
+                        // Kept (sqlite3_open): a handle that only reports
+                        // the error, until it is closed.
+                        let h = STATE.with(|st| {
+                            let mut st = st.borrow_mut();
+                            let h = new_handle(&mut st);
+                            st.failed.insert(h, (rc, msg.into_bytes()));
+                            h
+                        });
+                        out.push(int(h as i64));
+                    }
+                    out
                 }
             }
         }
+        b"close" if STATE.with(|st| st.borrow().failed.contains_key(&(num(&f, 1) as usize))) => {
+            STATE.with(|st| {
+                let mut st = st.borrow_mut();
+                let h = num(&f, 1) as usize;
+                st.failed.remove(&h);
+                st.open[h] = false;
+            });
+            ok_rc(ErrorCode::OK)
+        }
+        b"dbinfo" if STATE.with(|st| st.borrow().failed.contains_key(&(num(&f, 1) as usize))) => {
+            let (rc, msg) = STATE.with(|st| st.borrow().failed[&(num(&f, 1) as usize)].clone());
+            vec![
+                s("ok"),
+                int(i64::from(rc.0 & 0xff)),
+                int(i64::from(rc.0)),
+                msg,
+                int(0),
+                int(0),
+                int(0),
+                int(1),
+            ]
+        }
         b"close" => {
             let h = num(&f, 1) as usize;
+            let v2 = num(&f, 2) == 2;
             let busy = STATE.with(|st| st.borrow().stmts.iter().flatten().any(|e| e.0 == h));
-            if busy {
+            if busy && v2 {
+                // sqlite3_close_v2: a zombie until its statements are gone.
+                STATE.with(|st| {
+                    let mut st = st.borrow_mut();
+                    let z = ZOMBIE_BASE + st.next_zombie;
+                    st.next_zombie += 1;
+                    let db = st.dbs.get_mut(h).and_then(Option::take);
+                    st.zombies.insert(z, db);
+                    st.open[h] = false;
+                    for e in st.stmts.iter_mut().flatten() {
+                        if e.0 == h {
+                            e.0 = z;
+                        }
+                    }
+                });
+                ok_rc(ErrorCode::OK)
+            } else if busy {
                 ok_rc(ErrorCode::BUSY)
             } else {
                 let db = STATE.with(|st| {
@@ -320,12 +442,22 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
         b"prepare" => {
             let h = num(&f, 1) as usize;
             let sql = f.get(2).cloned().unwrap_or_default();
-            let r = with_db(h, lent, |db| match db.prepare_v2(&sql) {
-                Ok((st, tail)) => Ok((st, tail.to_vec())),
-                Err(rc) => Err((rc, db.errmsg())),
+            let ver = if f.len() > 3 { num(&f, 3) } else { 2 };
+            let pflags = num(&f, 4) as u8;
+            let r = with_db(h, lent, |db| {
+                match match ver {
+                    1 => db.prepare_legacy(&sql),
+                    3 => db.prepare_v3(&sql, pflags),
+                    _ => db.prepare_v2(&sql),
+                } {
+                    Ok((st, tail)) => Ok((st, tail.to_vec())),
+                    Err(rc) => Err((rc, db.errmsg())),
+                }
             });
             match r {
-                None => err_unknown(),
+                // sqlite3_prepare(NULL, ...): SQLITE_MISUSE, and
+                // sqlite3_errmsg(NULL) is "out of memory".
+                None => vec![s("err"), int(21), s("out of memory")],
                 Some(Err((rc, msg))) => vec![s("err"), int(i64::from(rc.0)), msg],
                 Some(Ok((None, tail))) => vec![s("ok"), int(0), tail],
                 Some(Ok((Some(st), tail))) => {
@@ -408,9 +540,204 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             });
             r.unwrap_or_else(|| ok_rc(ErrorCode::MISUSE))
         }
-        b"reset" => {
+        b"col" => {
             let h = num(&f, 1) as usize;
-            ok_rc(with_stmt(h, lent, |st, db| st.reset(db)).unwrap_or(ErrorCode::MISUSE))
+            let i = num(&f, 2) as i32;
+            let kind = f.get(3).cloned().unwrap_or_default();
+            let r = with_stmt(h, lent, |st, db| {
+                let v = match &kind[..] {
+                    b"type" => int(i64::from(st.column_type(db, i))),
+                    b"int" => int(i64::from(st.column_int(db, i))),
+                    b"int64" => int(st.column_int64(db, i)),
+                    b"double" => real(st.column_double(db, i)),
+                    b"bytes" => int(i64::from(st.column_bytes(db, i))),
+                    b"bytes16" => int(i64::from(st.column_bytes16(db, i))),
+                    b"text" => tagged(b't', st.column_text(db, i)),
+                    b"blob" => {
+                        // As test_column_blob: the size first, then the blob.
+                        let n = st.column_bytes(db, i).max(0) as usize;
+                        let mut b = st.column_blob(db, i).unwrap_or_default();
+                        b.truncate(n);
+                        tagged(b'b', Some(b))
+                    }
+                    b"name" => tagged(b't', st.column_name(i)),
+                    b"decltype" => tagged(b't', st.column_decltype(i)),
+                    b"count" => int(i64::from(st.column_count())),
+                    b"data_count" => int(i64::from(st.data_count())),
+                    _ => s("n"),
+                };
+                vec![s("ok"), v]
+            });
+            // What the C API gives for a null statement.
+            r.unwrap_or_else(|| {
+                let v = match &kind[..] {
+                    b"type" => int(5),
+                    b"double" => real(0.0),
+                    b"blob" => s("b"),
+                    b"text" | b"name" | b"decltype" => s("n"),
+                    b"int" | b"int64" | b"bytes" | b"bytes16" | b"count" | b"data_count" => int(0),
+                    _ => s("n"),
+                };
+                vec![s("ok"), v]
+            })
+        }
+        b"bparam" => {
+            let h = num(&f, 1) as usize;
+            let kind = f.get(2).cloned().unwrap_or_default();
+            let arg = f.get(3).cloned().unwrap_or_default();
+            let r = with_stmt(h, lent, |st, _db| {
+                let v = match &kind[..] {
+                    b"count" => int(i64::from(st.bind_parameter_count())),
+                    b"name" => tagged(
+                        b't',
+                        st.bind_parameter_name(num(&f, 3) as i32)
+                            .map(<[u8]>::to_vec),
+                    ),
+                    _ => int(i64::from(st.bind_parameter_index(&arg))),
+                };
+                vec![s("ok"), v]
+            });
+            // A null statement has no parameters.
+            r.unwrap_or_else(|| vec![s("ok"), if kind == b"name" { s("n") } else { int(0) }])
+        }
+        b"exec" => {
+            let h = num(&f, 1) as usize;
+            let sql = f.get(2).cloned().unwrap_or_default();
+            let r = with_db(h, lent, |db| {
+                let mut out = vec![s("ok"), int(0), s("n")];
+                let mut cb = |row: &[Option<Vec<u8>>], names: &[Vec<u8>]| {
+                    if out.len() == 3 {
+                        out.push(int(names.len() as i64));
+                        out.extend(names.iter().map(|n| tagged(b't', Some(n.clone()))));
+                    }
+                    out.extend(row.iter().map(|v| tagged(b't', v.clone())));
+                    true
+                };
+                let r = db.exec(&sql, Some(&mut cb));
+                if let Err((rc, msg)) = r {
+                    out[1] = int(i64::from(rc.0));
+                    out[2] = tagged(b't', Some(msg));
+                }
+                out
+            });
+            r.unwrap_or_else(err_unknown)
+        }
+        b"dbapi" => {
+            let h = num(&f, 1) as usize;
+            let kind = f.get(2).cloned().unwrap_or_default();
+            let arg = Some(text(&f, 3)).filter(|a| !a.is_empty());
+            let r = with_db(h, lent, |db| {
+                let name = arg.as_deref().unwrap_or("main");
+                let v = match &kind[..] {
+                    b"txn_state" => int(i64::from(db.txn_state(arg.as_deref()))),
+                    b"filename" => tagged(b't', db.db_filename(Some(name))),
+                    b"readonly" => int(i64::from(db.db_readonly(Some(name)))),
+                    b"cacheflush" => int(i64::from(db.db_cacheflush().0)),
+                    b"error_offset" => int(i64::from(db.error_offset())),
+                    _ => int(-1),
+                };
+                vec![s("ok"), v]
+            });
+            r.unwrap_or_else(err_unknown)
+        }
+        b"reset" => {
+            // sqlite3_reset(NULL) is SQLITE_OK.
+            let h = num(&f, 1) as usize;
+            ok_rc(with_stmt(h, lent, |st, db| st.reset(db)).unwrap_or(ErrorCode::OK))
+        }
+        b"authorizer" => {
+            let h = num(&f, 1) as usize;
+            let id = num(&f, 2);
+            with_db(h, lent, |db| {
+                db.set_authorizer((id != 0).then(|| {
+                    Box::new(
+                        move |code: i32,
+                              a1: Option<&str>,
+                              a2: Option<&str>,
+                              a3: Option<&str>,
+                              a4: Option<&str>| {
+                            tcl_auth(id, code, [a1, a2, a3, a4])
+                        },
+                    ) as Box<sqlite3::sql::auth::AuthFn>
+                }));
+            });
+            ok_rc(ErrorCode::OK)
+        }
+        b"testctrl" => {
+            // sqlite3_test_control: SQLITE_TESTCTRL_INTERNAL_FUNCTIONS (17),
+            // SQLITE_TESTCTRL_IMPOSTER (25) and SQLITE_TESTCTRL_SORTER_MMAP
+            // (24, which changes nothing the port can show).
+            let op = num(&f, 1);
+            let h = num(&f, 2) as usize;
+            with_db(h, lent, |db| match op {
+                17 => db.m_db_flags ^= sqlite3::connection::DBFLAG_INTERNAL_FUNC,
+                25 => {
+                    let name = f.get(3).cloned().unwrap_or_default();
+                    if let Some(i) = sqlite3::sql::build::find_db_name(db, &name) {
+                        let on = num(&f, 4) as u8;
+                        db.init.i_db = i;
+                        db.init.busy = on;
+                        db.init.imposter_table = on;
+                        db.init.new_tnum = num(&f, 5) as u32;
+                        if on == 0 && db.init.new_tnum > 0 {
+                            db.reset_all_schemas();
+                        }
+                    }
+                }
+                _ => {}
+            });
+            ok_rc(ErrorCode::OK)
+        }
+        b"coltypes" => {
+            let h = num(&f, 1) as usize;
+            with_stmt(h, lent, |st, _db| {
+                let mut out = vec![s("ok")];
+                for i in 0..st.column_count() {
+                    out.push(st.column_decltype(i).unwrap_or_default());
+                }
+                out
+            })
+            .unwrap_or_else(err_unknown)
+        }
+        b"sql" => {
+            let h = num(&f, 1) as usize;
+            with_stmt(h, lent, |st, db| {
+                vec![
+                    s("ok"),
+                    st.sql().map(<[u8]>::to_vec).unwrap_or_default(),
+                    st.expanded_sql(db).unwrap_or_default(),
+                ]
+            })
+            .unwrap_or_else(err_unknown)
+        }
+        b"stmt_info" => {
+            let h = num(&f, 1) as usize;
+            with_stmt(h, lent, |st, _db| {
+                vec![
+                    s("ok"),
+                    int(i64::from(st.readonly())),
+                    int(i64::from(st.busy())),
+                    int(i64::from(st.isexplain())),
+                ]
+            })
+            .unwrap_or_else(err_unknown)
+        }
+        b"limit" => {
+            let h = num(&f, 1) as usize;
+            let (id, v) = (num(&f, 2) as i32, num(&f, 3) as i32);
+            with_db(h, lent, |db| {
+                vec![s("ok"), int(i64::from(db.limit_api(id, v)))]
+            })
+            .unwrap_or_else(err_unknown)
+        }
+        b"db_config" => {
+            let h = num(&f, 1) as usize;
+            let (op, v) = (num(&f, 2) as i32, num(&f, 3) as i32);
+            with_db(h, lent, |db| match db.db_config(op, v) {
+                Ok(x) => vec![s("ok"), int(0), int(i64::from(x))],
+                Err(rc) => vec![s("ok"), int(i64::from(rc.0)), int(-1)],
+            })
+            .unwrap_or_else(err_unknown)
         }
         b"clear_bindings" => {
             let h = num(&f, 1) as usize;
@@ -421,7 +748,21 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             let e = STATE.with(|st| st.borrow_mut().stmts.get_mut(h).and_then(Option::take));
             match e {
                 Some((dbh, Some(st))) => {
-                    ok_rc(with_db(dbh, lent, |db| st.finalize(db)).unwrap_or(ErrorCode::MISUSE))
+                    let rc = with_db(dbh, lent, |db| st.finalize(db)).unwrap_or(ErrorCode::MISUSE);
+                    // The last statement of a zombie connection closes it.
+                    let db = STATE.with(|stt| {
+                        let mut stt = stt.borrow_mut();
+                        let last = stt.zombies.contains_key(&dbh)
+                            && !stt.stmts.iter().flatten().any(|e| e.0 == dbh);
+                        if !last {
+                            return None;
+                        }
+                        stt.zombies.remove(&dbh).flatten()
+                    });
+                    if let Some(db) = db {
+                        db.close();
+                    }
+                    ok_rc(rc)
                 }
                 _ => ok_rc(ErrorCode::OK),
             }
@@ -440,7 +781,19 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                     int(i64::from(db.get_autocommit())),
                 ]
             })
-            .unwrap_or_else(err_unknown)
+            // sqlite3_errcode(NULL) and friends.
+            .unwrap_or_else(|| {
+                vec![
+                    s("ok"),
+                    int(7),
+                    int(7),
+                    s("out of memory"),
+                    int(0),
+                    int(0),
+                    int(0),
+                    int(1),
+                ]
+            })
         }
         b"function" => {
             let h = num(&f, 1) as usize;
@@ -685,6 +1038,7 @@ impl Io for ReplayIo {
                 self.pos += 1;
                 if f.first().map(Vec::as_slice) == Some(b"note") {
                     self.test = text(f, 1);
+                    snapshot(&self.test);
                 }
                 Some(f.clone())
             }
@@ -726,7 +1080,7 @@ impl Io for ReplayIo {
             }
         }
         match self.entries.get(self.pos) {
-            Some((b'>', g)) if *g == f => self.pos += 1,
+            Some((b'>', g)) if *g == f || same_but_pointers(g, &f) => self.pos += 1,
             Some((b'>', g)) => {
                 let req = self.entries[..self.pos]
                     .iter()
@@ -785,6 +1139,9 @@ pub fn parse_log(data: &[u8]) -> Vec<(u8, Frame)> {
 /// Replay a log in the current directory.  `paths` maps prefixes of the
 /// port's replies (the real path of the directory) to the ones recorded.
 pub fn replay(log: &[u8], paths: Vec<(Vec<u8>, Vec<u8>)>) -> ReplayResult {
+    // Each log starts from a fresh server (what the last one left open is
+    // dropped).
+    STATE.with(|st| *st.borrow_mut() = State::default());
     let mut entries = parse_log(log);
     let truncated = entries.last().is_some_and(|e| e.0 == b'!');
     if truncated {
@@ -864,4 +1221,46 @@ fn symlink(target: String, link: String) -> std::io::Result<()> {
 #[cfg(not(unix))]
 fn symlink(_target: String, _link: String) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
+}
+
+/// The frames are the same but for the pointers that EXPLAIN shows as P4
+/// of a virtual table (`vtab:<hex address>`), which differ from run to run.
+fn same_but_pointers(a: &Frame, b: &Frame) -> bool {
+    fn mask(x: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(x.len());
+        let mut i = 0;
+        while i < x.len() {
+            if x[i..].starts_with(b"vtab:") {
+                out.extend_from_slice(b"vtab:");
+                i += 5;
+                while i < x.len() && x[i].is_ascii_hexdigit() {
+                    i += 1;
+                }
+            } else {
+                out.push(x[i]);
+                i += 1;
+            }
+        }
+        out
+    }
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x == y || mask(x) == mask(y))
+}
+
+/// When the test named by `TCLTEST_SNAPSHOT` starts, copy the files of the
+/// test directory (the current one) to `/tmp/tcltest-snapshot`, to look at
+/// the state the port is in there.
+fn snapshot(test: &str) {
+    if std::env::var("TCLTEST_SNAPSHOT").ok().as_deref() != Some(test) {
+        return;
+    }
+    let out = std::path::Path::new("/tmp/tcltest-snapshot");
+    let _ = std::fs::remove_dir_all(out);
+    let _ = std::fs::create_dir_all(out);
+    if let Ok(rd) = std::fs::read_dir(".") {
+        for e in rd.flatten() {
+            if e.path().is_file() {
+                let _ = std::fs::copy(e.path(), out.join(e.file_name()));
+            }
+        }
+    }
 }
