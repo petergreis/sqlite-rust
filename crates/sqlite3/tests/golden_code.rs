@@ -305,7 +305,10 @@ fn programs_match_c() {
         // schemas from rows, not files).
         if let Some(v) = p.v.as_deref_mut() {
             for o in &mut v.ops {
-                if o.opcode == sqlite3::vdbe::opcodes::op::TRANSACTION {
+                // (BEGIN's OP_Transaction checks no cookie.)
+                if o.opcode == sqlite3::vdbe::opcodes::op::TRANSACTION
+                    && matches!(o.p4, sqlite3::vdbe::program::P4::Int32(_))
+                {
                     if let Some((c, g)) = cookies.get(o.p1 as usize) {
                         o.p3 = *c;
                         o.p4 = sqlite3::vdbe::program::P4::Int32(*g);
@@ -347,11 +350,18 @@ fn programs_match_c() {
             )),
             (None, None) => {
                 n_err += 1;
-                (p_msg.as_deref() != Some(&c_msg[..])).then(|| {
+                // (A statement with nothing to code, ";" say: C's message
+                // is then sqlite3_errmsg's "not an error".)
+                let c_msg = if c_msg == b"not an error" {
+                    None
+                } else {
+                    Some(&c_msg[..])
+                };
+                (p_msg.as_deref() != c_msg).then(|| {
                     format!(
                         "error {:?}, C's {:?}",
                         p_msg.as_deref().map(String::from_utf8_lossy),
-                        String::from_utf8_lossy(&c_msg)
+                        c_msg.map(String::from_utf8_lossy)
                     )
                 })
             }
@@ -383,7 +393,7 @@ fn programs_match_c() {
         }
     }
     eprintln!(
-        "{n} SELECT statements compared ({n_prog} programs, {n_err} errors), {n_skip} skipped, {} mismatches",
+        "{n} statements compared ({n_prog} programs, {n_err} errors), {n_skip} skipped, {} mismatches",
         failures.len()
     );
     eprintln!("skipped: {skipped:?}");

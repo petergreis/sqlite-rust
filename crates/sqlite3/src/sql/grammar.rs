@@ -255,6 +255,30 @@ fn th_returning(p: &Parse, tv: &mut TreeView) {
     }
 }
 
+/// What a command whose code is not generated yet is, by its rule (the
+/// rule that starts it, for the ones whose actions run as they parse).
+fn unported_command(rule: u16) -> Option<&'static str> {
+    Some(match rule {
+        13 | 20 => "CREATE TABLE",
+        79 => "DROP TABLE",
+        82 => "CREATE VIEW",
+        83 => "DROP VIEW",
+        239 => "CREATE INDEX",
+        248 => "DROP INDEX",
+        249 | 250 => "VACUUM",
+        253..=257 => "PRAGMA",
+        260 | 261 => "CREATE TRIGGER",
+        283 => "DROP TRIGGER",
+        284 => "ATTACH",
+        285 => "DETACH",
+        288 | 289 => "REINDEX",
+        290 | 291 => "ANALYZE",
+        292 | 293 | 295..=301 => "ALTER TABLE",
+        302..=308 => "CREATE VIRTUAL TABLE",
+        _ => return None,
+    })
+}
+
 /// The WITH clause in scope for an INSERT, UPDATE or DELETE (C's
 /// `pParse->pWith`), and whether it has an outer one.
 fn with_of<'x>(p: &'x Parse) -> Option<(&'x With, bool)> {
@@ -267,6 +291,11 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
     // (Rule numbers are listed one by one, with their rules beside them.)
     #[allow(clippy::manual_range_patterns)]
     fn reduce(&mut self, rule: u16, r: &mut [Entry<Minor>], la: &Minor) -> Minor {
+        if self.p.code_select && !self.p.init_busy() {
+            if let Some(what) = unported_command(rule) {
+                self.p.not_yet(what);
+            }
+        }
         match rule {
             0 /* explain ::= EXPLAIN */ => {
                 self.p.explain = 1;
@@ -288,8 +317,40 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             4 /* transtype ::= */ => Minor::Int(i32::from(tk::DEFERRED)),
             5 | 6 | 7 /* transtype ::= DEFERRED|IMMEDIATE|EXCLUSIVE */
             | 328 /* range_or_rows ::= RANGE|ROWS|GROUPS */ => Minor::Int(i32::from(major(&r[0]))),
-            3 | 8 | 9 | 10 | 11 | 12 /* BEGIN, COMMIT, ROLLBACK, SAVEPOINT, RELEASE */
-            | 253..=257 /* PRAGMA */
+            3 /* cmd ::= BEGIN transtype trans_opt */ => {
+                if self.p.code_select {
+                    super::trans::begin_transaction(self.p, r[1].minor.int() as u8);
+                }
+                Minor::None
+            }
+            8 | 9 /* cmd ::= COMMIT|END|ROLLBACK trans_opt */ => {
+                if self.p.code_select {
+                    super::trans::end_transaction(self.p, major(&r[0]));
+                }
+                Minor::None
+            }
+            10 /* cmd ::= SAVEPOINT nm */ => {
+                if self.p.code_select {
+                    let t = r[1].minor.tok();
+                    super::trans::savepoint(self.p, super::trans::SAVEPOINT_BEGIN, &t);
+                }
+                Minor::None
+            }
+            11 /* cmd ::= RELEASE savepoint_opt nm */ => {
+                if self.p.code_select {
+                    let t = r[2].minor.tok();
+                    super::trans::savepoint(self.p, super::trans::SAVEPOINT_RELEASE, &t);
+                }
+                Minor::None
+            }
+            12 /* cmd ::= ROLLBACK trans_opt TO savepoint_opt nm */ => {
+                if self.p.code_select {
+                    let t = r[4].minor.tok();
+                    super::trans::savepoint(self.p, super::trans::SAVEPOINT_ROLLBACK, &t);
+                }
+                Minor::None
+            }
+            253..=257 /* PRAGMA */
             | 288..=291 /* REINDEX, ANALYZE */
             | 293 /* cmd ::= alter_add carglist */
             | 295..=299 /* ALTER TABLE DROP/RENAME/ALTER COLUMN, DROP CONSTRAINT */

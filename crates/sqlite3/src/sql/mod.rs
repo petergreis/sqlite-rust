@@ -30,6 +30,7 @@ pub mod select;
 pub mod select_prep;
 pub mod selectcode;
 pub mod tk;
+pub mod trans;
 pub mod treeview;
 pub mod trigger;
 pub mod trigger_code;

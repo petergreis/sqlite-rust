@@ -1,15 +1,14 @@
 /*
-** Golden data for code generation (Phase 6 steps 5 to 7): the program C
-** compiles for each SELECT, INSERT, UPDATE and DELETE statement of the
-** corpus.
+** Golden data for code generation (Phase 6 steps 5 to 8): the program C
+** compiles for each statement of the corpus.
 **
 ** Runs the statements of a corpus (sql_corpus.py's format) in order, as
 ** resolve_golden.c does, with the same schema snapshot before each one
 ** (the schemas are then forgotten, so that the statement reads them
 ** again) and the same connection state line.  The amalgamation is patched
-** by tree_patch.py and schema_patch.py ("#rule 84" marks a SELECT, rules
-** 152, 159, 164 and 165 a DELETE, UPDATE or INSERT).  For each statement
-** that reached one of those rules it prints
+** by tree_patch.py and schema_patch.py.  For each statement (each SELECT,
+** INSERT, UPDATE and DELETE until step 7; every statement from step 8 on)
+** it prints
 **
 **   s HEXSQL
 **   F FLAGS LIKE ENC AUTOCOMMIT  as resolve_golden.c, and whether the
@@ -270,17 +269,10 @@ static void doStatement(sqlite3 *db, const char *zSql, int nSql){
   for(z=zBuf; z && (z = strstr(z, "[[[\n"))!=0; z += 4){
     if( z==zBuf || z[-1]=='\n' ) zStart = z+4;
   }
-  for(z=zStart; z && *z; z++){
-    if( (z==zStart || z[-1]=='\n')
-     && (strncmp(z, "#rule 84\n", 9)==0     /* cmd ::= select */
-      || strncmp(z, "#rule 152\n", 10)==0   /* cmd ::= with DELETE ... */
-      || strncmp(z, "#rule 159\n", 10)==0   /* cmd ::= with UPDATE ... */
-      || strncmp(z, "#rule 164\n", 10)==0   /* cmd ::= with insert_cmd ... select */
-      || strncmp(z, "#rule 165\n", 10)==0)  /* ... DEFAULT VALUES */
-    ){
-      bSelect = 1;
-    }
-  }
+  /* Every statement is recorded (step 8 on): the port skips those whose
+  ** code it does not generate yet. */
+  (void)zStart;
+  bSelect = 1;
   if( bSelect ){
     const char *zMsg = sqlite3_errmsg(db);
     int nOp = 0;
