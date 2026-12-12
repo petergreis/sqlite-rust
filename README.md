@@ -1,4 +1,4 @@
-# sqlite-src-rust
+# sqlite-rust
 
 An idiomatic Rust port of SQLite 3.54.1, in progress.  The C source it is
 ported from is in `../sqlite-src-3540100`.
