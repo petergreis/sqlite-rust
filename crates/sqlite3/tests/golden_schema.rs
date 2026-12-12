@@ -10,7 +10,7 @@
 //! same rows with the port and compares the result and the picture
 //! (`sqlite3::sql::schema_dump`).
 //!
-//! Skipped: schemas with virtual tables (Phase 8), and reads that C stopped
+//! Skipped: reads that C stopped
 //! before the rows (a database whose text encoding differs from main's,
 //! ...).
 //!
@@ -61,12 +61,6 @@ fn full_pictures() -> Vec<String> {
         }
     }
     v
-}
-
-fn is_vtab(row: &[Option<Vec<u8>>; 5]) -> bool {
-    row[4]
-        .as_deref()
-        .is_some_and(|s| s.len() >= 14 && s[..14].eq_ignore_ascii_case(b"create virtual"))
 }
 
 #[test]
@@ -129,14 +123,11 @@ fn schemas_match_c() {
             }
             i += 1;
         }
-        let vtab = dbs
-            .iter()
-            .any(|d| d.2.as_ref().is_some_and(|s| s.rows.iter().any(is_vtab)));
         let early = c_rc != 0
             && !c_msg.as_deref().is_some_and(|m| {
                 m.starts_with(b"malformed database schema") || m == b"too many schema objects"
             });
-        if vtab || early {
+        if early {
             n_skip += 1;
             continue;
         }

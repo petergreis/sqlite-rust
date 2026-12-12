@@ -9,8 +9,7 @@
 //! with "#resolve" tracing on and compares the tree, or, where C's
 //! `sqlite3SelectPrep` failed, the error message.
 //!
-//! Skipped: schemas with virtual tables and statements that use
-//! eponymous virtual tables (Phase 8), statements after PRAGMA
+//! Skipped: statements after PRAGMA
 //! case_sensitive_like (Phase 7), and schemas the port cannot read from
 //! the rows (`golden_schema` covers those).
 //!
@@ -45,12 +44,6 @@ fn field(s: &str) -> Option<Vec<u8>> {
         "N" => None,
         _ => Some(unhex(s)),
     }
-}
-
-fn is_vtab(row: &[Option<Vec<u8>>; 5]) -> bool {
-    row[4]
-        .as_deref()
-        .is_some_and(|s| s.len() >= 14 && s[..14].eq_ignore_ascii_case(b"create virtual"))
 }
 
 /// The golden file's text.
@@ -162,11 +155,7 @@ fn resolved_trees_match_c() {
             None
         };
         // (PRAGMA case_sensitive_like comes with Phase 7.)
-        if !like_builtin
-            || dbs
-                .iter()
-                .any(|d| d.2.as_ref().is_some_and(|s| s.rows.iter().any(is_vtab)))
-        {
+        if !like_builtin {
             n_skip += 1;
             continue;
         }
@@ -198,18 +187,6 @@ fn resolved_trees_match_c() {
         let out = p.resolve_trace.take().unwrap();
         let p_msg = p.z_err_msg.clone();
         let tree = out.strip_prefix(b"#resolve\n");
-        // (Eponymous virtual tables -- json_each, pragma_table_info, ...
-        // -- come with Phase 8.)
-        if p_msg.as_deref().is_some_and(|m| {
-            let m = String::from_utf8_lossy(m).to_ascii_lowercase();
-            ["json_each", "json_tree", "pragma_"]
-                .iter()
-                .any(|v| m.starts_with(&format!("no such table: {v}")))
-        }) {
-            n -= 1;
-            n_skip += 1;
-            continue;
-        }
         let problem = match (c_dump, tree) {
             (Some((h, _)), Some(t)) => {
                 n_tree += 1;

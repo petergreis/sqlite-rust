@@ -31,6 +31,7 @@ pub mod json;
 pub mod parse;
 pub mod pragma;
 pub mod pragma_tab;
+pub mod pragma_vtab;
 pub mod prepare;
 pub mod rename;
 pub mod resolve;

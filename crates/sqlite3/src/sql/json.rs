@@ -3334,3 +3334,485 @@ pub fn json_impl(name: &str) -> Option<FuncImpl> {
         _ => return None,
     })
 }
+
+// ---------------------------------------------------------------------------
+// json_each() and json_tree()
+// ---------------------------------------------------------------------------
+
+/// The columns of `json_each` and `json_tree` (`JEACH_*`).
+mod jeach {
+    pub const KEY: i32 = 0;
+    pub const VALUE: i32 = 1;
+    pub const TYPE: i32 = 2;
+    pub const ATOM: i32 = 3;
+    pub const ID: i32 = 4;
+    pub const PARENT: i32 = 5;
+    pub const FULLKEY: i32 = 6;
+    pub const PATH: i32 = 7;
+    pub const JSON: i32 = 8;
+}
+
+/// `JsonParent`
+#[derive(Debug, Clone, Copy, Default)]
+struct JsonParent {
+    i_head: u32,
+    i_value: u32,
+    i_end: u32,
+    n_path: u32,
+    i_key: i64,
+}
+
+/// `jsonEachModule`, for one of `json_each`, `json_tree`, `jsonb_each`,
+/// `jsonb_tree` (`eMode` and `bRecursive` come from the name).
+#[derive(Debug)]
+struct JsonEachModule;
+
+/// `JsonEachConnection`
+#[derive(Debug)]
+struct JsonEachVtab {
+    e_mode: u8,
+    b_recursive: bool,
+}
+
+/// `JsonEachCursor`
+#[derive(Debug, Default)]
+struct JsonEachCursor {
+    i_rowid: u32,
+    i: u32,
+    i_end: u32,
+    n_root: u32,
+    e_type: u8,
+    b_recursive: bool,
+    e_mode: u8,
+    parents: Vec<JsonParent>,
+    path: Vec<u8>,
+    parse: JsonParse,
+    /// `sParse.zJson` was set (the input was text, not JSONB).
+    is_text: bool,
+}
+
+impl crate::vtab::Module for JsonEachModule {
+    /// `jsonEachConnect`
+    fn connect(
+        &self,
+        db: &mut crate::connection::Connection,
+        args: &[Vec<u8>],
+    ) -> crate::vtab::VtabResult<Box<dyn crate::vtab::VTab>> {
+        let rc = db.declare_vtab(
+            "CREATE TABLE x(key,value,type,atom,id,parent,fullkey,path,json HIDDEN,root HIDDEN)",
+        );
+        if rc != crate::error::ErrorCode::OK {
+            return Err(crate::vtab::VtabError::code(rc));
+        }
+        db.vtab_config(crate::vtab::config::INNOCUOUS, 0);
+        let name = &args[0];
+        let e_mode = if at(name, 4) == b'b' { 2 } else { 1 };
+        let b_recursive = at(name, 4 + usize::from(e_mode)) == b't';
+        Ok(Box::new(JsonEachVtab {
+            e_mode,
+            b_recursive,
+        }))
+    }
+
+    fn create_kind(&self) -> crate::vtab::CreateKind {
+        crate::vtab::CreateKind::EponymousOnly
+    }
+}
+
+impl crate::vtab::VTab for JsonEachVtab {
+    /// `jsonEachBestIndex`
+    fn best_index(&mut self, p: &mut crate::vtab::IndexInfo) -> crate::vtab::VtabResult<()> {
+        let mut a_idx = [-1i32; 2];
+        let mut unusable = 0;
+        let mut idx_mask = 0;
+        for (i, c) in p.constraints.iter().enumerate() {
+            if c.i_column < jeach::JSON {
+                continue;
+            }
+            let i_col = (c.i_column - jeach::JSON) as usize;
+            let m = 1 << i_col;
+            if !c.usable {
+                unusable |= m;
+            } else if c.op == crate::vtab::constraint_op::EQ {
+                a_idx[i_col] = i as i32;
+                idx_mask |= m;
+            }
+        }
+        if !p.order_by.is_empty() && p.order_by[0].i_column < 0 && !p.order_by[0].desc {
+            p.order_by_consumed = true;
+        }
+        if unusable & !idx_mask != 0 {
+            return Err(crate::vtab::VtabError::code(
+                crate::error::ErrorCode::CONSTRAINT,
+            ));
+        }
+        if a_idx[0] < 0 {
+            p.idx_num = 0;
+        } else {
+            p.estimated_cost = 1.0;
+            let i = a_idx[0] as usize;
+            p.usage[i].argv_index = 1;
+            p.usage[i].omit = true;
+            if a_idx[1] < 0 {
+                p.idx_num = 1;
+            } else {
+                let i = a_idx[1] as usize;
+                p.usage[i].argv_index = 2;
+                p.usage[i].omit = true;
+                p.idx_num = 3;
+            }
+        }
+        Ok(())
+    }
+
+    fn open(&mut self) -> crate::vtab::VtabResult<Box<dyn crate::vtab::VTabCursor>> {
+        Ok(Box::new(JsonEachCursor {
+            e_mode: self.e_mode,
+            b_recursive: self.b_recursive,
+            ..Default::default()
+        }))
+    }
+}
+
+impl JsonEachCursor {
+    /// `jsonEachCursorReset`
+    fn reset(&mut self) {
+        self.parse = JsonParse::default();
+        self.is_text = false;
+        self.path.clear();
+        self.parents.clear();
+        self.i_rowid = 0;
+        self.i = 0;
+        self.i_end = 0;
+        self.e_type = 0;
+    }
+
+    /// `jsonSkipLabel`
+    fn skip_label(&self) -> u32 {
+        if self.e_type == JSONB_OBJECT {
+            let (n, sz) = self.parse.payload_size(self.i);
+            let sz = sz + self.i + n;
+            if sz >= self.parse.n_blob() {
+                self.i
+            } else {
+                sz
+            }
+        } else {
+            self.i
+        }
+    }
+
+    /// `jsonAppendPathName`
+    fn append_path_name(&mut self) {
+        if self.e_type == JSONB_ARRAY {
+            let k = self.parents.last().map_or(0, |p| p.i_key);
+            self.path.extend_from_slice(format!("[{k}]").as_bytes());
+        } else {
+            let (n, sz) = self.parse.payload_size(self.i);
+            let k = (self.i + n) as usize;
+            let z = &self.parse.blob[k..k + sz as usize];
+            let need_quote = z.is_empty()
+                || !crate::util::ctype::is_alpha(z[0])
+                || !z.iter().all(|&c| is_alnum(c));
+            if need_quote {
+                self.path.extend_from_slice(b".\"");
+                self.path.extend_from_slice(z);
+                self.path.push(b'"');
+            } else {
+                self.path.push(b'.');
+                self.path.extend_from_slice(z);
+            }
+        }
+    }
+
+    /// `jsonEachMalformedInput`
+    fn malformed(&mut self) -> crate::vtab::VtabError {
+        self.reset();
+        crate::vtab::VtabError::error("malformed JSON")
+    }
+
+    /// `jsonEachPathLength`
+    fn path_length(&mut self) -> u32 {
+        let mut n = self.path.len() as u32;
+        if self.i_rowid == 0 && self.b_recursive && n >= 2 {
+            while n > 1 {
+                n -= 1;
+                let c = self.path[n as usize];
+                if c == b'[' || c == b'.' {
+                    let z = self.path[..n as usize].to_vec();
+                    let x = self.parse.lookup_step(0, &z, 1, 0);
+                    if lookup_is_error(x) {
+                        continue;
+                    }
+                    let (a, b) = self.parse.payload_size(x);
+                    if x + a + b == self.i {
+                        break;
+                    }
+                }
+            }
+        }
+        n
+    }
+}
+
+impl crate::vtab::VTabCursor for JsonEachCursor {
+    /// `jsonEachFilter`
+    fn filter(
+        &mut self,
+        _db: &mut crate::connection::Connection,
+        idx_num: i32,
+        _idx_str: Option<&[u8]>,
+        args: &mut [Mem],
+    ) -> crate::vtab::VtabResult<()> {
+        self.reset();
+        if idx_num == 0 {
+            return Ok(());
+        }
+        let mut parse = JsonParse::default();
+        if !arg_is_jsonb(&mut args[0], &mut parse) {
+            let Some(z) = value_text(&mut args[0]) else {
+                self.i = 0;
+                self.i_end = 0;
+                return Ok(());
+            };
+            parse = JsonParse::from_text(&z);
+            self.is_text = true;
+            if parse.convert_text_to_blob(None) {
+                self.parse = parse;
+                return Err(self.malformed());
+            }
+        }
+        self.parse = parse;
+        let i;
+        if idx_num == 3 {
+            let Some(root) = value_text(&mut args[1]) else {
+                return Ok(());
+            };
+            if root.first() != Some(&b'$') {
+                self.reset();
+                return Err(crate::vtab::VtabError::error(
+                    [b"bad JSON path: ".as_slice(), &sql_quote(&root)].concat(),
+                ));
+            }
+            self.n_root = root.len() as u32;
+            if root.len() == 1 {
+                i = 0;
+                self.i = 0;
+                self.e_type = 0;
+            } else {
+                let x = self.parse.lookup_step(0, &root, 1, 0);
+                if lookup_is_error(x) {
+                    if x == JSON_LOOKUP_NOTFOUND {
+                        self.i = 0;
+                        self.e_type = 0;
+                        self.i_end = 0;
+                        return Ok(());
+                    }
+                    self.reset();
+                    return Err(crate::vtab::VtabError::error(
+                        [b"bad JSON path: ".as_slice(), &sql_quote(&root)].concat(),
+                    ));
+                }
+                i = x;
+                if self.parse.i_label != 0 {
+                    self.i = self.parse.i_label;
+                    self.e_type = JSONB_OBJECT;
+                } else {
+                    self.i = x;
+                    self.e_type = JSONB_ARRAY;
+                }
+            }
+            self.path.extend_from_slice(&root);
+        } else {
+            i = 0;
+            self.i = 0;
+            self.e_type = 0;
+            self.n_root = 1;
+            self.path.push(b'$');
+        }
+        self.parents.clear();
+        let (n, sz) = self.parse.payload_size(i);
+        self.i_end = i + n + sz;
+        let t = self.parse.blob.get(i as usize).map_or(0, |b| b & 0x0f);
+        if t >= JSONB_ARRAY && !self.b_recursive {
+            self.i = i + n;
+            self.e_type = t;
+            self.parents.push(JsonParent {
+                i_key: 0,
+                i_end: self.i_end,
+                i_head: self.i,
+                i_value: i,
+                n_path: 0,
+            });
+        }
+        Ok(())
+    }
+
+    /// `jsonEachNext`
+    fn next(&mut self, _db: &mut crate::connection::Connection) -> crate::vtab::VtabResult<()> {
+        if self.b_recursive {
+            let mut level_change = false;
+            let i = self.skip_label();
+            let x = self.parse.blob.get(i as usize).map_or(0, |b| b & 0x0f);
+            let (n, sz) = self.parse.payload_size(i);
+            if n == 0 {
+                return Err(self.malformed());
+            }
+            if x == JSONB_OBJECT || x == JSONB_ARRAY {
+                level_change = true;
+                let par = JsonParent {
+                    i_head: self.i,
+                    i_value: i,
+                    i_end: i + n + sz,
+                    i_key: -1,
+                    n_path: self.path.len() as u32,
+                };
+                if self.e_type != 0 && !self.parents.is_empty() {
+                    self.append_path_name();
+                }
+                self.parents.push(par);
+                self.i = i + n;
+            } else {
+                self.i = i + n + sz;
+            }
+            while let Some(p) = self.parents.last() {
+                if self.i < p.i_end {
+                    break;
+                }
+                let np = p.n_path as usize;
+                self.parents.pop();
+                self.path.truncate(np);
+                level_change = true;
+            }
+            if level_change {
+                self.e_type = match self.parents.last() {
+                    Some(p) => self.parse.blob[p.i_value as usize] & 0x0f,
+                    None => 0,
+                };
+            }
+        } else {
+            let i = self.skip_label();
+            let (n, sz) = self.parse.payload_size(i);
+            if n == 0 {
+                return Err(self.malformed());
+            }
+            self.i = i + n + sz;
+        }
+        if self.e_type == JSONB_ARRAY {
+            if let Some(p) = self.parents.last_mut() {
+                p.i_key += 1;
+            }
+        }
+        self.i_rowid += 1;
+        Ok(())
+    }
+
+    fn eof(&self) -> bool {
+        self.i >= self.i_end
+    }
+
+    /// `jsonEachColumn`
+    fn column(
+        &mut self,
+        _db: &mut crate::connection::Connection,
+        ctx: &mut FuncContext<'_>,
+        i_col: i32,
+    ) -> crate::vtab::VtabResult<()> {
+        match i_col {
+            jeach::KEY => {
+                if self.parents.is_empty() {
+                    if self.n_root == 1 {
+                        return Ok(());
+                    }
+                    let j = self.path_length();
+                    let n = self.n_root - j;
+                    let (j, n) = (j as usize, n as usize);
+                    if n == 0 {
+                    } else if self.path[j] == b'[' {
+                        let (x, _) =
+                            crate::util::num::atoi64(&self.path[j + 1..j + n], Encoding::Utf8);
+                        ctx.result_int(x);
+                    } else if self.path.get(j + 1) == Some(&b'"') {
+                        ctx.result_text(&self.path[j + 2..j + n - 1]);
+                    } else {
+                        ctx.result_text(&self.path[j + 1..j + n]);
+                    }
+                    return Ok(());
+                }
+                if self.e_type == JSONB_OBJECT {
+                    return_from_blob(&self.parse, self.i, ctx, 1, 0);
+                } else {
+                    ctx.result_int(self.parents.last().map_or(0, |p| p.i_key));
+                }
+            }
+            jeach::VALUE => {
+                let i = self.skip_label();
+                return_from_blob(&self.parse, i, ctx, self.e_mode, 0);
+                if self.parse.blob[i as usize] & 0x0f >= JSONB_ARRAY {
+                    ctx.result_subtype(JSON_SUBTYPE);
+                }
+            }
+            jeach::TYPE => {
+                let i = self.skip_label();
+                let t = self.parse.blob[i as usize] & 0x0f;
+                ctx.result_text(JSONB_TYPE[usize::from(t)].as_bytes());
+            }
+            jeach::ATOM => {
+                let i = self.skip_label();
+                if self.parse.blob[i as usize] & 0x0f < JSONB_ARRAY {
+                    return_from_blob(&self.parse, i, ctx, 1, 0);
+                }
+            }
+            jeach::ID => ctx.result_int(i64::from(self.i)),
+            jeach::PARENT => {
+                if self.b_recursive {
+                    if let Some(p) = self.parents.last() {
+                        ctx.result_int(i64::from(p.i_head));
+                    }
+                }
+            }
+            jeach::FULLKEY => {
+                let base = self.path.len();
+                if !self.parents.is_empty() {
+                    self.append_path_name();
+                }
+                ctx.result_text(&self.path);
+                self.path.truncate(base);
+            }
+            jeach::PATH => {
+                let n = self.path_length() as usize;
+                ctx.result_text(&self.path[..n]);
+            }
+            jeach::JSON => {
+                if !self.is_text {
+                    ctx.result_blob(&self.parse.blob);
+                } else {
+                    ctx.result_text(cstr(&self.parse.json));
+                }
+            }
+            _ => {
+                ctx.result_text(&self.path[..self.n_root as usize]);
+            }
+        }
+        Ok(())
+    }
+
+    fn rowid(&mut self, _db: &mut crate::connection::Connection) -> crate::vtab::VtabResult<i64> {
+        Ok(i64::from(self.i_rowid))
+    }
+}
+
+/// `sqlite3JsonVtabRegister`: register the module of `name` if it is one
+/// of `json_each`, `json_tree`, `jsonb_each` and `jsonb_tree`.
+pub fn vtab_register(
+    db: &mut crate::connection::Connection,
+    name: &[u8],
+) -> Option<Arc<crate::vtab::ModuleEntry>> {
+    for m in ["json_each", "json_tree", "jsonb_each", "jsonb_tree"] {
+        if crate::util::strings::str_icmp(m.as_bytes(), name) == 0 {
+            db.create_module(m, Some(Arc::new(JsonEachModule)));
+            return db.modules.find(m.as_bytes()).cloned();
+        }
+    }
+    None
+}

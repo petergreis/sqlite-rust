@@ -231,7 +231,9 @@ static char *listing(sqlite3_stmt *pStmt, int *pnOp){
     }
     for(i=0; i<nOp; i++){
       Op *pOp = &aOp[i];
-      char *zP4 = sqlite3VdbeDisplayP4(v->db, pOp);
+      /* (A P4_VTAB shows the object's address: printed as "vtab".) */
+      char *zP4 = pOp->p4type==P4_VTAB ? sqlite3_mprintf("vtab")
+                                       : sqlite3VdbeDisplayP4(v->db, pOp);
       fprintf(f, "%s %d %d %d ", sqlite3OpcodeName(pOp->opcode),
               pOp->p1, pOp->p2, pOp->p3);
       hexOut(f, (const unsigned char*)zP4, zP4 ? (int)strlen(zP4) : 0);

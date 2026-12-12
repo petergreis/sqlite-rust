@@ -652,7 +652,10 @@ pub fn prepare(
         n_var: p.n_var,
         n_max_arg: 0,
         explain: p.explain,
-        uses_stmt_journal: p.is_multi_write && p.may_abort,
+        // (sqlite3MayAbort from sqlite3VdbeAddFunctionCall and
+        // sqlite3VdbeAddParseSchemaOp is kept on the program.)
+        uses_stmt_journal: p.is_multi_write
+            && (p.may_abort || p.v.as_deref().is_some_and(|v| v.may_abort)),
     };
     let names: Vec<(i32, Vec<u8>)> = p.v_list.iter().map(|(n, z)| (n, z.to_vec())).collect();
     let v = p.v.take().map(|mut v| {

@@ -114,23 +114,6 @@ fn not_yet(lines: &[String]) -> Option<String> {
     if msg.contains("is not supported yet") {
         return Some(msg);
     }
-    // (Eponymous virtual tables come with Phase 8.)
-    for t in [
-        "pragma_",
-        "json_each",
-        "json_tree",
-        "carray",
-        "sqlite_dbpage",
-        "sqlite_stmt",
-        "dbstat",
-        "generate_series",
-    ] {
-        if msg.starts_with(&format!("no such table: {t}"))
-            || msg.starts_with(&format!("no such table: main.{t}"))
-        {
-            return Some(format!("no such table: {t}... (Phase 8)"));
-        }
-    }
     None
 }
 

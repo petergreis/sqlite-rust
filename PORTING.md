@@ -1570,7 +1570,31 @@ table, an eponymous table-valued function, and a writable table that logs
 its transactions, savepoints, conflicts, overloaded functions, rename and
 integrity check.
 
-#### 8b and later
+#### 8b: the built-in virtual tables ✅
+
+The default build (the one the goldens come from) compiles in two kinds
+of virtual table, both eponymous and registered when first named
+(`sqlite3LocateTable`): `pragma_<name>` and the four JSON ones.
+`carray`, `dbstat`, `sqlite_dbpage`, `bytecode`/`tables_used` and
+`generate_series` need compile-time options it does not set, so, as in C,
+they are "no such table".
+
+| C | Rust | Status | Notes |
+|---|---|---|---|
+| `pragma.c` (`pragmaVtab*`, `sqlite3PragmaVtabRegister`) | `sql/pragma_vtab.rs` | ✅ | A pragma that returns rows as a table, with `arg` and `schema` HIDDEN columns; `xFilter` prepares and steps `PRAGMA [schema.]name[=arg]` on the connection.  ALTER TABLE ADD COLUMN's check through `pragma_quick_check` is coded now. |
+| `json.c` (`jsonEach*`, `sqlite3JsonVtabRegister`) | `sql/json.rs` | ✅ | `json_each`, `json_tree`, `jsonb_each`, `jsonb_tree`, with root paths, full keys, paths and parents as C computes them. |
+
+The goldens no longer skip virtual tables: the code golden prints a
+`P4_VTAB` operand as `vtab` on both sides (C shows the object's address),
+and `golden_exec` now compares 145 more statements (json101.test and others)
+that it used to stop before.  That run found a bug in the port: the
+`sqlite3MayAbort` of `sqlite3VdbeAddFunctionCall` was recorded on the
+program but not used for `usesStmtJournal`, so a statement inside a
+transaction that failed in a function (an INSERT of several rows, one
+of them `json('bad')`) kept the rows it had written.  Fixed in
+`sql/prepare.rs`.
+
+#### 8c and later
 
 * R-Tree and Geopoly: `ext/rtree/rtree.c`, `geopoly.c` (about 6,900 lines,
   27 test files).

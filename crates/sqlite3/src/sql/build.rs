@@ -2734,7 +2734,13 @@ pub fn locate_table(
         None => {
             if !no_vtab && !p.init_busy() {
                 // An eponymous virtual table.
-                let m = p.db.modules.find(name).cloned();
+                let mut m = p.db.modules.find(name).cloned();
+                if m.is_none() && strnicmp(Some(name), Some(b"pragma_"), 7) == 0 {
+                    m = super::pragma_vtab::register(p.db, name);
+                }
+                if m.is_none() && strnicmp(Some(name), Some(b"json"), 4) == 0 {
+                    m = super::json::vtab_register(p.db, name);
+                }
                 if let Some(m) = m {
                     if super::vtab::eponymous_table_init(p, &m) {
                         return p.db.epo_tabs.find(name).map(|t| (0, t.name.clone()));

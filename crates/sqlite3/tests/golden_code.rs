@@ -10,7 +10,7 @@
 //!
 //! Only statements the port can compile yet are compared: the port names
 //! what it lacks (window functions, UPDATE, triggers, foreign keys,
-//! RETURNING, UPSERT) and the summary counts them.  Also skipped: schemas with virtual tables (Phase 8) and statements after
+//! RETURNING, UPSERT) and the summary counts them.  Also skipped: statements after
 //! `PRAGMA case_sensitive_like` (Phase 7).
 //!
 //! With `CODE_FULL_FILE` set to the output of `CODE_FULL=1 code_golden`, a
@@ -48,12 +48,6 @@ fn field(s: &str) -> Option<Vec<u8>> {
     }
 }
 
-fn is_vtab(row: &[Option<Vec<u8>>; 5]) -> bool {
-    row[4]
-        .as_deref()
-        .is_some_and(|s| s.len() >= 14 && s[..14].eq_ignore_ascii_case(b"create virtual"))
-}
-
 /// The golden file's text.
 fn golden_text() -> String {
     let path = std::env::var("CODE_GOLDEN").map_or_else(
@@ -76,7 +70,12 @@ fn listing(v: &Vdbe) -> String {
     use sqlite3::vdbe::program::{Op, SubProgram, P4};
     use std::sync::Arc;
     fn line(s: &mut String, o: &Op) {
-        let p4 = display_p4(o);
+        // (A P4_VTAB shows the object's address: printed as "vtab".)
+        let p4 = if matches!(o.p4, P4::Vtab(_)) {
+            Some(b"vtab".to_vec())
+        } else {
+            display_p4(o)
+        };
         s.push_str(&format!(
             "{} {} {} {} {} {:x} {}\n",
             opcode_name(o.opcode),
@@ -265,11 +264,7 @@ fn programs_match_c() {
             None
         };
         // (PRAGMA case_sensitive_like comes with Phase 7.)
-        if !like_builtin
-            || dbs
-                .iter()
-                .any(|d| d.2.as_ref().is_some_and(|s| s.rows.iter().any(is_vtab)))
-        {
+        if !like_builtin {
             n_skip += 1;
             continue;
         }
@@ -369,17 +364,6 @@ fn programs_match_c() {
                     }
                 }
             }
-        }
-        // (Eponymous virtual tables -- json_each, pragma_table_info, ...
-        // -- come with Phase 8.)
-        if p.z_err_msg.as_deref().is_some_and(|m| {
-            let m = String::from_utf8_lossy(m).to_ascii_lowercase();
-            ["json_each", "json_tree", "pragma_"]
-                .iter()
-                .any(|v| m.starts_with(&format!("no such table: {v}")))
-        }) {
-            n_skip += 1;
-            continue;
         }
         if let Some(why) = p.unsupported {
             n_skip += 1;

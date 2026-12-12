@@ -413,9 +413,11 @@ pub fn finish_add_column(p: &mut Parse, col_def: &Token) {
         || tab.tab_flags & tf::STRICT != 0
     {
         p.col_names_set = true;
-        // (The check reads the eponymous virtual table
-        // pragma_quick_check, which comes with Phase 8.)
-        p.not_yet("ALTER TABLE ADD COLUMN checked by pragma_quick_check");
+        nested_parse(
+            p,
+            "SELECT CASE WHEN quick_check GLOB 'CHECK*' THEN raise(ABORT,'CHECK constraint failed') WHEN quick_check GLOB 'non-* value in*' THEN raise(ABORT,'type mismatch on DEFAULT') ELSE raise(ABORT,'NOT NULL constraint failed') END  FROM pragma_quick_check(%Q,%Q) WHERE quick_check GLOB 'CHECK*' OR quick_check GLOB 'NULL*' OR quick_check GLOB 'non-* value in*'",
+            &[Arg::from(&z_tab[..]), Arg::from(&z_db[..])],
+        );
     }
 }
 

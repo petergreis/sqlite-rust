@@ -163,7 +163,7 @@ fn pragma_present(pr: &PragmaName, debug: bool) -> bool {
 }
 
 /// `pragmaLocate`
-fn pragma_locate(name: &[u8], debug: bool) -> Option<&'static PragmaName> {
+pub(super) fn pragma_locate(name: &[u8], debug: bool) -> Option<&'static PragmaName> {
     PRAGMAS
         .binary_search_by(|p| str_icmp(p.name.as_bytes(), name).cmp(&0))
         .ok()

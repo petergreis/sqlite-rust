@@ -131,6 +131,10 @@ impl TreeView {
             .enumerate()
             .flat_map(|(i, d)| d.schema.tbl_hash.iter().map(move |(_, t)| (i, t.clone())))
             .collect();
+        // The eponymous virtual tables (a reference to one is to database
+        // 0), after the schema's.
+        self.tables
+            .extend(db.epo_tabs.iter().map(|(_, t)| (0, t.clone())));
     }
 
     /// `f` on the table `t` refers to.
