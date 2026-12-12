@@ -18,7 +18,8 @@
 ** and the hex of the blob; a missing decltype is "-".  A statement that
 ** runs for more than 200,000 instructions is interrupted (RC 9), and a
 ** statement whose text failed to compile has no "h" line.  Each statement
-** starts with the PRNG seeded with 1.
+** starts with the PRNG seeded with 1.  "now" is 2026-01-15 12:34:56.789
+** UTC, and local time is UTC.
 **
 ** Usage: exec_golden CORPUS WORKDIR > exec.txt
 */
@@ -46,6 +47,26 @@ static int unhex(const char *z, char *out){
   out[n] = 0;
   return n;
 }
+
+/* "now" is a fixed time (the port's test sets the same one), and local
+** time is UTC (SQLITE_TESTCTRL_LOCALTIME_FAULT), so the date functions
+** give the same results wherever and whenever the tests run. */
+#define FIXED_JD_MS 212635240496789LL   /* 2026-01-15 12:34:56.789 */
+static int fixedTimeInt64(sqlite3_vfs *pVfs, sqlite3_int64 *pT){
+  (void)pVfs;
+  *pT = FIXED_JD_MS;
+  return SQLITE_OK;
+}
+static int fixedTime(sqlite3_vfs *pVfs, double *pR){
+  (void)pVfs;
+  *pR = FIXED_JD_MS/86400000.0;
+  return SQLITE_OK;
+}
+static int utcLocaltime(const void *pT, void *pTm){
+  time_t t = *(const time_t*)pT;
+  return gmtime_r(&t, (struct tm*)pTm)==0;
+}
+static sqlite3_vfs fixedVfs;
 
 static int progressCb(void *p){
   int *pn = (int*)p;
@@ -122,6 +143,11 @@ int main(int argc, char **argv){
   char zWork[4096];
   if( argc!=3 ){ fprintf(stderr, "usage: %s CORPUS WORKDIR\n", argv[0]); return 1; }
   if( realpath(argv[2], zWork)==0 ){ perror(argv[2]); return 1; }
+  fixedVfs = *sqlite3_vfs_find(0);
+  fixedVfs.xCurrentTimeInt64 = fixedTimeInt64;
+  fixedVfs.xCurrentTime = fixedTime;
+  sqlite3_vfs_register(&fixedVfs, 1);
+  sqlite3_test_control(SQLITE_TESTCTRL_LOCALTIME_FAULT, 2, utcLocaltime);
   in = fopen(argv[1], "r");
   while( fgets(zLine, sizeof(zLine), in) ){
     int n, i, iStart = 0;

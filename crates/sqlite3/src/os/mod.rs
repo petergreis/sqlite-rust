@@ -672,6 +672,72 @@ pub fn os_file_control_hint(file: &mut dyn VfsFile, op: &mut FileControl) {
 /// Julian day number of the Unix epoch, times 86 400 000 (`unixEpoch`).
 pub const UNIX_EPOCH_JD_MS: i64 = 24_405_875 * 8_640_000;
 
+/// A replacement for the local time zone (C's `xAltLocaltime`, set with
+/// `SQLITE_TESTCTRL_LOCALTIME_FAULT`), for tests that must not depend on
+/// where they run.
+pub type AltLocaltime = fn(i64) -> Option<sqlite3_os_sys::time::LocalTime>;
+
+static ALT_LOCALTIME: std::sync::Mutex<Option<AltLocaltime>> = std::sync::Mutex::new(None);
+
+/// Set or clear the local-time replacement (see [`AltLocaltime`]).
+pub fn set_alt_localtime(f: Option<AltLocaltime>) {
+    *ALT_LOCALTIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = f;
+}
+
+/// `osLocaltime`: the local time of `t` seconds since 1970, or `None` when
+/// the system cannot say.
+pub fn localtime(t: i64) -> Option<sqlite3_os_sys::time::LocalTime> {
+    let alt = *ALT_LOCALTIME
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match alt {
+        Some(f) => f(t),
+        None => sqlite3_os_sys::time::localtime(t),
+    }
+}
+
+/// `gmtime`: the UTC broken-down time of `t` seconds since 1970 (a
+/// replacement for [`localtime`] in tests).
+pub fn gmtime(t: i64) -> Option<sqlite3_os_sys::time::LocalTime> {
+    let days = t.div_euclid(86400);
+    let secs = t.rem_euclid(86400);
+    // Howard Hinnant's civil_from_days.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    Some(sqlite3_os_sys::time::LocalTime {
+        year: i32::try_from(y - 1900).ok()?,
+        mon: (m - 1) as i32,
+        mday: d as i32,
+        hour: (secs / 3600) as i32,
+        min: ((secs / 60) % 60) as i32,
+        sec: (secs % 60) as i32,
+    })
+}
+
+static TEST_CURRENT_TIME: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// Make "now" a fixed time (milliseconds since the Julian epoch; 0 for the
+/// real time), as a test VFS's `xCurrentTimeInt64` would.
+pub fn set_test_current_time(ms: i64) {
+    TEST_CURRENT_TIME.store(ms, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The fixed "now" of [`set_test_current_time`], if one is set.
+pub fn test_current_time() -> Option<i64> {
+    let t = TEST_CURRENT_TIME.load(std::sync::atomic::Ordering::Relaxed);
+    (t != 0).then_some(t)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

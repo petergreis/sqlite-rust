@@ -17,6 +17,8 @@
 //! * [`page_size`]: the system page size.
 //! * [`fs`]: `access()`, the `O_NOFOLLOW` open flag, and the `errno`
 //!   values the VFS maps to SQLite result codes.
+//! * [`time`]: `localtime_r`, for the date functions' `localtime` and
+//!   `utc` modifiers.
 //!
 //! Everything here is safe to call.  The rest of the port uses this crate
 //! instead of `unsafe`.
@@ -34,6 +36,8 @@ pub mod lock;
 pub mod shm;
 #[cfg(unix)]
 pub mod sync;
+#[cfg(unix)]
+pub mod time;
 
 /// Byte offsets of the database-file locks, from `os.h`.
 ///

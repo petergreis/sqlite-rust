@@ -1625,6 +1625,232 @@ pub fn overload_function(db: &mut crate::connection::Connection, name: &str, n_a
 }
 
 // ---------------------------------------------------------------------
+// The built-in window functions (window.c)
+// ---------------------------------------------------------------------
+
+/// `struct CallCount`
+#[derive(Debug, Clone, Default)]
+struct CallCount {
+    n_value: i64,
+    n_step: i64,
+    n_total: i64,
+}
+
+/// The window functions of `sqlite3WindowFunctions`, by name.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum WinKind {
+    RowNumber,
+    DenseRank,
+    Rank,
+    PercentRank,
+    CumeDist,
+    Ntile,
+    LastValue,
+    NthValue,
+    FirstValue,
+    /// `lead()` and `lag()`, which the code generator computes itself.
+    Noop,
+}
+
+/// `struct NtileCtx`
+#[derive(Debug, Clone, Default)]
+struct NtileCtx {
+    n_total: i64,
+    n_param: i64,
+    i_row: i64,
+}
+
+/// `struct NthValueCtx` (and `first_value()`'s state)
+#[derive(Debug, Clone, Default)]
+struct NthValueCtx {
+    n_step: i64,
+    value: Option<Mem>,
+}
+
+/// `struct LastValueCtx`
+#[derive(Debug, Clone, Default)]
+struct LastValueCtx {
+    val: Option<Mem>,
+    n_val: i32,
+}
+
+struct WindowFunc(WinKind);
+
+impl AggregateFunction for WindowFunc {
+    fn step(&self, ctx: &mut FuncContext<'_>, argv: &mut [Mem]) {
+        match self.0 {
+            WinKind::RowNumber => ctx.aggregate_context::<CountCtx>().n += 1,
+            WinKind::DenseRank => ctx.aggregate_context::<CallCount>().n_step = 1,
+            WinKind::Rank => {
+                let p = ctx.aggregate_context::<CallCount>();
+                p.n_step += 1;
+                if p.n_value == 0 {
+                    p.n_value = p.n_step;
+                }
+            }
+            WinKind::PercentRank | WinKind::CumeDist => {
+                ctx.aggregate_context::<CallCount>().n_total += 1
+            }
+            WinKind::Ntile => {
+                let n = argv[0].int_value();
+                let p = ctx.aggregate_context::<NtileCtx>();
+                let mut bad = false;
+                if p.n_total == 0 {
+                    p.n_param = n;
+                    bad = n <= 0;
+                }
+                p.n_total += 1;
+                if bad {
+                    ctx.result_error(b"argument of ntile must be a positive integer");
+                }
+            }
+            WinKind::LastValue => {
+                let v = argv[0].value_dup();
+                let p = ctx.aggregate_context::<LastValueCtx>();
+                p.val = Some(v);
+                p.n_val += 1;
+            }
+            WinKind::NthValue => {
+                let i_val = match argv[1].value_numeric_type() {
+                    INTEGER => Some(argv[1].int_value()),
+                    FLOAT => {
+                        let f = argv[1].real_value();
+                        (crate::vdbe::mem::real_to_i64(f) as f64 == f).then_some(f as i64)
+                    }
+                    _ => None,
+                };
+                let Some(i_val) = i_val.filter(|&v| v > 0) else {
+                    ctx.result_error(b"second argument to nth_value must be a positive integer");
+                    return;
+                };
+                let v = argv[0].value_dup();
+                let p = ctx.aggregate_context::<NthValueCtx>();
+                p.n_step += 1;
+                if i_val == p.n_step {
+                    p.value = Some(v);
+                }
+            }
+            WinKind::FirstValue => {
+                let v = argv[0].value_dup();
+                let p = ctx.aggregate_context::<NthValueCtx>();
+                if p.value.is_none() {
+                    p.value = Some(v);
+                }
+            }
+            WinKind::Noop => {}
+        }
+    }
+
+    fn inverse(&self, ctx: &mut FuncContext<'_>, _argv: &mut [Mem]) {
+        match self.0 {
+            WinKind::PercentRank | WinKind::CumeDist => {
+                ctx.aggregate_context::<CallCount>().n_step += 1
+            }
+            WinKind::Ntile => ctx.aggregate_context::<NtileCtx>().i_row += 1,
+            WinKind::LastValue => {
+                let p = ctx.aggregate_context::<LastValueCtx>();
+                p.n_val -= 1;
+                if p.n_val == 0 {
+                    p.val = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn value(&self, ctx: &mut FuncContext<'_>) {
+        match self.0 {
+            WinKind::RowNumber => {
+                let n = ctx.aggregate_context::<CountCtx>().n;
+                ctx.result_int(n);
+            }
+            WinKind::DenseRank => {
+                let p = ctx.aggregate_context::<CallCount>();
+                if p.n_step != 0 {
+                    p.n_value += 1;
+                    p.n_step = 0;
+                }
+                let v = p.n_value;
+                ctx.result_int(v);
+            }
+            WinKind::Rank => {
+                let p = ctx.aggregate_context::<CallCount>();
+                let v = p.n_value;
+                p.n_value = 0;
+                ctx.result_int(v);
+            }
+            WinKind::PercentRank => {
+                let p = ctx.aggregate_context::<CallCount>();
+                p.n_value = p.n_step;
+                let r = if p.n_total > 1 {
+                    p.n_value as f64 / (p.n_total - 1) as f64
+                } else {
+                    0.0
+                };
+                ctx.result_double(r);
+            }
+            WinKind::CumeDist => {
+                if let Some(p) = ctx.existing_aggregate_context::<CallCount>() {
+                    let r = p.n_step as f64 / p.n_total as f64;
+                    ctx.result_double(r);
+                }
+            }
+            WinKind::Ntile => {
+                let p = ctx.aggregate_context::<NtileCtx>().clone();
+                if p.n_param > 0 {
+                    // (C keeps the size in an int.)
+                    let n_size = i64::from((p.n_total / p.n_param) as i32);
+                    if n_size == 0 {
+                        ctx.result_int(p.i_row + 1);
+                    } else {
+                        let n_large = p.n_total - p.n_param * n_size;
+                        let i_small = n_large * (n_size + 1);
+                        if p.i_row < i_small {
+                            ctx.result_int(1 + p.i_row / (n_size + 1));
+                        } else {
+                            ctx.result_int(1 + n_large + (p.i_row - i_small) / n_size);
+                        }
+                    }
+                }
+            }
+            WinKind::LastValue => {
+                let v = ctx
+                    .existing_aggregate_context::<LastValueCtx>()
+                    .and_then(|p| p.val.clone());
+                if let Some(v) = v {
+                    ctx.result_value(&v);
+                }
+            }
+            WinKind::NthValue | WinKind::FirstValue | WinKind::Noop => {}
+        }
+    }
+
+    fn finalize(&self, ctx: &mut FuncContext<'_>) {
+        match self.0 {
+            WinKind::NthValue => {
+                if let Some(v) = ctx
+                    .existing_aggregate_context::<NthValueCtx>()
+                    .and_then(|p| p.value.take())
+                {
+                    ctx.result_value(&v);
+                }
+            }
+            WinKind::FirstValue => {
+                if let Some(v) = ctx.aggregate_context::<NthValueCtx>().value.take() {
+                    ctx.result_value(&v);
+                }
+            }
+            WinKind::LastValue => {
+                if let Some(v) = ctx.aggregate_context::<LastValueCtx>().val.take() {
+                    ctx.result_value(&v);
+                }
+            }
+            _ => self.value(ctx),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // The table
 // ---------------------------------------------------------------------
 
@@ -1690,6 +1916,26 @@ pub fn builtin_impl(name: &str, n_arg: i16) -> FuncImpl {
         ("like", _) => scalar(like_func(false)),
         ("sign", _) => scalar(sign_func),
         ("load_extension", _) => scalar(load_ext_func),
+        ("julianday", _) => scalar(super::date::julianday_func),
+        ("unixepoch", _) => scalar(super::date::unixepoch_func),
+        ("date", _) => scalar(super::date::date_func),
+        ("time", _) => scalar(super::date::time_func),
+        ("datetime", _) => scalar(super::date::datetime_func),
+        ("strftime", _) => scalar(super::date::strftime_func),
+        ("timediff", _) => scalar(super::date::timediff_func),
+        ("current_time", _) => scalar(super::date::ctime_func),
+        ("current_date", _) => scalar(super::date::cdate_func),
+        ("current_timestamp", _) => scalar(super::date::ctimestamp_func),
+        ("row_number", _) => aggregate(WindowFunc(WinKind::RowNumber)),
+        ("dense_rank", _) => aggregate(WindowFunc(WinKind::DenseRank)),
+        ("rank", _) => aggregate(WindowFunc(WinKind::Rank)),
+        ("percent_rank", _) => aggregate(WindowFunc(WinKind::PercentRank)),
+        ("cume_dist", _) => aggregate(WindowFunc(WinKind::CumeDist)),
+        ("ntile", _) => aggregate(WindowFunc(WinKind::Ntile)),
+        ("last_value", _) => aggregate(WindowFunc(WinKind::LastValue)),
+        ("nth_value", _) => aggregate(WindowFunc(WinKind::NthValue)),
+        ("first_value", _) => aggregate(WindowFunc(WinKind::FirstValue)),
+        ("lead" | "lag", _) => aggregate(WindowFunc(WinKind::Noop)),
         _ => FuncImpl::None,
     }
 }

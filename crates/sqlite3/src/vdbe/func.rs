@@ -164,6 +164,11 @@ pub struct FuncContext<'a> {
     pub(crate) aux: Option<&'a mut Vec<AuxData>>,
     /// `sqlite3_context_db_handle`: the connection, where there is one.
     pub(crate) db: Option<&'a crate::connection::Connection>,
+    /// `pVdbe->iCurrentTime`
+    pub(crate) current_time: Option<&'a mut i64>,
+    /// P5 of the `OP_PureFunc` making the call (`NC_IsCheck`, ...), or
+    /// `None` for `OP_Function`.
+    pub(crate) pure: Option<u16>,
 }
 
 impl fmt::Debug for FuncContext<'_> {
@@ -184,6 +189,40 @@ impl<'a> FuncContext<'a> {
     /// `sqlite3_context_db_handle`: the connection running the function.
     pub fn db(&self) -> Option<&crate::connection::Connection> {
         self.db
+    }
+
+    /// `sqlite3StmtCurrentTime`: the time ("now") of this step of the
+    /// statement, in milliseconds since the Julian epoch; 0 if the VFS
+    /// cannot say.
+    pub fn stmt_current_time(&mut self) -> i64 {
+        let vfs = self.db.map(|d| d.vfs.clone());
+        let mut local = 0i64;
+        let t = self.current_time.as_deref_mut().unwrap_or(&mut local);
+        if *t == 0 {
+            // sqlite3OsCurrentTimeInt64 (or a test's fixed time).
+            let vfs = vfs.or_else(|| crate::os::vfs_find(None));
+            *t = crate::os::test_current_time()
+                .or_else(|| vfs.and_then(|v| v.current_time_i64().ok()))
+                .unwrap_or(0);
+        }
+        *t
+    }
+
+    /// `sqlite3NotPureFunc`: true unless the function is called where it
+    /// must be deterministic (a CHECK constraint, a generated column or an
+    /// index), when the call fails.
+    pub fn not_pure_func(&mut self) -> bool {
+        let Some(p5) = self.pure else { return true };
+        let what = if p5 & 0x0004 != 0 {
+            "a CHECK constraint"
+        } else if p5 & 0x0008 != 0 {
+            "a generated column"
+        } else {
+            "an index"
+        };
+        let msg = format!("non-deterministic use of {}() in {what}", self.func.name);
+        self.result_error(msg.as_bytes());
+        false
     }
 
     /// `SQLITE_LIMIT_LENGTH`: the longest string or blob a result may be.

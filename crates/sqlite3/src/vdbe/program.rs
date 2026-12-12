@@ -429,6 +429,9 @@ pub struct Vdbe {
     pub programs: Vec<Arc<SubProgram>>,
     /// `pAuxData`: function aux data of the running frame.
     pub aux_data: Vec<super::func::AuxData>,
+    /// `iCurrentTime`: the time the date functions see as "now" during one
+    /// `sqlite3_step` (0 until one asks).
+    pub i_current_time: i64,
     /// `pFrame` (innermost last): the running trigger sub-programs.
     pub frames: Vec<super::frame::Frame>,
     /// `changeCntOn`: count changes into `sqlite3_changes()`.
@@ -525,6 +528,7 @@ impl Vdbe {
             sorters: Vec::new(),
             frames: Vec::new(),
             aux_data: Vec::new(),
+            i_current_time: 0,
             programs: Vec::new(),
             change_cnt_on: false,
             n_stmt_def_cons: 0,

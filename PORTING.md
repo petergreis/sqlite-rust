@@ -1086,11 +1086,13 @@ Checks for step 8:
   could not be yet: `bAscKeyBug` is only set on indexes C fills again
   with REINDEX (caught after 8d), and `DBFLAG_PreferBuiltin` only matters
   once applications can define functions (Phase 7).
-* Phase 7 steps 1 to 3: 15,088 statements run with the same results as
-  C (`golden_exec`), 6,571 skipped after something not supported yet:
-  CREATE VIRTUAL TABLE (58 scripts), VACUUM (9), `OP_Checkpoint` (7),
-  ALTER TABLE's functions, and date, JSON and window functions.  The
-  code test still matches all 21,233 statements.
+* Phase 7 steps 1 to 3: 16,168 statements run with the same results as
+  C (`golden_exec`; 500 of them from `exec_extra.sql`: every function of
+  `func.c`, and the 434 `datetest` cases of `date.test` and `date3.test`),
+  5,991 skipped after something not supported yet: CREATE VIRTUAL TABLE
+  (58 scripts), VACUUM (9), `OP_Checkpoint` (7), ALTER TABLE's
+  functions, and JSON.  The code test still matches all 21,233
+  statements.
 * After 8h: 21,233 statements compared (17,029 programs, 4,204
   errors), all matching: the corpus's ALTER TABLE statements (182 of 184;
   two check with `pragma_quick_check`) and 145 more statements in
@@ -1361,6 +1363,18 @@ Steps:
    statement ends as C's does.  Each script of the results test runs in a
    directory of its own, so that the files one script leaves (or, after
    a skip, does not leave) do not change the next.
+   Then the built-in window functions of `window.c` (`row_number()`,
+   `rank()`, `ntile()`, `nth_value()` ...) and `date.c` (`sql/date.rs`:
+   every function and modifier, with `sqlite3StmtCurrentTime` caching
+   "now" for one `sqlite3_step`, and `sqlite3NotPureFunc` refusing "now"
+   and `localtime` in CHECK constraints, generated columns and indexes).
+   `localtime_r` is in `sqlite3-os-sys` (`time.rs`).  For tests, "now"
+   can be fixed (`os::set_test_current_time`) and local time replaced
+   (`os::set_alt_localtime`, C's `SQLITE_TESTCTRL_LOCALTIME_FAULT`);
+   `exec_golden.c` fixes "now" with a VFS whose `xCurrentTimeInt64`
+   returns 2026-01-15 12:34:56.789, and both make local time UTC, so the
+   results do not depend on when or where the tests run.
+   `tools/golden/exec_extra.sql` adds statements the scripts lack.
 4. The rest of `main.c`: URIs, `sqlite3_db_config`, limits, busy handler,
    hooks (commit, rollback, update, preupdate, WAL, trace, progress,
    authorizer), `sqlite3_table_column_metadata`, `OP_JournalMode`,

@@ -129,6 +129,9 @@ fn results_match_c() {
     let _ = std::fs::remove_dir_all(&work);
     std::fs::create_dir_all(&work).unwrap();
     let saved_dir = std::env::current_dir().unwrap();
+    // As exec_golden.c: a fixed "now", and local time is UTC.
+    sqlite3::os::set_test_current_time(212_635_240_496_789);
+    sqlite3::os::set_alt_localtime(Some(sqlite3::os::gmtime));
     std::env::set_current_dir(&work).unwrap();
 
     let lines: Vec<&str> = text.lines().collect();

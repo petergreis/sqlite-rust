@@ -307,6 +307,7 @@ impl Vdbe {
         let mut pc = self.pc.max(0) as usize;
         self.rc = ErrorCode::OK;
         self.result_row = None;
+        self.i_current_time = 0;
 
         macro_rules! tri {
             ($l:lifetime, $e:expr) => {
@@ -2341,6 +2342,8 @@ impl Vdbe {
                             i_op,
                             aux: Some(&mut self.aux_data),
                             db: Some(&*db),
+                            current_time: Some(&mut self.i_current_time),
+                            pure: (opcode == op::PURE_FUNC).then_some(p5),
                         };
                         f(&mut ctx, &mut self.mem[p2 as usize..p2 as usize + argc]);
                         let is_error = ctx.is_error;
@@ -2388,6 +2391,8 @@ impl Vdbe {
                             i_op: pc as i32,
                             aux: Some(&mut self.aux_data),
                             db: Some(&*db),
+                            current_time: Some(&mut self.i_current_time),
+                            pure: None,
                         };
                         let args = &mut self.mem[p2 as usize..p2 as usize + argc];
                         if p1 != 0 {
@@ -2444,6 +2449,8 @@ impl Vdbe {
                             i_op: 0,
                             aux: None,
                             db: Some(&*db),
+                            current_time: Some(&mut self.i_current_time),
+                            pure: None,
                         };
                         if p3 != 0 {
                             // sqlite3VdbeMemAggValue
