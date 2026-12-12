@@ -584,7 +584,7 @@ pub fn set_span(p: &Parse, l: Option<&mut ExprList>, start: usize, end: usize) {
     let Some(l) = l else { return };
     let item = l.a.last_mut().expect("an item");
     if item.z_ename.is_none() {
-        item.z_ename = Some(span_dup(p.sql, start, end));
+        item.z_ename = Some(span_dup(&p.sql, start, end));
         item.e_ename = ename::SPAN;
     }
 }

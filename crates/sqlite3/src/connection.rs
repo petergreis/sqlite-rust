@@ -84,6 +84,9 @@ pub struct Db {
     pub name: String,
     /// `pBt`: the b-tree, or `None` (an unopened TEMP database).
     pub bt: Option<Btree>,
+    /// The database's schema was given as rows (the golden tests), standing
+    /// in for an open b-tree: [`Db::has_bt`] is true.
+    pub bt_stand_in: bool,
     /// `safety_level`: `PAGER_SYNCHRONOUS_*`.
     pub safety_level: u8,
     /// `pSchema->schema_cookie`
@@ -109,11 +112,17 @@ pub struct Db {
 }
 
 impl Db {
+    /// `pBt!=0`: the database has a b-tree open (or one stands in).
+    pub fn has_bt(&self) -> bool {
+        self.bt.is_some() || self.bt_stand_in
+    }
+
     /// A database entry.
     pub fn new(name: &str, bt: Option<Btree>) -> Db {
         Db {
             name: name.into(),
             bt,
+            bt_stand_in: false,
             safety_level: 3,
             schema_cookie: 0,
             generation: 0,
@@ -154,6 +163,9 @@ pub struct Savepoint {
 
 /// `DBFLAG_SchemaChange`: the schema changed in this transaction.
 pub const DBFLAG_SCHEMA_CHANGE: u32 = 0x0001;
+/// `DBFLAG_PreferBuiltin`: built-in functions win over application ones
+/// (while SQL made by `sqlite3NestedParse` is compiled).
+pub const DBFLAG_PREFER_BUILTIN: u32 = 0x0002;
 /// `DBFLAG_Vacuum`: a VACUUM is running.
 pub const DBFLAG_VACUUM: u32 = 0x0004;
 /// `DBFLAG_SchemaKnownOk`: the schema is known to be valid.

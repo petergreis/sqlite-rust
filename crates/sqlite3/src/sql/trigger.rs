@@ -4,8 +4,11 @@
 //! trigger's row and coding its program come with the code generator.
 
 use crate::connection::limit;
+use crate::printf::Arg;
 use crate::util::bstr::bstr;
 use crate::util::ctype::is_space;
+use crate::vdbe::opcodes::op;
+use crate::vdbe::program::P4;
 
 use super::ast::*;
 use super::attach::DbFixer;
@@ -225,7 +228,7 @@ fn step_allocate(
     Some(TriggerStep {
         op,
         src: Some(src_list_dup(&tab, true)),
-        span: Some(trigger_span_dup(p.sql, start, end)),
+        span: Some(trigger_span_dup(&p.sql, start, end)),
         ..Default::default()
     })
 }
@@ -241,7 +244,7 @@ pub fn select_step(
         op: tk::SELECT,
         select,
         orconf: oe::DEFAULT,
-        span: Some(trigger_span_dup(p.sql, start, end)),
+        span: Some(trigger_span_dup(&p.sql, start, end)),
         ..Default::default()
     }
 }
@@ -328,4 +331,64 @@ pub fn delete_step(
     st.where_ = expr_dup_flags(where_.as_deref(), true);
     st.orconf = oe::DEFAULT;
     Some(st)
+}
+
+/// `sqlite3DropTriggerPtr`: the code to drop trigger `trig`.
+pub fn drop_trigger_ptr(p: &mut Parse, trig: &Trigger) {
+    let i_db = trig.i_db;
+    // (Authorization comes with the authorizer.)
+    p.vdbe();
+    let db_name = p.db.dbs[i_db].name.clone();
+    super::build::nested_parse(
+        p,
+        "DELETE FROM %Q.sqlite_master WHERE name=%Q AND type='trigger'",
+        &[Arg::from(db_name.as_str()), Arg::from(&trig.name[..])],
+    );
+    super::build::change_cookie(p, i_db);
+    p.vdbe().add_op4(
+        op::DROP_TRIGGER,
+        i_db as i32,
+        0,
+        0,
+        P4::Str(trig.name.clone()),
+    );
+}
+
+/// `sqlite3DropTrigger`: DROP TRIGGER `name`.
+pub fn drop_trigger(p: &mut Parse, name: &SrcList, no_err: bool) {
+    if super::prepare::read_schema(p) != crate::error::ErrorCode::OK {
+        return;
+    }
+    let it = &name.a[0];
+    let z_db = match &it.u4 {
+        SrcU4::Database(d) => Some(d.clone()),
+        _ => None,
+    };
+    let tname = it.z_name.clone().unwrap_or_default();
+    let mut found = None;
+    for i in 0..p.db.dbs.len() {
+        let j = if i < 2 { i ^ 1 } else { i };
+        if let Some(d) = &z_db {
+            let named = crate::util::strings::str_icmp(p.db.dbs[j].name.as_bytes(), d) == 0
+                || (j == 0 && crate::util::strings::str_icmp(b"main", d) == 0);
+            if !named {
+                continue;
+            }
+        }
+        if let Some(t) = p.db.dbs[j].schema.trig_hash.find(&tname) {
+            found = Some(t.clone());
+            break;
+        }
+    }
+    let Some(trig) = found else {
+        if !no_err {
+            let n = super::select::src_item_name(it);
+            p.error_msg(format!("no such trigger: {}", bstr(&n)));
+        } else {
+            super::build::code_verify_named_schema(p, z_db.as_deref());
+        }
+        p.check_schema = true;
+        return;
+    };
+    drop_trigger_ptr(p, &trig);
 }

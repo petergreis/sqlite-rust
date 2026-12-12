@@ -280,8 +280,9 @@ fn code_row_trigger_prg(p: &mut Parse, t: &Trigger, tab: &Table, orconf: u8) -> 
         program: program.clone(),
         colmask: [0xffff_ffff; 2],
     });
-    let sql = p.sql;
-    let mut sub = Parse::new(&mut *p.db, sql);
+    let sql = p.sql.clone();
+    let mut sub = Parse::new(&mut *p.db, &[]);
+    sub.sql = sql;
     // The top-level state moves into the trigger's parse.
     sub.cookie_mask = p.cookie_mask;
     sub.write_mask = p.write_mask;

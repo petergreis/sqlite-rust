@@ -17,8 +17,10 @@ const VNBMC: usize = 2;
 pub struct Parse<'a> {
     /// `db`
     pub db: &'a mut Connection,
-    /// The SQL text the tokens point into (`zTail` at the start).
-    pub sql: &'a [u8],
+    /// The SQL text the tokens point into (`zTail` at the start).  Shared,
+    /// so that a nested parse (`sqlite3NestedParse`) can put its own text
+    /// here for a while.
+    pub sql: std::rc::Rc<[u8]>,
     /// `zErrMsg`
     pub z_err_msg: Option<Vec<u8>>,
     /// `rc`
@@ -161,6 +163,13 @@ pub struct Parse<'a> {
     /// In a trigger's parse, the top-level parse's `nMem` (AUTOINCREMENT
     /// registers live in the top-level program).
     pub top_n_mem: i32,
+    /// `u1.cr.regRowid`: the register with the rowid of a CREATE
+    /// statement's row in `sqlite_schema`.
+    pub cr_reg_rowid: i32,
+    /// `u1.cr.regRoot`: the register with the new table's root page.
+    pub cr_reg_root: i32,
+    /// `u1.cr.addrCrTab`: the `OP_CreateBtree` of the new table.
+    pub cr_addr_cr_tab: i32,
     /// The windows of the SELECTs being coded (C keeps these on the
     /// `Window` objects).
     pub win_stack: Vec<super::window_code::MWin>,
@@ -196,12 +205,68 @@ pub struct Parse<'a> {
     pub unsupported: Option<&'static str>,
 }
 
+/// The part of the parse context a nested parse starts afresh and gives
+/// back (C's `PARSE_TAIL`, from `sLastToken` on).
+#[derive(Debug, Default)]
+pub struct ParseTail {
+    sql: std::rc::Rc<[u8]>,
+    s_last_token: Token,
+    last_token: Option<usize>,
+    n_var: i32,
+    v_list: VList,
+    a_vnbmc: [u64; VNBMC],
+    i_pk_sort_order: u8,
+    explain: u8,
+    n_height: i32,
+    with: Vec<With>,
+    new_table: Option<Box<Table>>,
+    new_trigger: Option<Box<Trigger>>,
+    done: bool,
+}
+
 impl<'a> Parse<'a> {
+    /// Take the part of the state a nested parse starts afresh
+    /// (`memcpy` and `memset` of `PARSE_TAIL`), with `sql` as the text.
+    pub fn take_tail(&mut self, sql: std::rc::Rc<[u8]>) -> ParseTail {
+        ParseTail {
+            sql: std::mem::replace(&mut self.sql, sql),
+            s_last_token: std::mem::take(&mut self.s_last_token),
+            last_token: self.last_token.take(),
+            n_var: std::mem::take(&mut self.n_var),
+            v_list: std::mem::take(&mut self.v_list),
+            a_vnbmc: std::mem::take(&mut self.a_vnbmc),
+            i_pk_sort_order: std::mem::take(&mut self.i_pk_sort_order),
+            explain: std::mem::take(&mut self.explain),
+            n_height: std::mem::take(&mut self.n_height),
+            with: std::mem::take(&mut self.with),
+            new_table: self.new_table.take(),
+            new_trigger: self.new_trigger.take(),
+            done: std::mem::take(&mut self.done),
+        }
+    }
+
+    /// Give back what [`Parse::take_tail`] took.
+    pub fn restore_tail(&mut self, t: ParseTail) {
+        self.sql = t.sql;
+        self.s_last_token = t.s_last_token;
+        self.last_token = t.last_token;
+        self.n_var = t.n_var;
+        self.v_list = t.v_list;
+        self.a_vnbmc = t.a_vnbmc;
+        self.i_pk_sort_order = t.i_pk_sort_order;
+        self.explain = t.explain;
+        self.n_height = t.n_height;
+        self.with = t.with;
+        self.new_table = t.new_table;
+        self.new_trigger = t.new_trigger;
+        self.done = t.done;
+    }
+
     /// `sqlite3ParseObjectInit`
-    pub fn new(db: &'a mut Connection, sql: &'a [u8]) -> Parse<'a> {
+    pub fn new(db: &'a mut Connection, sql: &[u8]) -> Parse<'a> {
         Parse {
             db,
-            sql,
+            sql: std::rc::Rc::from(sql),
             z_err_msg: None,
             rc: ErrorCode::OK,
             n_err: 0,
@@ -264,6 +329,9 @@ impl<'a> Parse<'a> {
             trigger_prgs: Vec::new(),
             ret: None,
             top_n_mem: 0,
+            cr_reg_rowid: 0,
+            cr_reg_root: 0,
+            cr_addr_cr_tab: 0,
             win_stack: Vec::new(),
             win_orphans: Vec::new(),
             owner_tabs: Vec::new(),
@@ -278,7 +346,7 @@ impl<'a> Parse<'a> {
     }
 
     /// The text of token `t`.
-    pub fn text(&self, t: &Token) -> &'a [u8] {
+    pub fn text(&self, t: &Token) -> &[u8] {
         match t.z {
             Some(z) => &self.sql[z..z + t.n],
             None => &[],

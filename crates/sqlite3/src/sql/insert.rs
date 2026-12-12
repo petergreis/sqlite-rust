@@ -456,7 +456,7 @@ fn fk_references(p: &Parse, tab: &Table) -> bool {
 
 /// `sqlite3VdbeVerifyAbortable`: SQLITE_DEBUG builds (which the golden
 /// listings come from) mark the instructions that may abort.
-fn verify_abortable(p: &mut Parse, on_error: u8) {
+pub fn verify_abortable(p: &mut Parse, on_error: u8) {
     if on_error == oe::ABORT {
         p.vdbe().add_op0(op::ABORTABLE);
     }

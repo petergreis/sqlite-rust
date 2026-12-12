@@ -7,15 +7,21 @@
 //! fill indexes; authorization) comes with the code generator; those
 //! branches are marked.
 
+use crate::btree::{meta, BLOBKEY, INTKEY};
 use crate::connection::{
-    flags, limit, Connection, DBFLAG_SCHEMA_CHANGE, DBFLAG_SCHEMA_KNOWN_OK, DBFLAG_VACUUM,
+    flags, limit, Connection, DBFLAG_PREFER_BUILTIN, DBFLAG_SCHEMA_CHANGE, DBFLAG_SCHEMA_KNOWN_OK,
+    DBFLAG_VACUUM,
 };
 use crate::error::ErrorCode;
+use crate::printf::{mprintf_internal, Arg};
 use crate::util::bstr::bstr;
 use crate::util::ctype::is_space;
 use crate::util::logest::log_est;
 use crate::util::strings::{dequote, dequote_token, str_icmp, strnicmp};
+use crate::vdbe::exec::{OPFLAG_APPEND, OPFLAG_BULKCSR, OPFLAG_P2ISREG, OPFLAG_USESEEKRESULT};
 use crate::vdbe::mem::aff;
+use crate::vdbe::opcodes::op;
+use crate::vdbe::program::P4;
 
 use super::ast::*;
 use super::attach::DbFixer;
@@ -261,7 +267,10 @@ pub fn start_table(
             let n = bstr(p.text(&name_tok));
             p.error_msg(format!("{what} {n} already exists"));
         }
-        // (With IF NOT EXISTS, C codes a schema check here.)
+        if no_err {
+            p.code_verify_schema(i_db);
+            force_not_read_only(p);
+        }
         p.check_schema = true;
         return;
     }
@@ -279,9 +288,7 @@ pub fn start_table(
         ..Default::default()
     };
     if !p.init_busy() {
-        // Code to make the table's b-tree and its row in sqlite_schema:
-        // not ported yet.
-        let _ = is_virtual;
+        start_table_code(p, i_db, is_view, is_virtual);
     } else if p.db.init.imposter_table != 0 {
         t.tab_flags |= tf::IMPOSTER;
         if p.db.init.imposter_table >= 2 {
@@ -289,6 +296,436 @@ pub fn start_table(
         }
     }
     p.new_table = Some(Box::new(t));
+}
+
+/// The code `sqlite3StartTable` generates: set the file format and text
+/// encoding of a new database, make the table's b-tree, and reserve its
+/// row in `sqlite_schema` (filled in by [`end_table`]).
+fn start_table_code(p: &mut Parse, i_db: usize, is_view: bool, is_virtual: bool) {
+    /// An `OP_Record` encoding of a row of 5 NULLs.
+    const NULL_ROW: [u8; 6] = [6, 0, 0, 0, 0, 0];
+    super::delete::begin_write_operation(p, true, i_db);
+    if is_virtual {
+        p.vdbe().add_op0(op::V_BEGIN);
+    }
+    let reg1 = p.n_mem + 1;
+    let reg2 = p.n_mem + 2;
+    let reg3 = p.n_mem + 3;
+    p.n_mem += 3;
+    p.cr_reg_rowid = reg1;
+    p.cr_reg_root = reg2;
+    let d = i_db as i32;
+    let file_format = if p.db.flags & flags::LEGACY_FILE_FMT != 0 {
+        1
+    } else {
+        MAX_FILE_FORMAT
+    };
+    let enc = p.db.enc as i32;
+    let v = p.vdbe();
+    v.add_op3(op::READ_COOKIE, d, reg3, meta::FILE_FORMAT as i32);
+    v.uses_btree(i_db);
+    let addr1 = v.add_op1(op::IF, reg3);
+    v.add_op3(op::SET_COOKIE, d, meta::FILE_FORMAT as i32, file_format);
+    v.add_op3(op::SET_COOKIE, d, meta::TEXT_ENCODING as i32, enc);
+    v.jump_here(addr1);
+    if is_view || is_virtual {
+        v.add_op2(op::INTEGER, 0, reg2);
+    } else {
+        p.cr_addr_cr_tab = v.add_op3(op::CREATE_BTREE, d, reg2, INTKEY as i32);
+    }
+    open_schema_table(p, i_db);
+    let v = p.vdbe();
+    v.add_op2(op::NEW_ROWID, 0, reg1);
+    v.add_op4(op::BLOB, 6, reg3, 0, P4::Str(NULL_ROW.to_vec()));
+    v.add_op3(op::INSERT, 0, reg3, reg1);
+    v.change_p5(OPFLAG_APPEND);
+    v.add_op0(op::CLOSE);
+}
+
+/// `SQLITE_MAX_FILE_FORMAT`
+const MAX_FILE_FORMAT: i32 = 4;
+
+/// `sqlite3RefillIndex`: fill index `ix` of `tab` from the table's rows
+/// (through a sorter).  `mem_root_page` is the register with the root page
+/// of a new index, or negative for an existing one, which is cleared
+/// first.
+pub fn refill_index(p: &mut Parse, tab: &Table, ix: &Index, mem_root_page: i32) {
+    let i_tab = p.n_tab;
+    let i_idx = p.n_tab + 1;
+    p.n_tab += 2;
+    let i_db = ix.i_db;
+    p.table_lock(i_db, tab.tnum, true, &tab.name);
+    p.vdbe();
+    let tnum = if mem_root_page >= 0 {
+        mem_root_page
+    } else {
+        ix.tnum as i32
+    };
+    let key = p.key_info_of_index(ix).map(std::sync::Arc::new);
+    let i_sorter = p.n_tab;
+    p.n_tab += 1;
+    p.vdbe()
+        .add_op3(op::SORTER_OPEN, i_sorter, 0, i32::from(ix.n_key_col));
+    if let Some(k) = &key {
+        p.vdbe().append_p4(P4::KeyInfo(k.clone()));
+    }
+    p.open_table(i_tab, i_db, tab, op::OPEN_READ);
+    let addr1 = p.vdbe().add_op2(op::REWIND, i_tab, 0);
+    let reg_record = p.get_temp_reg();
+    super::delete::multi_write(p);
+    let (_, part_label) =
+        super::delete::generate_index_key(p, tab, ix, i_tab, reg_record, false, true, None, 0);
+    p.vdbe().add_op2(op::SORTER_INSERT, i_sorter, reg_record);
+    super::delete::resolve_part_idx_label(p, part_label);
+    p.vdbe().add_op2(op::NEXT, i_tab, addr1 + 1);
+    p.vdbe().jump_here(addr1);
+    if mem_root_page < 0 {
+        p.vdbe().add_op2(op::CLEAR, tnum, i_db as i32);
+    }
+    p.vdbe().add_op3(op::OPEN_WRITE, i_idx, tnum, i_db as i32);
+    if let Some(k) = &key {
+        p.vdbe().append_p4(P4::KeyInfo(k.clone()));
+    }
+    let p5 = OPFLAG_BULKCSR
+        | if mem_root_page >= 0 {
+            OPFLAG_P2ISREG
+        } else {
+            0
+        };
+    p.vdbe().change_p5(p5);
+    let addr1 = p.vdbe().add_op2(op::SORTER_SORT, i_sorter, 0);
+    let addr2;
+    if ix.on_error != oe::NONE {
+        let j2 = p.vdbe().add_op2(op::GOTO, 0, 1);
+        addr2 = p.current_addr();
+        super::insert::verify_abortable(p, oe::ABORT);
+        p.vdbe().add_op4_int(
+            op::SORTER_COMPARE,
+            i_sorter,
+            j2,
+            reg_record,
+            i32::from(ix.n_key_col),
+        );
+        super::insert::unique_constraint(p, oe::ABORT, tab, ix);
+        p.vdbe().jump_here(j2);
+    } else {
+        p.may_abort();
+        addr2 = p.current_addr();
+    }
+    p.vdbe()
+        .add_op3(op::SORTER_DATA, i_sorter, reg_record, i_idx);
+    if !ix.b_asc_key_bug {
+        p.vdbe().add_op1(op::SEEK_END, i_idx);
+    }
+    p.vdbe().add_op2(op::IDX_INSERT, i_idx, reg_record);
+    p.vdbe().change_p5(OPFLAG_USESEEKRESULT);
+    p.release_temp_reg(reg_record);
+    let v = p.vdbe();
+    v.add_op2(op::SORTER_NEXT, i_sorter, addr2);
+    v.jump_here(addr1);
+    v.add_op1(op::CLOSE, i_tab);
+    v.add_op1(op::CLOSE, i_idx);
+    v.add_op1(op::CLOSE, i_sorter);
+}
+
+/// `sqlite3CodeVerifyNamedSchema`: check the schema cookie of database
+/// `z_db`, or of every database with a b-tree when `None`.
+pub fn code_verify_named_schema(p: &mut Parse, z_db: Option<&[u8]>) {
+    for i in 0..p.db.dbs.len() {
+        let d = &p.db.dbs[i];
+        if d.has_bt() && z_db.map_or(true, |z| str_icmp(z, d.name.as_bytes()) == 0) {
+            p.code_verify_schema(i);
+        }
+    }
+}
+
+/// `destroyRootPage`: erase b-tree `i_table` of database `i_db`, and fix
+/// the root page of whatever table auto-vacuum moves into its place.
+fn destroy_root_page(p: &mut Parse, i_table: u32, i_db: usize) {
+    p.vdbe();
+    let r1 = p.get_temp_reg();
+    if i_table < 2 {
+        p.error_msg("corrupt schema");
+    }
+    p.vdbe()
+        .add_op3(op::DESTROY, i_table as i32, r1, i_db as i32);
+    p.may_abort();
+    let db_name = p.db.dbs[i_db].name.clone();
+    nested_parse(
+        p,
+        "UPDATE %Q.sqlite_master SET rootpage=%d WHERE #%d AND rootpage=#%d",
+        &[
+            Arg::from(db_name.as_str()),
+            Arg::from(i_table),
+            Arg::from(r1),
+            Arg::from(r1),
+        ],
+    );
+    p.release_temp_reg(r1);
+}
+
+/// `destroyTable`: erase the b-trees of `tab` and its indexes, largest
+/// root page first (so that auto-vacuum moves none still to be erased).
+fn destroy_table(p: &mut Parse, tab: &Table) {
+    let i_tab = tab.tnum;
+    let mut i_destroyed = 0u32;
+    loop {
+        let mut i_largest = 0u32;
+        if i_destroyed == 0 || i_tab < i_destroyed {
+            i_largest = i_tab;
+        }
+        for x in &tab.indexes {
+            let i_idx = x.tnum;
+            if (i_destroyed == 0 || i_idx < i_destroyed) && i_idx > i_largest {
+                i_largest = i_idx;
+            }
+        }
+        if i_largest == 0 {
+            return;
+        }
+        destroy_root_page(p, i_largest, tab.i_db);
+        i_destroyed = i_largest;
+    }
+}
+
+/// `sqlite3ClearStatTables`: delete the statistics of a table or index
+/// (`z_type` "tbl" or "idx") dropped.
+fn clear_stat_tables(p: &mut Parse, i_db: usize, z_type: &str, name: &[u8]) {
+    let db_name = p.db.dbs[i_db].name.clone();
+    for i in 1..=4 {
+        let z_tab = format!("sqlite_stat{i}");
+        if find_table(p.db, z_tab.as_bytes(), Some(db_name.as_bytes())).is_some() {
+            nested_parse(
+                p,
+                "DELETE FROM %Q.%s WHERE %s=%Q",
+                &[
+                    Arg::from(db_name.as_str()),
+                    Arg::from(z_tab.as_str()),
+                    Arg::from(z_type),
+                    Arg::from(name),
+                ],
+            );
+        }
+    }
+}
+
+/// `sqlite3CodeDropTable`
+pub fn code_drop_table(p: &mut Parse, tab: &Table, i_db: usize, is_view: bool) {
+    p.vdbe();
+    super::delete::begin_write_operation(p, true, i_db);
+    if tab.is_virtual() {
+        p.vdbe().add_op0(op::V_BEGIN);
+    }
+    for trig in super::trigger_code::trigger_list(p, tab) {
+        if trig.b_returning {
+            continue;
+        }
+        super::trigger::drop_trigger_ptr(p, &trig);
+    }
+    let db_name = p.db.dbs[i_db].name.clone();
+    if tab.tab_flags & tf::AUTOINCREMENT != 0 {
+        nested_parse(
+            p,
+            "DELETE FROM %Q.sqlite_sequence WHERE name=%Q",
+            &[Arg::from(db_name.as_str()), Arg::from(&tab.name[..])],
+        );
+    }
+    nested_parse(
+        p,
+        "DELETE FROM %Q.sqlite_master WHERE tbl_name=%Q and type!='trigger'",
+        &[Arg::from(db_name.as_str()), Arg::from(&tab.name[..])],
+    );
+    if !is_view && !tab.is_virtual() {
+        destroy_table(p, tab);
+    }
+    if tab.is_virtual() {
+        p.vdbe()
+            .add_op4(op::V_DESTROY, i_db as i32, 0, 0, P4::Str(tab.name.clone()));
+        p.may_abort();
+    }
+    p.vdbe()
+        .add_op4(op::DROP_TABLE, i_db as i32, 0, 0, P4::Str(tab.name.clone()));
+    change_cookie(p, i_db);
+}
+
+/// `tableMayNotBeDropped`
+fn table_may_not_be_dropped(tab: &Table) -> bool {
+    if strnicmp(Some(&tab.name), Some(b"sqlite_"), 7) == 0 {
+        let rest = &tab.name[7..];
+        if strnicmp(Some(rest), Some(b"stat"), 4) == 0
+            || strnicmp(Some(rest), Some(b"parameters"), 10) == 0
+        {
+            return false;
+        }
+        return true;
+    }
+    // (Shadow tables are read-only only with virtual tables, Phase 8.)
+    tab.tab_flags & tf::EPONYMOUS != 0
+}
+
+/// `sqlite3DropTable`: DROP TABLE (or DROP VIEW, `is_view`) `name`.
+pub fn drop_table(p: &mut Parse, name: &SrcList, is_view: bool, no_err: bool) {
+    if super::prepare::read_schema(p) != ErrorCode::OK {
+        return;
+    }
+    let saved = p.suppress_err;
+    if no_err {
+        p.suppress_err = true;
+    }
+    let found = locate_table_item(p, if is_view { LOCATE_VIEW } else { 0 }, &name.a[0]);
+    p.suppress_err = saved;
+    let Some((i_db, tname)) = found else {
+        if no_err {
+            let z_db = match &name.a[0].u4 {
+                SrcU4::Database(d) => Some(d.clone()),
+                _ => None,
+            };
+            code_verify_named_schema(p, z_db.as_deref());
+            force_not_read_only(p);
+        }
+        return;
+    };
+    let tab = p.db.dbs[i_db]
+        .schema
+        .tbl_hash
+        .find(&tname)
+        .expect("the table")
+        .clone();
+    if tab.is_virtual() {
+        p.not_yet("a virtual table");
+        return;
+    }
+    // (Authorization comes with the authorizer.)
+    if table_may_not_be_dropped(&tab) {
+        p.error_msg(format!("table {} may not be dropped", bstr(&tab.name)));
+        return;
+    }
+    if is_view && !tab.is_view() {
+        p.error_msg(format!(
+            "use DROP TABLE to delete table {}",
+            bstr(&tab.name)
+        ));
+        return;
+    }
+    if !is_view && tab.is_view() {
+        p.error_msg(format!("use DROP VIEW to delete view {}", bstr(&tab.name)));
+        return;
+    }
+    p.vdbe();
+    super::delete::begin_write_operation(p, true, i_db);
+    if !is_view {
+        clear_stat_tables(p, i_db, "tbl", &tab.name);
+        super::fkey::fk_drop_table(p, name, &tab);
+    }
+    code_drop_table(p, &tab, i_db, is_view);
+}
+
+/// `sqlite3DropIndex`
+pub fn drop_index(p: &mut Parse, name: &SrcList, if_exists: bool) {
+    if super::prepare::read_schema(p) != ErrorCode::OK {
+        return;
+    }
+    let it = &name.a[0];
+    let z_db = match &it.u4 {
+        SrcU4::Database(d) => Some(d.clone()),
+        _ => None,
+    };
+    let iname = it.z_name.clone().unwrap_or_default();
+    let found = find_index(p.db, &iname, z_db.as_deref())
+        .map(|(d, _, x)| (d, x.name.clone(), x.idx_type, x.tnum));
+    let Some((i_db, xname, idx_type, tnum)) = found else {
+        if !if_exists {
+            let n = super::select::src_item_name(it);
+            p.error_msg(format!("no such index: {}", bstr(&n)));
+        } else {
+            code_verify_named_schema(p, z_db.as_deref());
+            force_not_read_only(p);
+        }
+        p.check_schema = true;
+        return;
+    };
+    if idx_type != idxtype::APPDEF {
+        p.error_msg("index associated with UNIQUE or PRIMARY KEY constraint cannot be dropped");
+        return;
+    }
+    // (Authorization comes with the authorizer.)
+    p.vdbe();
+    super::delete::begin_write_operation(p, true, i_db);
+    let db_name = p.db.dbs[i_db].name.clone();
+    nested_parse(
+        p,
+        "DELETE FROM %Q.sqlite_master WHERE name=%Q AND type='index'",
+        &[Arg::from(db_name.as_str()), Arg::from(&xname[..])],
+    );
+    clear_stat_tables(p, i_db, "idx", &xname);
+    change_cookie(p, i_db);
+    destroy_root_page(p, tnum, i_db);
+    p.vdbe()
+        .add_op4(op::DROP_INDEX, i_db as i32, 0, 0, P4::Str(xname));
+}
+
+/// `sqlite3ForceNotReadOnly`: an `OP_JournalMode` query, so that
+/// `sqlite3_stmt_readonly()` says false for a CREATE ... IF NOT EXISTS of
+/// an object that exists.
+fn force_not_read_only(p: &mut Parse) {
+    p.n_mem += 1;
+    let reg = p.n_mem;
+    let v = p.vdbe();
+    v.add_op3(op::JOURNAL_MODE, 0, reg, PAGER_JOURNALMODE_QUERY);
+    v.uses_btree(0);
+}
+
+/// `PAGER_JOURNALMODE_QUERY`
+const PAGER_JOURNALMODE_QUERY: i32 = -1;
+
+/// `sqlite3OpenSchemaTable`: open `sqlite_schema` of database `i_db` for
+/// writing, on cursor 0.
+pub fn open_schema_table(p: &mut Parse, i_db: usize) {
+    p.table_lock(i_db, SCHEMA_ROOT, true, LEGACY_SCHEMA_TABLE);
+    p.vdbe()
+        .add_op4_int(op::OPEN_WRITE, 0, SCHEMA_ROOT as i32, i_db as i32, 5);
+    if p.n_tab == 0 {
+        p.n_tab = 1;
+    }
+}
+
+/// `SCHEMA_ROOT`: the root page of `sqlite_schema`.
+pub const SCHEMA_ROOT: u32 = 1;
+/// `LEGACY_SCHEMA_TABLE`
+pub const LEGACY_SCHEMA_TABLE: &[u8] = b"sqlite_master";
+
+/// `sqlite3ChangeCookie`: code a change of database `i_db`'s schema cookie
+/// (so that other connections reread the schema).
+pub fn change_cookie(p: &mut Parse, i_db: usize) {
+    let cookie = (1 + p.db.dbs[i_db].schema_cookie as u32) as i32;
+    p.vdbe().add_op3(
+        op::SET_COOKIE,
+        i_db as i32,
+        meta::SCHEMA_VERSION as i32,
+        cookie,
+    );
+}
+
+/// `sqlite3NestedParse`: compile `fmt` (formatted as `sqlite3MPrintf`
+/// would) into the program being made, as part of this statement.
+pub fn nested_parse(p: &mut Parse, fmt: &str, args: &[Arg<'_>]) {
+    if p.n_err > 0 {
+        return;
+    }
+    let max = i64::from(p.limit(limit::LENGTH));
+    let Some(sql) = mprintf_internal(max, fmt.as_bytes(), args) else {
+        p.rc = ErrorCode::TOOBIG;
+        p.n_err += 1;
+        return;
+    };
+    p.nested += 1;
+    let tail = p.take_tail(std::rc::Rc::from(sql.as_slice()));
+    let saved_flags = p.db.m_db_flags;
+    p.db.m_db_flags |= DBFLAG_PREFER_BUILTIN;
+    super::grammar::run_parser(p);
+    p.db.m_db_flags = saved_flags;
+    p.restore_tail(tail);
+    p.nested -= 1;
 }
 
 /// `sqlite3AddColumn`
@@ -301,7 +738,7 @@ pub fn add_column(p: &mut Parse, name: Token, ty: Token) {
         p.error_msg(format!("too many columns on {n}"));
         return;
     }
-    let sql = p.sql;
+    let sql = p.sql.clone();
     let text = |t: &Token| -> &[u8] { t.z.map_or(&[][..], |z| &sql[z..z + t.n]) };
     let mut s_name: &[u8] = dequote_token(text(&name));
     let mut s_type: &[u8] = text(&ty);
@@ -433,7 +870,7 @@ pub fn add_default_value(p: &mut Parse, e: PExpr, start: usize, end: usize) {
     } else {
         let mut x = Expr::new(tk::SPAN);
         x.i_agg = 0;
-        x.token = Some(span_dup(p.sql, start, end));
+        x.token = Some(span_dup(&p.sql, start, end));
         x.flags = ep::SKIP;
         x.left = Some(e);
         let d = expr_dup_flags(Some(&x), true);
@@ -579,7 +1016,7 @@ pub fn add_check_constraint(p: &mut Parse, e: PExpr, start: usize, end: usize) {
     let name = if p.constraint_name.n > 0 {
         p.constraint_name
     } else {
-        let sql = p.sql;
+        let sql = p.sql.clone();
         let mut s = start + 1;
         while s < sql.len() && is_space(sql[s]) {
             s += 1;
@@ -931,7 +1368,7 @@ pub fn end_table(
     cons: Option<Token>,
     end: Option<Token>,
     tab_opts: u32,
-    select: Option<&Select>,
+    mut select: Option<&mut Select>,
 ) {
     if end.is_none() && select.is_none() {
         return;
@@ -1046,8 +1483,11 @@ pub fn end_table(
         estimate_index_width(x, &cols);
     }
     if !p.init_busy() {
-        // Code to write the table's row in sqlite_schema (and make
-        // sqlite_sequence, check generated columns): not ported yet.
+        end_table_code(p, &mut t, select.as_deref_mut(), tab_opts, end);
+        if p.n_err > 0 && select.is_some() {
+            p.new_table = Some(t);
+            return;
+        }
     }
     if select.is_none() && t.is_ordinary() {
         let c = match cons {
@@ -1074,9 +1514,195 @@ pub fn end_table(
     }
 }
 
+/// The code `sqlite3EndTable` generates outside a schema read: fill a
+/// CREATE TABLE ... AS SELECT's table, write the row reserved by
+/// [`start_table`] in `sqlite_schema`, make `sqlite_sequence` if needed,
+/// and reparse the schema.
+fn end_table_code(
+    p: &mut Parse,
+    t: &mut Table,
+    select: Option<&mut Select>,
+    tab_opts: u32,
+    end: Option<Token>,
+) {
+    let i_db = t.i_db;
+    p.vdbe().add_op1(op::CLOSE, 0);
+    let (z_type, z_type2) = if t.is_ordinary() {
+        ("table", "TABLE")
+    } else {
+        ("view", "VIEW")
+    };
+    let has_select = select.is_some();
+    if let Some(s) = select {
+        let i_csr = p.n_tab;
+        p.n_tab += 1;
+        let reg_yield = p.n_mem + 1;
+        let reg_rec = p.n_mem + 2;
+        let reg_rowid = p.n_mem + 3;
+        p.n_mem += 3;
+        p.may_abort();
+        let reg_root = p.cr_reg_root;
+        let v = p.vdbe();
+        v.add_op3(op::OPEN_WRITE, i_csr, reg_root, i_db as i32);
+        v.change_p5(OPFLAG_P2ISREG);
+        let addr_top = v.current_addr() + 1;
+        v.add_op3(op::INIT_COROUTINE, reg_yield, 0, addr_top);
+        if p.n_err > 0 {
+            return;
+        }
+        let Some(sel_tab) = super::select_prep::result_set_of_select(p, s, aff::BLOB) else {
+            return;
+        };
+        t.cols = sel_tab.cols;
+        t.n_nv_col = t.cols.len() as i16;
+        let mut dest =
+            super::selectcode::SelectDest::new(super::selectcode::srt::COROUTINE, reg_yield);
+        super::selectcode::select_code(p, s, &mut dest);
+        if p.n_err > 0 {
+            return;
+        }
+        p.vdbe().end_coroutine(reg_yield);
+        p.clear_temp_reg_cache();
+        p.vdbe().jump_here(addr_top - 1);
+        let addr_ins_loop = p.vdbe().add_op1(op::YIELD, dest.i_sd_parm);
+        p.vdbe()
+            .add_op3(op::MAKE_RECORD, dest.i_sdst, dest.n_sdst, reg_rec);
+        super::insert::table_affinity(p, t, 0);
+        let v = p.vdbe();
+        v.add_op2(op::NEW_ROWID, i_csr, reg_rowid);
+        v.add_op3(op::INSERT, i_csr, reg_rec, reg_rowid);
+        v.add_op2(op::GOTO, 0, addr_ins_loop);
+        v.jump_here(addr_ins_loop);
+        v.add_op1(op::CLOSE, i_csr);
+    }
+    let stmt: Vec<u8> = if has_select {
+        create_table_stmt(t)
+    } else {
+        let end2 = if tab_opts != 0 {
+            p.s_last_token
+        } else {
+            end.expect("the end")
+        };
+        let start = p.s_name_token.z.unwrap_or(0);
+        let e = end2.z.unwrap_or(0);
+        let mut n = e - start;
+        if p.sql.get(e) != Some(&b';') {
+            n += end2.n;
+        }
+        let mut z = format!("CREATE {z_type2} ").into_bytes();
+        z.extend_from_slice(&p.sql[start..start + n]);
+        z
+    };
+    let db_name = p.db.dbs[i_db].name.clone();
+    let (reg_root, reg_rowid) = (p.cr_reg_root, p.cr_reg_rowid);
+    let name = t.name.clone();
+    nested_parse(
+        p,
+        "UPDATE %Q.sqlite_master SET type='%s', name=%Q, tbl_name=%Q, rootpage=#%d, sql=%Q WHERE rowid=#%d",
+        &[
+            Arg::from(db_name.as_str()),
+            Arg::from(z_type),
+            Arg::from(&name[..]),
+            Arg::from(&name[..]),
+            Arg::from(reg_root),
+            Arg::from(&stmt[..]),
+            Arg::from(reg_rowid),
+        ],
+    );
+    change_cookie(p, i_db);
+    if t.tab_flags & tf::AUTOINCREMENT != 0 && p.db.dbs[i_db].schema.seq_tab.is_none() {
+        nested_parse(
+            p,
+            "CREATE TABLE %Q.sqlite_sequence(name,seq)",
+            &[Arg::from(db_name.as_str())],
+        );
+    }
+    let w = mprintf_internal(
+        i64::MAX,
+        b"tbl_name='%q' AND type!='trigger'",
+        &[Arg::from(&name[..])],
+    )
+    .unwrap_or_default();
+    let n_db = p.db.dbs.len();
+    p.vdbe()
+        .add_parse_schema_op(i_db as i32, Some(&String::from_utf8_lossy(&w)), 0, n_db);
+    if t.tab_flags & tf::HAS_GENERATED != 0 {
+        let q = mprintf_internal(
+            i64::MAX,
+            b"SELECT*FROM\"%w\".\"%w\"",
+            &[Arg::from(db_name.as_str()), Arg::from(&name[..])],
+        )
+        .unwrap_or_default();
+        p.vdbe().add_op4(op::SQL_EXEC, 0x0001, 0, 0, P4::Str(q));
+    }
+}
+
+/// `identPut`: append identifier `z`, in double quotes unless it is made
+/// of letters, digits and underscores, does not start with a digit and is
+/// not a keyword.
+fn ident_put(out: &mut Vec<u8>, z: &[u8]) {
+    let j = z
+        .iter()
+        .position(|&c| !(c.is_ascii_alphanumeric() || c == b'_'))
+        .unwrap_or(z.len());
+    let need_quote = z.first().is_some_and(u8::is_ascii_digit)
+        || crate::parse::keywords::keyword_code(&z[..j]) != crate::parse::Tk::Id
+        || j < z.len()
+        || j == 0;
+    if need_quote {
+        out.push(b'"');
+    }
+    for &c in z {
+        out.push(c);
+        if c == b'"' {
+            out.push(b'"');
+        }
+    }
+    if need_quote {
+        out.push(b'"');
+    }
+}
+
+/// `createTableStmt`: the CREATE TABLE statement recorded for a CREATE
+/// TABLE ... AS SELECT.
+fn create_table_stmt(t: &Table) -> Vec<u8> {
+    let ident_len = |z: &[u8]| z.iter().filter(|&&c| c == b'"').count() + z.len() + 2;
+    let mut n: usize = t.cols.iter().map(|c| ident_len(&c.name) + 5).sum();
+    n += ident_len(&t.name);
+    let (mut sep, sep2, end): (&[u8], &[u8], &[u8]) = if n < 50 {
+        (b"", b",", b")")
+    } else {
+        (b"\n  ", b",\n  ", b"\n)")
+    };
+    let mut z = b"CREATE TABLE ".to_vec();
+    ident_put(&mut z, &t.name);
+    z.push(b'(');
+    for c in &t.cols {
+        z.extend_from_slice(sep);
+        sep = sep2;
+        ident_put(&mut z, &c.name);
+        let ty: &[u8] = match c.affinity {
+            aff::TEXT => b" TEXT",
+            aff::NUMERIC | aff::FLEXNUM => b" NUM",
+            aff::INTEGER => b" INT",
+            aff::REAL => b" REAL",
+            _ => b"",
+        };
+        z.extend_from_slice(ty);
+    }
+    z.extend_from_slice(end);
+    z
+}
+
 /// `convertToWithoutRowidTable`
 fn convert_to_without_rowid(p: &mut Parse) {
     let imposter = p.db.init.imposter_table != 0;
+    let addr_cr_tab = p.cr_addr_cr_tab;
+    if addr_cr_tab != 0 {
+        if let Some(v) = p.v.as_deref_mut() {
+            v.change_p3(addr_cr_tab, BLOBKEY as i32);
+        }
+    }
     let t = p.new_table.as_deref_mut().expect("the new table");
     if !imposter {
         for c in &mut t.cols {
@@ -1146,8 +1772,13 @@ fn convert_to_without_rowid(p: &mut Parse) {
             pk.uniq_not_null = true;
         }
         pk.n_column = pk.n_key_col;
-        // (The PRIMARY KEY's own b-tree is the table's; C also turns off
-        // the code that would have made it.)
+        // The PRIMARY KEY's own b-tree is the table's: skip the code that
+        // would have made it.
+        if pk.tnum > 0 {
+            if let Some(v) = p.v.as_deref_mut() {
+                v.change_opcode(pk.tnum as i32, op::GOTO);
+            }
+        }
         pk.tnum = t.tnum;
     }
     let pk = t.indexes[pk_pos].clone();
@@ -1289,9 +1920,12 @@ fn create_index_inner(
             return;
         };
         name_tok = Some(t);
+        let mut d = d;
         if !p.init_busy() {
-            // (Finding a TEMP table for an unqualified name comes with the
-            // code generator.)
+            let found = super::delete::src_list_lookup(p, tn);
+            if n2.expect("a name").n == 0 && found.is_some_and(|t| t.i_db == 1) {
+                d = 1;
+            }
         }
         let raw = p.text(&t).to_vec();
         let mut fix = DbFixer::new(p, d, "index", raw);
@@ -1358,6 +1992,9 @@ fn create_index_inner(
                 p.error_msg(format!("index {} already exists", bstr(&n)));
             } else if p.init_busy() {
                 p.error_msg("");
+            } else {
+                p.code_verify_schema(i_db);
+                force_not_read_only(p);
             }
             return;
         }
@@ -1562,9 +2199,61 @@ fn create_index_inner(
         p.db.dbs[i_db].schema.idx_hash.insert(&x.name.clone(), tn);
         p.db.m_db_flags |= DBFLAG_SCHEMA_CHANGE;
     } else if tab_now.has_rowid() || tbl_name.is_some() {
-        // Code to make the index's b-tree, write its row in sqlite_schema
-        // and fill it: not ported yet.
-        let _ = start;
+        p.n_mem += 1;
+        let i_mem = p.n_mem;
+        super::delete::begin_write_operation(p, true, i_db);
+        // An OP_Noop whose address is kept in the index's root page
+        // number: if this is the PRIMARY KEY of a WITHOUT ROWID table,
+        // convertToWithoutRowidTable makes it a jump over this code.
+        x.tnum = p.vdbe().add_op0(op::NOOP) as u32;
+        p.vdbe()
+            .add_op3(op::CREATE_BTREE, i_db as i32, i_mem, BLOBKEY as i32);
+        let stmt: Option<Vec<u8>> = match (start, &name_tok) {
+            (Some(_), Some(nt)) => {
+                let nz = nt.z.unwrap_or(0);
+                let last = p.s_last_token;
+                let mut n = last.z.unwrap_or(0) + last.n - nz;
+                if n > 0 && p.sql.get(nz + n - 1) == Some(&b';') {
+                    n -= 1;
+                }
+                let mut z = if on_error == oe::NONE {
+                    b"CREATE INDEX ".to_vec()
+                } else {
+                    b"CREATE UNIQUE INDEX ".to_vec()
+                };
+                z.extend_from_slice(&p.sql[nz..nz + n]);
+                Some(z)
+            }
+            _ => None,
+        };
+        let db_name = p.db.dbs[i_db].name.clone();
+        nested_parse(
+            p,
+            "INSERT INTO %Q.sqlite_master VALUES('index',%Q,%Q,#%d,%Q);",
+            &[
+                Arg::from(db_name.as_str()),
+                Arg::from(&x.name[..]),
+                Arg::from(&tab_now.name[..]),
+                Arg::from(i_mem),
+                Arg::Str(stmt.as_deref()),
+            ],
+        );
+        if tbl_name.is_some() {
+            refill_index(p, &tab_now, &x, i_mem);
+            change_cookie(p, i_db);
+            let w = mprintf_internal(
+                i64::MAX,
+                b"name='%q' AND type='index'",
+                &[Arg::from(&x.name[..])],
+            )
+            .unwrap_or_default();
+            let n_db = p.db.dbs.len();
+            let v = p.vdbe();
+            v.add_parse_schema_op(i_db as i32, Some(&String::from_utf8_lossy(&w)), 0, n_db);
+            v.add_op2(op::EXPIRE, 0, 1);
+        }
+        let addr = x.tnum as i32;
+        p.vdbe().jump_here(addr);
     }
     if p.init_busy() || tbl_name.is_none() {
         let t = target_table(p, &tgt).expect("the table");
@@ -1610,7 +2299,7 @@ pub fn create_view(
     t.kind = TableKind::View { select: Some(dup) };
     t.check = chk;
     // The end of the statement: the last token, or the ';'.
-    let sql = p.sql;
+    let sql = p.sql.clone();
     let lt = p.s_last_token;
     let mut z_end = lt.z.unwrap_or(sql.len());
     if sql.get(z_end) != Some(&b';') {

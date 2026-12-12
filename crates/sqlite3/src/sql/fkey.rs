@@ -767,3 +767,42 @@ pub fn fk_actions(
         }
     }
 }
+
+/// `sqlite3FkDropTable`: before `tab` is dropped, delete its rows (with
+/// the foreign-key actions that brings, but no triggers), and fail if that
+/// leaves an immediate foreign-key constraint broken.
+pub fn fk_drop_table(p: &mut Parse, name: &SrcList, tab: &Table) {
+    if p.db.flags & cflags::FOREIGN_KEYS == 0 || !tab.is_ordinary() {
+        return;
+    }
+    let mut i_skip = 0;
+    p.vdbe();
+    if fk_references(p, tab).is_empty() {
+        let defer = p.db.flags & cflags::DEFER_FKS != 0;
+        if !tab.fkeys().iter().any(|f| f.is_deferred != 0 || defer) {
+            return;
+        }
+        i_skip = p.make_label();
+        p.vdbe().add_op2(op::FK_IF_ZERO, 1, i_skip);
+    }
+    p.disable_triggers = true;
+    super::delete::delete_from(p, Some(super::expr::src_list_dup(name, false)), None);
+    p.disable_triggers = false;
+    if p.db.flags & cflags::DEFER_FKS == 0 {
+        super::insert::verify_abortable(p, oe::ABORT);
+        let here = p.current_addr();
+        p.vdbe().add_op2(op::FK_IF_ZERO, 0, here + 2);
+        // (sqlite3HaltConstraint with no message: OP_Halt supplies it.)
+        p.may_abort();
+        p.vdbe().add_op3(
+            op::HALT,
+            ErrorCode::CONSTRAINT_FOREIGNKEY.0,
+            i32::from(oe::ABORT),
+            0,
+        );
+        p.vdbe().change_p5(P5_CONSTRAINT_FK);
+    }
+    if i_skip != 0 {
+        p.resolve_label(i_skip);
+    }
+}

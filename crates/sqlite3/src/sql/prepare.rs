@@ -545,6 +545,9 @@ pub fn init_from_rows(
     srcs: &[Option<SchemaRows>],
 ) -> Result<(), (ErrorCode, Option<Vec<u8>>)> {
     let src = |i: usize| srcs.get(i).and_then(Option::as_ref);
+    for (i, d) in db.dbs.iter_mut().enumerate() {
+        d.bt_stand_in = src(i).is_some();
+    }
     if !db.dbs[0].schema_loaded {
         init_one_from_rows(db, 0, src(0))?;
     }

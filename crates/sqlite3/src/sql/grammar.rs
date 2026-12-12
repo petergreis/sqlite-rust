@@ -160,6 +160,12 @@ fn major(e: &Entry<Minor>) -> u8 {
 }
 
 impl<'p, 'a> Grammar<'p, 'a> {
+    /// Whether the CREATE actions build their objects: while a schema is
+    /// read, or when code is generated.
+    fn builds(&self) -> bool {
+        self.p.init_busy() || self.p.code_select
+    }
+
     /// Print `f`'s trees under "#rule N", if tree tracing is on.
     fn dump(&mut self, rule: u16, f: impl FnOnce(&Parse, &mut TreeView)) {
         if self.p.tree_trace.is_none() {
@@ -259,16 +265,9 @@ fn th_returning(p: &Parse, tv: &mut TreeView) {
 /// rule that starts it, for the ones whose actions run as they parse).
 fn unported_command(rule: u16) -> Option<&'static str> {
     Some(match rule {
-        13 | 20 => "CREATE TABLE",
-        79 => "DROP TABLE",
-        82 => "CREATE VIEW",
-        83 => "DROP VIEW",
-        239 => "CREATE INDEX",
-        248 => "DROP INDEX",
         249 | 250 => "VACUUM",
         253..=257 => "PRAGMA",
         260 | 261 => "CREATE TRIGGER",
-        283 => "DROP TRIGGER",
         284 => "ATTACH",
         285 => "DETACH",
         288 | 289 => "REINDEX",
@@ -307,7 +306,9 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             }
             2 /* cmdx ::= cmd */ => {
                 // sqlite3FinishCoding
-                if self.p.code_select && self.p.v.is_some() {
+                // (sqlite3FinishCoding makes the program if nothing has yet,
+                // unless a schema is being read.)
+                if self.p.code_select && !self.p.init_busy() {
                     self.p.finish_coding();
                 } else if self.p.n_err == 0 && self.p.nested == 0 {
                     self.p.done = true;
@@ -359,7 +360,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 Minor::None
             }
             13 /* create_table ::= createkw temp TABLE ifnotexists nm dbnm */ => {
-                if self.p.init_busy() {
+                if self.builds() {
                     let (t, e) = (r[1].minor.int() != 0, r[3].minor.int() != 0);
                     build::start_table(self.p, &r[4].minor.tok(), &r[5].minor.tok(), t, false, false, e);
                 }
@@ -370,7 +371,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 Minor::Tok(r[0].minor.tok())
             }
             19 /* create_table_args ::= LP columnlist conslist_opt RP table_option_set */ => {
-                if self.p.init_busy() {
+                if self.builds() {
                     let (x, e, f) = (r[2].minor.tok(), r[3].minor.tok(), r[4].minor.int());
                     build::end_table(self.p, Some(x), Some(e), f as u32, None);
                 }
@@ -378,32 +379,32 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             }
             25 /* columnname ::= nm typetoken */ => {
                 let a = r[0].minor.tok();
-                if self.p.init_busy() {
+                if self.builds() {
                     build::add_column(self.p, a, r[1].minor.tok());
                 }
                 Minor::Tok(a)
             }
             32 | 67 /* ccons/tcons ::= CONSTRAINT nm */ => {
-                if self.p.init_busy() {
+                if self.builds() {
                     self.p.constraint_name = r[1].minor.tok();
                 }
                 Minor::None
             }
             38 /* ccons ::= NOT NULL onconf */ => {
-                if self.p.init_busy() {
+                if self.builds() {
                     build::add_not_null(self.p, r[2].minor.int() as u8);
                 }
                 Minor::None
             }
             39 /* ccons ::= PRIMARY KEY sortorder onconf autoinc */ => {
-                if self.p.init_busy() {
+                if self.builds() {
                     let (z, rr, i) = (r[2].minor.int(), r[3].minor.int(), r[4].minor.int());
                     build::add_primary_key(self.p, None, rr as u8, i != 0, z);
                 }
                 Minor::None
             }
             40 /* ccons ::= UNIQUE onconf */ => {
-                if self.p.init_busy() {
+                if self.builds() {
                     let rr = r[1].minor.int() as u8;
                     build::create_index(
                         self.p, None, None, None, None, rr, None, None, 0, false, idxtype::UNIQUE,
@@ -412,19 +413,19 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 Minor::None
             }
             43 /* ccons ::= defer_subclause */ => {
-                if self.p.init_busy() {
+                if self.builds() {
                     build::defer_foreign_key(self.p, r[0].minor.int());
                 }
                 Minor::None
             }
             44 /* ccons ::= COLLATE ID|STRING */ => {
-                if self.p.init_busy() {
+                if self.builds() {
                     build::add_collate_type(self.p, &r[1].minor.tok());
                 }
                 Minor::None
             }
             66 /* tconscomma ::= COMMA */ => {
-                if self.p.init_busy() {
+                if self.builds() {
                     self.p.constraint_name.n = 0;
                 }
                 Minor::None
@@ -450,10 +451,10 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             16 /* ifnotexists ::= IF NOT EXISTS */ => Minor::Int(1),
             17 /* temp ::= TEMP */ => Minor::Int(i32::from(!self.p.init_busy())),
             20 /* create_table_args ::= AS select */ => {
-                let s = r[1].minor.select();
+                let mut s = r[1].minor.select();
                 self.dump(rule, |_, tv| tv.select(s.as_deref(), false));
-                if self.p.init_busy() {
-                    build::end_table(self.p, None, None, 0, s.as_deref());
+                if self.builds() {
+                    build::end_table(self.p, None, None, 0, s.as_deref_mut());
                 }
                 Minor::None
             }
@@ -494,7 +495,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             33 /* ccons ::= DEFAULT scantok term */ => {
                 let e = r[2].minor.expr();
                 self.dump(rule, |_, tv| th_expr(tv, e.as_deref()));
-                if self.p.init_busy() {
+                if self.builds() {
                     let a = r[1].minor.tok();
                     let z = a.z.unwrap_or(0);
                     build::add_default_value(self.p, e, z, z + a.n);
@@ -504,7 +505,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             34 /* ccons ::= DEFAULT LP expr RP */ => {
                 let e = r[2].minor.expr();
                 self.dump(rule, |_, tv| th_expr(tv, e.as_deref()));
-                if self.p.init_busy() {
+                if self.builds() {
                     let (a, z) = (r[1].minor.tok(), r[3].minor.tok());
                     build::add_default_value(self.p, e, a.z.unwrap_or(0) + 1, z.z.unwrap_or(0));
                 }
@@ -513,7 +514,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             41 /* ccons ::= CHECK LP expr RP */ | 70 /* tcons ::= CHECK LP expr RP onconf */ => {
                 let e = r[2].minor.expr();
                 self.dump(rule, |_, tv| th_expr(tv, e.as_deref()));
-                if self.p.init_busy() {
+                if self.builds() {
                     let (a, b) = (r[1].minor.tok(), r[3].minor.tok());
                     build::add_check_constraint(self.p, e, a.z.unwrap_or(0), b.z.unwrap_or(0));
                 }
@@ -522,7 +523,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             35 /* ccons ::= DEFAULT PLUS scantok term */ => {
                 let e = r[3].minor.expr();
                 self.dump(rule, |_, tv| th_expr(tv, e.as_deref()));
-                if self.p.init_busy() {
+                if self.builds() {
                     let (a, z) = (r[1].minor.tok(), r[2].minor.tok());
                     build::add_default_value(self.p, e, a.z.unwrap_or(0), z.z.unwrap_or(0) + z.n);
                 }
@@ -532,7 +533,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 let e = r[3].minor.expr();
                 let e = p_expr(self.p, tk::UMINUS, e, None);
                 self.dump(rule, |_, tv| th_expr(tv, Some(&e)));
-                if self.p.init_busy() {
+                if self.builds() {
                     let (a, z) = (r[1].minor.tok(), r[2].minor.tok());
                     build::add_default_value(self.p, Some(e), a.z.unwrap_or(0), z.z.unwrap_or(0) + z.n);
                 }
@@ -543,7 +544,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                 let mut e = token_expr(self.p, tk::STRING, &x);
                 id_to_true_false(&mut e);
                 self.dump(rule, |_, tv| th_expr(tv, Some(&e)));
-                if self.p.init_busy() {
+                if self.builds() {
                     let z = x.z.unwrap_or(0);
                     build::add_default_value(self.p, Some(e), z, z + x.n);
                 }
@@ -552,7 +553,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             42 /* ccons ::= REFERENCES nm eidlist_opt refargs */ => {
                 let l = r[2].minor.list();
                 self.dump(rule, |_, tv| th_list(tv, l.as_deref()));
-                if self.p.init_busy() {
+                if self.builds() {
                     let (t, a) = (r[1].minor.tok(), r[3].minor.int());
                     build::create_foreign_key(self.p, None, &t, l, a);
                 }
@@ -561,7 +562,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             45 /* generated ::= LP expr RP */ | 46 /* generated ::= LP expr RP ID */ => {
                 let e = r[1].minor.expr();
                 self.dump(rule, |_, tv| th_expr(tv, e.as_deref()));
-                if self.p.init_busy() {
+                if self.builds() {
                     let ty = (rule == 46).then(|| r[3].minor.tok());
                     build::add_generated(self.p, e, ty.as_ref());
                 }
@@ -599,7 +600,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             68 /* tcons ::= PRIMARY KEY LP sortlist autoinc RP onconf */ => {
                 let l = r[3].minor.list();
                 self.dump(rule, |_, tv| th_list(tv, l.as_deref()));
-                if self.p.init_busy() {
+                if self.builds() {
                     let (i, rr) = (r[4].minor.int(), r[6].minor.int());
                     build::add_primary_key(self.p, l, rr as u8, i != 0, 0);
                 }
@@ -608,7 +609,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             69 /* tcons ::= UNIQUE LP sortlist RP onconf */ => {
                 let l = r[2].minor.list();
                 self.dump(rule, |_, tv| th_list(tv, l.as_deref()));
-                if self.p.init_busy() {
+                if self.builds() {
                     let rr = r[4].minor.int() as u8;
                     build::create_index(
                         self.p, None, None, None, l, rr, None, None, 0, false, idxtype::UNIQUE,
@@ -623,7 +624,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_list(tv, a.as_deref());
                     th_list(tv, b.as_deref());
                 });
-                if self.p.init_busy() {
+                if self.builds() {
                     let (t, f, d) = (r[6].minor.tok(), r[8].minor.int(), r[9].minor.int());
                     build::create_foreign_key(self.p, a, &t, b, f);
                     build::defer_foreign_key(self.p, d);
@@ -642,6 +643,16 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             | 283 /* cmd ::= DROP TRIGGER ifexists fullname */ => {
                 let s = r[3].minor.src();
                 self.dump(rule, |_, tv| th_src(tv, s.as_deref()));
+                if self.p.code_select {
+                    if let Some(s) = s {
+                        let e = r[2].minor.int() != 0;
+                        match rule {
+                            79 | 83 => build::drop_table(self.p, &s, rule == 83, e),
+                            248 => build::drop_index(self.p, &s, e),
+                            _ => trigger::drop_trigger(self.p, &s, e),
+                        }
+                    }
+                }
                 Minor::None
             }
             82 /* cmd ::= createkw temp VIEW ifnotexists nm dbnm eidlist_opt AS select */ => {
@@ -650,7 +661,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_list(tv, l.as_deref());
                     tv.select(s.as_deref(), false);
                 });
-                if self.p.init_busy() {
+                if self.builds() {
                     let (x, y, z) = (r[0].minor.tok(), r[4].minor.tok(), r[5].minor.tok());
                     let (t, e) = (r[1].minor.int() != 0, r[3].minor.int() != 0);
                     build::create_view(self.p, &x, &y, &z, l, s, t, e);
@@ -1167,7 +1178,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
             }
             186 /* expr ::= VARIABLE */ => {
                 let t = r[0].minor.tok();
-                let z = self.p.text(&t);
+                let z = self.p.text(&t).to_vec();
                 if !(z.first() == Some(&b'#') && z.get(1).is_some_and(|&c| is_digit(c))) {
                     let mut e = token_expr(self.p, tk::VARIABLE, &t);
                     assign_var_number(self.p, &mut e, t.n);
@@ -1383,7 +1394,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
                     th_list(tv, l.as_deref());
                     th_expr(tv, w.as_deref());
                 });
-                if self.p.init_busy() {
+                if self.builds() {
                     let (s, x, d, y) = (r[0].minor.tok(), r[4].minor.tok(), r[5].minor.tok(), r[7].minor.tok());
                     let (u, ne) = (r[1].minor.int() as u8, r[3].minor.int() != 0);
                     let src = src_list_append(self.p, None, Some(&y), None);
@@ -1952,7 +1963,7 @@ impl<'p, 'a> Driver for Grammar<'p, 'a> {
 /// parsing stopped (C's `zTail`).  Errors are left in `p` (`n_err`,
 /// `z_err_msg`, `rc`).
 pub fn run_parser(p: &mut Parse) -> usize {
-    let sql = p.sql;
+    let sql = p.sql.clone();
     let opts = TokenizeOptions {
         // (SQLITE_DBCONFIG_ENABLE_COMMENTS comes with main.c; it is on by
         // default.)
@@ -1962,7 +1973,7 @@ pub fn run_parser(p: &mut Parse) -> usize {
     let mut parser = Parser::new();
     let tail = {
         let mut g = Grammar { p: &mut *p };
-        lemon::run_parser(&mut g, sql, opts, &mut parser)
+        lemon::run_parser(&mut g, &sql, opts, &mut parser)
     };
     if p.z_err_msg.is_none() && p.rc != ErrorCode::OK && p.rc != ErrorCode::DONE {
         p.z_err_msg = Some(p.rc.errstr().as_bytes().to_vec());
