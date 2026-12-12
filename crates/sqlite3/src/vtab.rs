@@ -259,6 +259,11 @@ pub trait VTab: Send {
         Ok(())
     }
 
+    /// Whether the table has `xIntegrity`.
+    fn has_integrity(&self) -> bool {
+        false
+    }
+
     /// `xIntegrity`: `None` if the table has none; else a problem found,
     /// if any.
     fn integrity(

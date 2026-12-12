@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
-use sqlite3::vdbe::func::FuncContext;
+use sqlite3::vdbe::func::{FuncContext, FuncImpl, ScalarFn};
 use sqlite3::vdbe::Mem;
 use sqlite3::vtab::{
     constraint_op as cop, scan_flag, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError,
@@ -391,6 +391,340 @@ impl VTabCursor for SeqCur {
     }
 }
 
+// ---- kv ----
+
+#[derive(Clone, Default)]
+struct KvRow {
+    id: i64,
+    k: String,
+    v: String,
+}
+
+struct KvModule(Out);
+
+impl Module for KvModule {
+    fn connect(&self, db: &mut Connection, args: &[Vec<u8>]) -> VtabResult<Box<dyn VTab>> {
+        let name = String::from_utf8_lossy(&args[2]).into_owned();
+        push(&self.0, format!("kv new {name}"));
+        db.declare_vtab("CREATE TABLE x(k, v)");
+        db.vtab_config(sqlite3::vtab::config::CONSTRAINT_SUPPORT, 1);
+        Ok(Box::new(Kv {
+            out: self.0.clone(),
+            name,
+            d: Arc::new(Mutex::new(Vec::new())),
+            snap: vec![Vec::new(); 10],
+        }))
+    }
+    fn create_kind(&self) -> CreateKind {
+        CreateKind::Eponymous
+    }
+    fn shadow_name(&self, suffix: &[u8]) -> Option<bool> {
+        Some(suffix == b"data")
+    }
+}
+
+struct Kv {
+    out: Out,
+    name: String,
+    d: Arc<Mutex<Vec<KvRow>>>,
+    snap: Vec<Vec<KvRow>>,
+}
+
+fn vs(m: &mut Mem) -> String {
+    if m.nochange() {
+        "~".to_string()
+    } else {
+        text(m)
+    }
+}
+
+impl VTab for Kv {
+    fn best_index(&mut self, p: &mut IndexInfo) -> VtabResult<()> {
+        let mut s = "KBI".to_string();
+        for c in &p.constraints {
+            s.push_str(&format!(
+                " {}:{}{}",
+                c.i_column,
+                c.op,
+                if c.usable { "u" } else { "" }
+            ));
+        }
+        push(&self.out, s);
+        let mut idx = 0;
+        for i in 0..p.constraints.len() {
+            let c = p.constraints[i];
+            if !c.usable {
+                continue;
+            }
+            let pick = if c.i_column == -1 && c.op == cop::EQ && idx == 0 {
+                1
+            } else if c.i_column == 1 && c.op == cop::MATCH && idx == 0 {
+                2
+            } else if c.i_column == 1 && c.op == 150 && idx == 0 {
+                4
+            } else {
+                0
+            };
+            if pick != 0 {
+                p.usage[i].argv_index = 1;
+                p.usage[i].omit = true;
+                idx = pick;
+            }
+        }
+        p.idx_num = idx;
+        p.estimated_cost = if idx == 1 {
+            1.0
+        } else if idx != 0 {
+            10.0
+        } else {
+            100.0
+        };
+        p.estimated_rows = if idx == 1 { 1 } else { 10 };
+        if idx == 1 {
+            p.idx_flags = scan_flag::UNIQUE;
+        }
+        Ok(())
+    }
+    fn open(&mut self) -> VtabResult<Box<dyn VTabCursor>> {
+        Ok(Box::new(KvCur {
+            out: self.out.clone(),
+            d: self.d.clone(),
+            i: 0,
+            idx: 0,
+            rid: 0,
+            arg: String::new(),
+        }))
+    }
+    fn writable(&self) -> bool {
+        true
+    }
+    fn update(&mut self, db: &mut Connection, a: &mut [Mem]) -> VtabResult<i64> {
+        let oc = db.vtab_on_conflict();
+        let mut s = format!("KU {} oc={oc}", a.len());
+        for m in a.iter_mut() {
+            s.push(' ');
+            s.push_str(&vs(m));
+        }
+        push(&self.out, s);
+        let mut d = self.d.lock().unwrap();
+        let find = |d: &Vec<KvRow>, id: i64| d.iter().position(|r| r.id == id);
+        if a.len() == 1 {
+            if let Some(j) = find(&d, a[0].int_value()) {
+                d.remove(j);
+            }
+            return Ok(0);
+        }
+        let id = if a[1].value_type() == 5 {
+            d.iter().map(|r| r.id).max().unwrap_or(0) + 1
+        } else {
+            a[1].int_value()
+        };
+        let mut old = if a[0].value_type() == 5 {
+            None
+        } else {
+            find(&d, a[0].int_value())
+        };
+        if let Some(ex) = find(&d, id).filter(|&e| Some(e) != old) {
+            if oc == 5 {
+                d.remove(ex);
+                if let Some(o) = old.as_mut() {
+                    if *o > ex {
+                        *o -= 1;
+                    }
+                }
+            } else {
+                return Err(VtabError::new(
+                    ErrorCode::CONSTRAINT,
+                    format!("kv: duplicate rowid {id}"),
+                ));
+            }
+        }
+        let j = match old {
+            Some(o) => o,
+            None => {
+                d.push(KvRow::default());
+                d.len() - 1
+            }
+        };
+        d[j].id = id;
+        if !a[2].nochange() {
+            d[j].k = vs(&mut a[2]);
+        }
+        if !a[3].nochange() {
+            d[j].v = vs(&mut a[3]);
+        }
+        Ok(id)
+    }
+    fn transactional(&self) -> bool {
+        true
+    }
+    fn begin(&mut self, _db: &mut Connection) -> VtabResult<()> {
+        push(&self.out, format!("K begin {}", self.name));
+        self.snap[0] = self.d.lock().unwrap().clone();
+        Ok(())
+    }
+    fn sync(&mut self, _db: &mut Connection) -> VtabResult<()> {
+        push(&self.out, format!("K sync {}", self.name));
+        Ok(())
+    }
+    fn commit(&mut self, _db: &mut Connection) -> VtabResult<()> {
+        push(&self.out, format!("K commit {}", self.name));
+        Ok(())
+    }
+    fn rollback(&mut self, _db: &mut Connection) -> VtabResult<()> {
+        push(&self.out, format!("K rollback {}", self.name));
+        *self.d.lock().unwrap() = self.snap[0].clone();
+        Ok(())
+    }
+    fn savepoint(&mut self, _db: &mut Connection, i: i32) -> VtabResult<()> {
+        push(&self.out, format!("K savepoint {i}"));
+        if i < 9 {
+            self.snap[i as usize + 1] = self.d.lock().unwrap().clone();
+        }
+        Ok(())
+    }
+    fn release(&mut self, _db: &mut Connection, i: i32) -> VtabResult<()> {
+        push(&self.out, format!("K release {i}"));
+        Ok(())
+    }
+    fn rollback_to(&mut self, _db: &mut Connection, i: i32) -> VtabResult<()> {
+        push(&self.out, format!("K rollbackto {i}"));
+        if i < 9 {
+            *self.d.lock().unwrap() = self.snap[i as usize + 1].clone();
+        }
+        Ok(())
+    }
+    fn find_function(&self, n: i32, name: &[u8]) -> Option<(i32, FuncImpl)> {
+        push(
+            &self.out,
+            format!("K find {} {n}", String::from_utf8_lossy(name)),
+        );
+        if name == b"match" && n == 2 {
+            let f: Arc<ScalarFn> = Arc::new(|ctx: &mut FuncContext<'_>, a: &mut [Mem]| {
+                let y = text(&mut a[0]);
+                let x = text(&mut a[1]);
+                ctx.result_int(i64::from(x.contains(&y)));
+            });
+            return Some((1, FuncImpl::Scalar(f)));
+        }
+        if name == b"instr" && n == 2 {
+            let f: Arc<ScalarFn> = Arc::new(|ctx: &mut FuncContext<'_>, a: &mut [Mem]| {
+                let x = text(&mut a[0]);
+                let y = text(&mut a[1]);
+                ctx.result_int(if x.contains(&y) { 100 } else { 0 });
+            });
+            return Some((150, FuncImpl::Scalar(f)));
+        }
+        None
+    }
+    fn renamable(&self) -> bool {
+        true
+    }
+    fn rename(&mut self, _db: &mut Connection, new_name: &[u8]) -> VtabResult<()> {
+        let n = String::from_utf8_lossy(new_name).into_owned();
+        push(&self.out, format!("K rename {} -> {n}", self.name));
+        self.name = n;
+        Ok(())
+    }
+    fn has_integrity(&self) -> bool {
+        true
+    }
+    fn integrity(
+        &mut self,
+        _db: &mut Connection,
+        schema: &[u8],
+        table: &[u8],
+        flags: i32,
+    ) -> Option<VtabResult<Option<Vec<u8>>>> {
+        let (s, t) = (
+            String::from_utf8_lossy(schema),
+            String::from_utf8_lossy(table),
+        );
+        push(&self.out, format!("K integrity {s} {t} {flags}"));
+        Some(Ok(
+            (t == "bad").then(|| format!("kv: {t} is bad").into_bytes())
+        ))
+    }
+}
+
+struct KvCur {
+    out: Out,
+    d: Arc<Mutex<Vec<KvRow>>>,
+    i: usize,
+    idx: i32,
+    rid: i64,
+    arg: String,
+}
+
+impl KvCur {
+    fn ok(&self) -> bool {
+        let d = self.d.lock().unwrap();
+        let r = &d[self.i];
+        match self.idx {
+            1 => r.id == self.rid,
+            2 | 4 => r.v.contains(&self.arg),
+            _ => true,
+        }
+    }
+    fn skip(&mut self) {
+        while self.i < self.d.lock().unwrap().len() && !self.ok() {
+            self.i += 1;
+        }
+    }
+}
+
+impl VTabCursor for KvCur {
+    fn filter(
+        &mut self,
+        _db: &mut Connection,
+        idx: i32,
+        _s: Option<&[u8]>,
+        args: &mut [Mem],
+    ) -> VtabResult<()> {
+        self.idx = idx;
+        self.i = 0;
+        if idx == 1 {
+            self.rid = args[0].int_value();
+        }
+        if idx == 2 || idx == 4 {
+            self.arg = text(&mut args[0]);
+        }
+        push(&self.out, format!("KF {idx}"));
+        self.skip();
+        Ok(())
+    }
+    fn next(&mut self, _db: &mut Connection) -> VtabResult<()> {
+        self.i += 1;
+        self.skip();
+        Ok(())
+    }
+    fn eof(&self) -> bool {
+        self.i >= self.d.lock().unwrap().len()
+    }
+    fn column(
+        &mut self,
+        _db: &mut Connection,
+        ctx: &mut FuncContext<'_>,
+        i: i32,
+    ) -> VtabResult<()> {
+        if ctx.vtab_nochange() {
+            push(&self.out, format!("KC nochange {i}"));
+            return Ok(());
+        }
+        let d = self.d.lock().unwrap();
+        let r = &d[self.i];
+        ctx.result_text(if i == 0 {
+            r.k.as_bytes()
+        } else {
+            r.v.as_bytes()
+        });
+        Ok(())
+    }
+    fn rowid(&mut self, _db: &mut Connection) -> VtabResult<i64> {
+        Ok(self.d.lock().unwrap()[self.i].id)
+    }
+}
+
 #[test]
 fn virtual_tables() {
     let out: Out = Arc::new(Mutex::new(Vec::new()));
@@ -477,6 +811,50 @@ fn virtual_tables() {
     run(&mut db, &out, "SELECT name FROM sqlite_master");
     drop(db);
     let _ = std::fs::remove_dir_all(&dir);
+    let mut db = Connection::open_default(":memory:").unwrap();
+    let kv: Arc<dyn Module> = Arc::new(KvModule(out.clone()));
+    db.create_module("kv", Some(kv));
+    for s in [
+        "CREATE VIRTUAL TABLE w USING kv",
+        "INSERT INTO w VALUES('a','apple'),('b','banana')",
+        "INSERT INTO w(rowid,k,v) VALUES(10,'c','cherry')",
+        "SELECT rowid,* FROM w",
+        "UPDATE w SET v='avocado' WHERE rowid=1",
+        "UPDATE w SET k=upper(k)",
+        "UPDATE w SET rowid=rowid+100 WHERE k='C'",
+        "SELECT rowid,* FROM w",
+        "DELETE FROM w WHERE rowid=2",
+        "INSERT INTO w(rowid,k,v) VALUES(110,'d','dup')",
+        "INSERT OR REPLACE INTO w(rowid,k,v) VALUES(110,'d','date')",
+        "INSERT OR IGNORE INTO w(rowid,k,v) VALUES(110,'e','x')",
+        "INSERT OR FAIL INTO w(rowid,k,v) VALUES(111,'f','x'),(110,'e','x')",
+        "SELECT rowid,* FROM w",
+        "BEGIN; INSERT INTO w VALUES('f','fig'); SAVEPOINT s1; INSERT INTO w VALUES('g','grape'); ROLLBACK TO s1; RELEASE s1; COMMIT",
+        "SELECT rowid,* FROM w",
+        "BEGIN; DELETE FROM w; ROLLBACK",
+        "SELECT count(*) FROM w",
+        "SELECT k FROM w WHERE v MATCH 'an'",
+        "SELECT k, v MATCH 'a' FROM w",
+        "SELECT k FROM w WHERE instr(v,'ig')",
+        "SELECT k, instr(v,'a') FROM w",
+        "UPDATE w SET k='z' FROM (SELECT 1 AS one) AS o WHERE w.rowid=1",
+        "SELECT rowid,* FROM w",
+        "INSERT INTO w VALUES(1,2) ON CONFLICT DO NOTHING",
+        "ALTER TABLE w RENAME TO w2",
+        "SELECT k FROM w2",
+        "CREATE TABLE w2_data(x); CREATE TABLE w2_other(x)",
+        "PRAGMA table_list",
+        "PRAGMA integrity_check",
+        "CREATE VIRTUAL TABLE bad USING kv",
+        "PRAGMA quick_check",
+        "ALTER TABLE w2 ADD COLUMN z",
+        "PRAGMA module_list",
+        "DROP TABLE w2",
+        "SELECT name FROM sqlite_master",
+    ] {
+        run(&mut db, &out, s);
+    }
+    drop(db);
 
     let got = out.lock().unwrap().clone();
     let want: Vec<String> = include_str!("data/api_vtab.expected")

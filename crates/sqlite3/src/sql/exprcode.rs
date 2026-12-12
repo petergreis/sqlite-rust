@@ -1071,6 +1071,21 @@ fn code_function(p: &mut Parse, e: &mut Expr, target: i32) -> i32 {
     } else {
         r1 = 0;
     }
+    // A function overloaded by the virtual table of its first argument
+    // (the second, for the infix LIKE, GLOB, REGEXP and MATCH).
+    let mut def = def;
+    if let ExprX::List(l) = &e.x {
+        let k = if n_farg >= 2 && e.has(ep::INFIX_FUNC) {
+            1
+        } else {
+            0
+        };
+        if n_farg > 0 {
+            if let Some(a) = l.a[k].expr.as_deref() {
+                def = super::vtab::overload_function(p.db, def, n_farg as i32, a);
+            }
+        }
+    }
     if flags & funcflag::NEEDCOLL != 0 {
         let c = coll.unwrap_or_else(|| {
             let e = p.db.enc;

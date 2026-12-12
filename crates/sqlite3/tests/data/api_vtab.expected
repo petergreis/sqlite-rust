@@ -255,3 +255,200 @@ destroy
 ERR 1 no such table: v
 > SELECT name FROM sqlite_master
 n
+> CREATE VIRTUAL TABLE w USING kv
+kv new w
+K sync w
+K commit w
+> INSERT INTO w VALUES('a','apple'),('b','banana')
+K begin w
+KU 4 oc=4 NULL NULL a apple
+KU 4 oc=4 NULL NULL b banana
+K sync w
+K commit w
+> INSERT INTO w(rowid,k,v) VALUES(10,'c','cherry')
+K begin w
+KU 4 oc=4 NULL 10 c cherry
+K sync w
+K commit w
+> SELECT rowid,* FROM w
+KBI
+KF 0
+1|a|apple
+2|b|banana
+10|c|cherry
+> UPDATE w SET v='avocado' WHERE rowid=1
+KBI -1:2u
+K begin w
+KF 1
+KC nochange 0
+KU 4 oc=4 1 1 ~ avocado
+K sync w
+K commit w
+> UPDATE w SET k=upper(k)
+KBI
+K find upper 1
+K begin w
+KF 0
+KC nochange 1
+KC nochange 1
+KC nochange 1
+KU 4 oc=4 1 1 A ~
+KU 4 oc=4 2 2 B ~
+KU 4 oc=4 10 10 C ~
+K sync w
+K commit w
+> UPDATE w SET rowid=rowid+100 WHERE k='C'
+KBI 0:2u
+K begin w
+KF 0
+KC nochange 0
+KC nochange 1
+KU 4 oc=4 10 110 ~ ~
+K sync w
+K commit w
+> SELECT rowid,* FROM w
+KBI
+KF 0
+1|A|avocado
+2|B|banana
+110|C|cherry
+> DELETE FROM w WHERE rowid=2
+KBI -1:2u
+K begin w
+KF 1
+KU 1 oc=4 2
+K sync w
+K commit w
+> INSERT INTO w(rowid,k,v) VALUES(110,'d','dup')
+K begin w
+KU 4 oc=4 NULL 110 d dup
+K rollback w
+ERR 19 kv: duplicate rowid 110
+> INSERT OR REPLACE INTO w(rowid,k,v) VALUES(110,'d','date')
+K begin w
+KU 4 oc=5 NULL 110 d date
+K sync w
+K commit w
+> INSERT OR IGNORE INTO w(rowid,k,v) VALUES(110,'e','x')
+K begin w
+KU 4 oc=2 NULL 110 e x
+K sync w
+K commit w
+> INSERT OR FAIL INTO w(rowid,k,v) VALUES(111,'f','x'),(110,'e','x')
+K begin w
+KU 4 oc=3 NULL 111 f x
+KU 4 oc=3 NULL 110 e x
+K sync w
+K commit w
+ERR 19 kv: duplicate rowid 110
+> SELECT rowid,* FROM w
+KBI
+KF 0
+1|A|avocado
+110|d|date
+111|f|x
+> BEGIN; INSERT INTO w VALUES('f','fig'); SAVEPOINT s1; INSERT INTO w VALUES('g','grape'); ROLLBACK TO s1; RELEASE s1; COMMIT
+K begin w
+KU 4 oc=4 NULL NULL f fig
+K savepoint 0
+KU 4 oc=4 NULL NULL g grape
+K rollbackto 0
+K release 0
+K sync w
+K commit w
+> SELECT rowid,* FROM w
+KBI
+KF 0
+1|A|avocado
+110|d|date
+111|f|x
+112|f|fig
+> BEGIN; DELETE FROM w; ROLLBACK
+KBI
+K begin w
+K savepoint 0
+KF 0
+KU 1 oc=4 1
+KU 1 oc=4 110
+KU 1 oc=4 111
+KU 1 oc=4 112
+K release 0
+K rollback w
+> SELECT count(*) FROM w
+KBI
+KF 0
+4
+> SELECT k FROM w WHERE v MATCH 'an'
+KBI 1:64u
+KF 2
+> SELECT k, v MATCH 'a' FROM w
+KBI
+K find match 2
+KF 0
+A|1
+d|1
+f|0
+f|0
+> SELECT k FROM w WHERE instr(v,'ig')
+K find instr 2
+KBI 1:150u
+KF 4
+f
+> SELECT k, instr(v,'a') FROM w
+KBI
+K find instr 2
+KF 0
+A|100
+d|100
+f|0
+f|0
+> UPDATE w SET k='z' FROM (SELECT 1 AS one) AS o WHERE w.rowid=1
+KBI -1:2u
+K begin w
+KF 1
+KC nochange 1
+KU 4 oc=4 1 1 z ~
+K sync w
+K commit w
+> SELECT rowid,* FROM w
+KBI
+KF 0
+1|z|avocado
+110|d|date
+111|f|x
+112|f|fig
+> INSERT INTO w VALUES(1,2) ON CONFLICT DO NOTHING
+ERR 1 UPSERT not implemented for virtual table "w"
+> ALTER TABLE w RENAME TO w2
+K rename w -> w2
+> SELECT k FROM w2
+kv new w2
+KBI
+KF 0
+> CREATE TABLE w2_data(x); CREATE TABLE w2_other(x)
+> PRAGMA table_list
+main|w2_other|table|1|0|0
+main|w2_data|shadow|1|0|0
+main|w2|virtual|2|0|0
+main|sqlite_schema|table|5|0|0
+temp|sqlite_temp_schema|table|5|0|0
+> PRAGMA integrity_check
+K integrity main w2 0
+ok
+> CREATE VIRTUAL TABLE bad USING kv
+kv new bad
+K sync bad
+K commit bad
+> PRAGMA quick_check
+K integrity main bad 1
+kv: bad is bad
+K integrity main w2 1
+> ALTER TABLE w2 ADD COLUMN z
+ERR 1 virtual tables may not be altered
+> PRAGMA module_list
+kv
+> DROP TABLE w2
+> SELECT name FROM sqlite_master
+w2_data
+w2_other
+bad

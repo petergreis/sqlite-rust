@@ -1051,8 +1051,11 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
         }
         typ::FUNCTION_LIST => function_list(p),
         typ::MODULE_LIST => {
-            // (No modules until virtual tables, Phase 8.)
             p.n_mem = 1;
+            let names: Vec<Vec<u8>> = p.db.modules.iter().map(|(_, m)| m.name.clone()).collect();
+            for n in names {
+                multi_load(p, 1, vec![Ml::S(Some(n))], false);
+            }
         }
         typ::COMPILE_OPTIONS => {
             if zr.is_none() {
@@ -2032,7 +2035,46 @@ fn integrity_check(
                 p.release_temp_range(r2, i32::from(pk.n_key_col));
             }
         }
-        // (The xIntegrity pass over virtual tables comes with Phase 8.)
+        // The xIntegrity of each virtual table.
+        for t in &tabs {
+            if !t.is_virtual() {
+                continue;
+            }
+            if t.cols.is_empty() {
+                let z_mod = match &t.kind {
+                    super::schema::TableKind::Virtual { args } => {
+                        args.first().cloned().unwrap_or_default()
+                    }
+                    _ => Vec::new(),
+                };
+                if p.db.modules.find(&z_mod).is_none() {
+                    continue;
+                }
+            }
+            let tref = super::ast::TabRef::Schema {
+                i_db: i,
+                name: t.name.clone(),
+            };
+            super::select_prep::view_get_column_names(p, &tref);
+            let Some(vt) = p.db.dbs[i].schema.vtabs.find(&t.name).cloned() else {
+                continue;
+            };
+            if !vt.lock().is_ok_and(|x| x.has_integrity()) {
+                continue;
+            }
+            let v = p.vdbe();
+            v.add_op3(op::V_CHECK, i as i32, 3, i32::from(quick));
+            v.append_p4(P4::Table(std::sync::Arc::new(
+                crate::vdbe::program::SchemaObject {
+                    name: String::from_utf8_lossy(&t.name).into_owned(),
+                    has_rowid: t.has_rowid(),
+                    cols: Vec::new(),
+                },
+            )));
+            let a1 = p.vdbe().add_op1(op::IS_NULL, 3);
+            integrity_check_result_row(p);
+            p.vdbe().jump_here(a1);
+        }
     }
     let v = p.vdbe();
     let a = v.current_addr();

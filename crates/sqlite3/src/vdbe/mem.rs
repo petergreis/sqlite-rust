@@ -387,6 +387,12 @@ impl Mem {
         false
     }
 
+    /// `sqlite3_value_nochange`: an argument of a virtual table's
+    /// `xUpdate` for a column the UPDATE does not change.
+    pub fn nochange(&self) -> bool {
+        self.flags & (flags::NULL | flags::ZERO) == (flags::NULL | flags::ZERO)
+    }
+
     /// `sqlite3_value_type`
     pub fn value_type(&self) -> i32 {
         // aType[] in vdbeapi.c, indexed by flags & MEM_AffMask.

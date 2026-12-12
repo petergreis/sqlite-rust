@@ -582,6 +582,47 @@ pub fn savepoint(db: &mut Connection, op_: i32, i_savepoint: i32) -> VtabResult<
     Ok(())
 }
 
+/// `sqlite3VtabOverloadFunction`: the function `def` of `n_arg`
+/// arguments, or the one the virtual table of the column `arg` puts in
+/// its place.
+pub fn overload_function(
+    db: &Connection,
+    def: Arc<crate::vdbe::program::FuncDef>,
+    n_arg: i32,
+    arg: &super::ast::Expr,
+) -> Arc<crate::vdbe::program::FuncDef> {
+    if arg.op != super::tk::COLUMN {
+        return def;
+    }
+    let super::ast::ExprY::Tab(tref) = &arg.y else {
+        return def;
+    };
+    let vt = super::exprinfo::with_tab(db, tref, |t| {
+        if t.is_virtual() {
+            get_vtable(db, t)
+        } else {
+            None
+        }
+    })
+    .flatten();
+    let Some(vt) = vt else {
+        return def;
+    };
+    let found = vt
+        .lock()
+        .ok()
+        .and_then(|v| v.find_function(n_arg, def.name.as_bytes()));
+    match found {
+        Some((rc, imp)) if rc != 0 => {
+            let mut d = (*def).clone();
+            d.imp = imp;
+            d.func_flags |= 0x0010; // SQLITE_FUNC_EPHEM
+            Arc::new(d)
+        }
+        _ => def,
+    }
+}
+
 /// `sqlite3VtabMakeWritable`: the statement writes virtual table `vt`
 /// (an `OP_VBegin` for it goes at the start of the program).
 pub fn make_writable(p: &mut Parse, vt: &Arc<VTable>) {

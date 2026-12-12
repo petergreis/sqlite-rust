@@ -1554,13 +1554,21 @@ Steps:
 | `vdbe.c` (`OP_VBegin` ... `OP_VUpdate`, `OP_Rowid` on a virtual-table cursor) | `vdbe/vtab.rs`, `vdbe/exec.rs` | ✅ | The cursors are `CurKind::Vtab`, kept in `Vdbe::vcursors`.  `OP_VInitIn` is not coded (see below). |
 | `insert.c`, `update.c` (`updateVirtualTable`), `delete.c`, `build.c` (DROP TABLE) | | ✅ | INSERT, UPDATE (one-pass or through an ephemeral table, and UPDATE FROM) and DELETE through `xUpdate`; DROP of a virtual table; "UPSERT not implemented for virtual table"; `vtabIsReadOnly` with the "unsafe use of virtual table" check. |
 
+Also: `sqlite3VtabOverloadFunction` (a table's `xFindFunction` replaces a
+function whose first argument, or second for an infix operator, is one of
+its columns), `xRename` (`OP_VRename` from ALTER TABLE RENAME), `xIntegrity`
+(`OP_VCheck` from `PRAGMA integrity_check`, with `VTab::has_integrity` for
+C's NULL test), `PRAGMA module_list`, `sqlite3_vtab_nochange`
+(`FuncContext::vtab_nochange`, `Mem::nochange`).
+
 Not yet: `sqlite3_vtab_in` handing `xFilter` the whole list of an IN
-(`OP_VInitIn`, `sqlite3_vtab_in_first`/`_next`: `IndexInfo::in_` reports
+(`OP_VInitIn`, `sqlite3_vtab_in_first`/`_next`): `IndexInfo::in_` reports
 an IN but ignores the request, so the values come one by one, as when a
-table does not ask); `sqlite3_vtab_nochange` is there
-(`FuncContext::vtab_nochange`); `xFindFunction` overloading in the code
-generator; `xRename`, `xIntegrity` callers.  Tested by
-`tests/api_vtab.rs` against `tools/golden/api_vtab.c`.
+table does not ask.  An `xSync` error's message is not kept (its code is).
+Tested by `tests/api_vtab.rs` against `tools/golden/api_vtab.c`: a fixed
+table, an eponymous table-valued function, and a writable table that logs
+its transactions, savepoints, conflicts, overloaded functions, rename and
+integrity check.
 
 #### 8b and later
 

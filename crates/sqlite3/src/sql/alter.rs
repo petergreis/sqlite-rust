@@ -147,10 +147,17 @@ pub fn rename_table(p: &mut Parse, src: &SrcList, name: &Token) {
     if alter_auth(p, &z_db, &tab.name, None) {
         return;
     }
-    // (Virtual tables, and their xRename, come with Phase 8.)
+    let mut vtab = None;
     if tab.is_virtual() {
-        p.not_yet("ALTER TABLE of a virtual table");
-        return;
+        let tref = super::ast::TabRef::Schema {
+            i_db,
+            name: tab.name.clone(),
+        };
+        if super::select_prep::view_get_column_names(p, &tref) {
+            return;
+        }
+        vtab =
+            super::vtab::get_vtable(p.db, &tab).filter(|v| v.lock().is_ok_and(|x| x.renamable()));
     }
     p.vdbe();
     p.may_abort();
@@ -204,6 +211,13 @@ pub fn rename_table(p: &mut Parse, src: &SrcList, name: &Token) {
                 Arg::from(&z_name[..]),
             ],
         );
+    }
+    if let Some(vt) = vtab {
+        p.n_mem += 1;
+        let i = p.n_mem;
+        p.vdbe().load_string(i, &String::from_utf8_lossy(&z_name));
+        p.vdbe()
+            .add_op4(op::V_RENAME, i, 0, 0, crate::vdbe::program::P4::Vtab(vt));
     }
     rename_reload_schema(p, i_db, INITFLAG_ALTER_RENAME);
     rename_test_schema(p, &z_db, i_db == 1, "after rename", false);
