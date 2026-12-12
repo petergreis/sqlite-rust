@@ -166,6 +166,66 @@ fn hooks_as_c() {
     d2.close();
     let _ = std::fs::remove_file(&path);
 
+    // The WAL hook and checkpoints.
+    let path = std::env::temp_dir().join(format!("hooks-wal-{}.db", std::process::id()));
+    let p = path.to_str().unwrap().to_string();
+    for sfx in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{p}{sfx}"));
+    }
+    let mut db = Connection::open_default(&p).unwrap();
+    run(
+        &mut db,
+        o,
+        "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint",
+    );
+    run(&mut db, o, "CREATE TABLE t(x); INSERT INTO t VALUES(1)");
+    let (rc, a, b) = db.wal_checkpoint_v2(None, sqlite3::hooks::CHECKPOINT_PASSIVE);
+    push(o, format!("ck {} {a} {b}", rc.0));
+    run(&mut db, o, "PRAGMA wal_autocheckpoint=3");
+    for v in 2..=4 {
+        run(&mut db, o, &format!("INSERT INTO t VALUES({v})"));
+    }
+    run(&mut db, o, "PRAGMA wal_checkpoint");
+    let wal_ret = Arc::new(AtomicI32::new(0));
+    let (o2, w) = (out.clone(), wal_ret.clone());
+    db.wal_hook(Some(Box::new(move |_db, d: &str, n| {
+        push(&o2, format!("W {d} {n}"));
+        sqlite3::error::ErrorCode(w.load(Ordering::SeqCst))
+    })));
+    run(&mut db, o, "PRAGMA wal_autocheckpoint");
+    run(
+        &mut db,
+        o,
+        "INSERT INTO t VALUES(5); BEGIN; INSERT INTO t VALUES(6); \
+         INSERT INTO t VALUES(7); COMMIT",
+    );
+    wal_ret.store(10, Ordering::SeqCst);
+    run(&mut db, o, "INSERT INTO t VALUES(8)");
+    wal_ret.store(0, Ordering::SeqCst);
+    run(&mut db, o, "SELECT count(*) FROM t");
+    let (rc, a, b) = db.wal_checkpoint_v2(Some("nosuch"), sqlite3::hooks::CHECKPOINT_PASSIVE);
+    push(
+        o,
+        format!(
+            "ck {} {a} {b} {}",
+            rc.0,
+            String::from_utf8_lossy(&db.errmsg())
+        ),
+    );
+    let (rc, a, b) = db.wal_checkpoint_v2(Some("main"), sqlite3::hooks::CHECKPOINT_TRUNCATE);
+    push(o, format!("ck {} {a} {b}", rc.0));
+    push(
+        o,
+        format!("ck {}", db.wal_checkpoint_v2(Some("main"), 7).0 .0),
+    );
+    db.wal_autocheckpoint(0);
+    run(&mut db, o, "PRAGMA wal_autocheckpoint");
+    run(&mut db, o, "INSERT INTO t VALUES(9)");
+    db.close();
+    for sfx in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{p}{sfx}"));
+    }
+
     let got = out.lock().unwrap().join("\n") + "\n";
     let want = std::fs::read_to_string(concat!(
         env!("CARGO_MANIFEST_DIR"),

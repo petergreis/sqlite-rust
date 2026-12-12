@@ -570,6 +570,9 @@ impl Vdbe {
                         mem[p2 as usize].set_int(v);
                     }
                     op::RESULT_ROW => {
+                        if db.m_trace & super::trace::TRACE_ROW != 0 {
+                            db.trace_row(self);
+                        }
                         check_progress!('run);
                         self.cache_ctr = (self.cache_ctr.wrapping_add(2)) | 1;
                         self.result_row = Some((p1 as usize, p2 as usize));
@@ -974,8 +977,18 @@ impl Vdbe {
                         }
                     }
                     op::INIT | op::TRACE => {
-                        // (Statement tracing comes with the connection's trace
-                        // hooks in Phase 7.)
+                        use super::trace::{TRACE_LEGACY, TRACE_STMT};
+                        if db.m_trace & (TRACE_STMT | TRACE_LEGACY) != 0
+                            && self.min_write_file_format != 254
+                        {
+                            let z = match &self.ops[pc].p4 {
+                                P4::Str(z) => Some(z.clone()),
+                                _ => self.sql.clone(),
+                            };
+                            if let Some(z) = z {
+                                db.trace_stmt(self, &z);
+                            }
+                        }
                         if p1 >= ONCE_RESET_THRESHOLD {
                             if opcode == op::TRACE {
                                 pc = next;
@@ -2760,35 +2773,16 @@ impl Vdbe {
                     }
                     op::CHECKPOINT => {
                         // sqlite3Checkpoint: database P1, or all (SQLITE_MAX_DB).
-                        let mut res = [0i64, -1, -1];
-                        let mut rc = Ok(());
-                        let mut busy = false;
-                        let mut first = true;
-                        for i in 0..db.dbs.len() {
-                            if i as i32 != p1 && p1 != 12 {
-                                continue;
-                            }
-                            db.sync_btree_config(i);
-                            if let Some(bt) = db.dbs[i].bt.as_mut() {
-                                let (r, n_log, n_ckpt) = bt.checkpoint(p2);
-                                if first {
-                                    res[1] = i64::from(n_log);
-                                    res[2] = i64::from(n_ckpt);
-                                }
-                                match r {
-                                    Err(ErrorCode::BUSY) => busy = true,
-                                    Err(e) => {
-                                        rc = Err(e);
-                                        break;
-                                    }
-                                    Ok(()) => {}
-                                }
-                            }
-                            first = false;
-                        }
-                        tri!('run, rc);
-                        if busy {
-                            res[0] = 1;
+                        let i_db = if p1 == 12 {
+                            crate::hooks::MAX_DB
+                        } else {
+                            p1 as usize
+                        };
+                        let (r, n_log, n_ckpt) = db.checkpoint(i_db, p2);
+                        let mut res = [0i64, i64::from(n_log), i64::from(n_ckpt)];
+                        match r {
+                            Err(ErrorCode::BUSY) => res[0] = 1,
+                            r => tri!('run, r),
                         }
                         for (k, v) in res.iter().enumerate() {
                             self.mem[p3 as usize + k].set_int(*v);
@@ -2876,7 +2870,11 @@ impl Vdbe {
                         }
                     }
                     op::LOAD_ANALYSIS => {
-                        crate::sql::prepare::load_analysis(db, p1 as usize);
+                        if let Err((rc, msg)) = crate::sql::prepare::load_analysis(db, p1 as usize)
+                        {
+                            self.set_error(msg);
+                            break 'run Abort::Error(rc);
+                        }
                     }
                     op::SQL_EXEC => {
                         let sql = match &self.ops[pc].p4 {
@@ -2884,12 +2882,17 @@ impl Vdbe {
                             _ => Vec::new(),
                         };
                         let saved_limit = db.n_analysis_limit;
+                        let saved_trace = db.m_trace;
+                        if p1 & 0x0001 != 0 {
+                            db.m_trace = 0;
+                        }
                         if p1 & 0x0002 != 0 {
                             db.n_analysis_limit = p2;
                         }
                         db.n_sql_exec += 1;
                         let r = db.exec(&sql, None);
                         db.n_sql_exec -= 1;
+                        db.m_trace = saved_trace;
                         db.n_analysis_limit = saved_limit;
                         if let Err((rc, msg)) = r {
                             self.set_error(msg);

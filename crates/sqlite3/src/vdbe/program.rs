@@ -401,6 +401,9 @@ pub struct Vdbe {
     pub error_action: u8,
     /// `minWriteFileFormat`
     pub min_write_file_format: u8,
+    /// `startTime`: when the run began (milliseconds, Julian), while a
+    /// profile callback is set.
+    pub start_time: i64,
     /// `cacheCtr`: changes whenever cursors may have moved.
     pub cache_ctr: u32,
     /// `iStatement`: the statement-transaction level, 0 for none.
@@ -515,6 +518,7 @@ impl Vdbe {
             n_change: 0,
             error_action: 0,
             min_write_file_format: 255,
+            start_time: 0,
             cache_ctr: 1,
             i_statement: 0,
             n_fk_constraint: 0,

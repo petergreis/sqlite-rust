@@ -387,6 +387,15 @@ pub struct Connection {
     pub progress_cb: Option<crate::hooks::Hook<crate::hooks::ProgressFn>>,
     /// `nProgressOps`
     pub n_progress_ops: u32,
+    /// `xWalCallback`, unless it is the automatic checkpoint
+    /// ([`Connection::wal_autocheckpoint`]).
+    pub wal_cb: Option<crate::hooks::Hook<crate::hooks::WalFn>>,
+    /// `mTrace`: the `SQLITE_TRACE_*` events traced.
+    pub m_trace: u32,
+    /// `trace`: the trace callback.
+    pub trace_cb: Option<crate::vdbe::trace::TraceCb>,
+    /// `xProfile`
+    pub profile_cb: Option<crate::hooks::Hook<crate::vdbe::trace::ProfileFn>>,
     /// `openFlags`: the `SQLITE_OPEN_*` flags the connection was opened
     /// with (ATTACH opens its databases with them).
     pub open_flags: u32,
@@ -501,6 +510,10 @@ impl Connection {
             update_cb: None,
             progress_cb: None,
             n_progress_ops: 0,
+            wal_cb: None,
+            m_trace: 0,
+            trace_cb: None,
+            profile_cb: None,
             open_flags: 0x06,
         };
         crate::sql::callback::register_builtin_collations(&mut db);

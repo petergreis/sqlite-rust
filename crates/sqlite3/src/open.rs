@@ -251,6 +251,7 @@ impl Connection {
 
     /// `sqlite3_close`: roll back what is open and close the databases.
     pub fn close(mut self) -> ErrorCode {
+        self.trace_close();
         self.rollback_all(ErrorCode::OK);
         for d in &mut self.dbs {
             if let Some(bt) = d.bt.take() {

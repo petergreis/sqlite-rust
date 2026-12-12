@@ -357,9 +357,8 @@ opcodes and transactions; 3c in three parts: 3c-1 the sorter and RowSets,
 3c-2 triggers and foreign keys, 3c-3 functions and aggregates), (4) blob
 handles and the statement API (4a the statement API, 4b blob handles).
 All four are done.  What remains of the VDBE needs later phases: the
-opcodes that need the schema, pragmas or virtual tables (Phases 6 to 8),
-`vdbetrace.c` (`sqlite3_expanded_sql`, with the trace hooks of Phase 7)
-and `vdbevtab.c` (the `bytecode` and `tables_used` virtual tables,
+opcodes that need the schema, pragmas or virtual tables (Phases 6 to 8;
+`vdbetrace.c` came with the trace hooks in Phase 7) and `vdbevtab.c` (the `bytecode` and `tables_used` virtual tables,
 Phase 8).
 
 | C source | Rust | Status | Notes |
@@ -373,7 +372,8 @@ Phase 8).
 | `vdbeapi.c`: prepared statements; `sqlite3Reprepare` (`prepare.c`); the error state of `main.c` | `vdbe/api.rs`, `connection.rs` | ✅ | Step 4a: `Statement` (`sqlite3_stmt`) with `step` (the automatic re-prepare loop, `SQLITE_MAX_SCHEMA_RETRY`, legacy versus `_v2` error codes), `reset`, `finalize`, the bind family (expiry through `expmask`/`smimask`, the length limit, UTF-16 with byte-order marks, pointers, zero-blobs), `clear_bindings`, `transfer_bindings`, parameter names and numbers, the column family with C's in-place conversions, column names (with the `EXPLAIN` names and `SQLITE_ENABLE_COLUMN_METADATA`'s database, table and origin names), `sqlite3_stmt_explain`, `sqlite3_stmt_status`, `busy`, `readonly`, `isexplain`, `expired`, `sql`, and `EXPLAIN` rows (`sqlite3VdbeList`).  The `sqlite3_value_*` accessors are methods on `Mem`.  The connection keeps `errCode`, `pErr`, `errMask` and `errByteOffset` with `sqlite3Error`, `ErrorWithMsg`, `ErrorClear`, `ApiExit`, `errcode`, `extended_errcode`, `errmsg`, `errmsg16`, `extended_result_codes`, `error_offset`; `sqlite3ExpirePreparedStatements`, `sqlite3ResetOneSchema` and `sqlite3ResetAllSchemasOfConnection` (forgetting a schema moves its generation on; the schema objects come with Phase 6).  The compiler is reached through a `Preparer` hook on the connection until Phase 6 installs it. |
 | `vdbesort.c` | `vdbe/sort.rs` | ✅ | The single-threaded external merge sort: records kept in memory up to C's threshold (the main database's cache size, at least `szPma` pages, with C's per-record accounting), sorted with C's bottom-up merge sort and spilled to a temporary file as PMAs; at rewind an in-memory sort or a merge through a tree of merge engines of at most 16 inputs, built as `vdbeSorterMergeTreeBuild` builds it; `sqlite3VdbeSorterCompare`. |
 | `vdbeblob.c` | `vdbe/blob.rs` | ✅ | Step 4b: `Blob` (`sqlite3_blob`): `open` builds and runs C's six-instruction program (transaction, table lock, cursor, seek, a read of one column past the end to parse the header, result row) and borrows its cursor; `read`, `write` (through `sqlite3BtreePayloadChecked` and `sqlite3BtreePutData`), `reopen` (backing the program up to its seek), `bytes`, `close`; the schema-change retry; invalidation by changes to the row (`SQLITE_ABORT`).  Finding the table and column by name and refusing views, virtual tables, tables without rowid or with generated columns and unwritable columns need the schema: until Phase 6 the caller passes what that finds (`BlobTable`). |
-| `vdbetrace.c`, `vdbevtab.c` | | ⬜ | With the trace hooks (Phase 7) and virtual tables (Phase 8). |
+| `vdbetrace.c` | `vdbe/trace.rs` | ✅ | `sqlite3VdbeExpandSql` (`Statement::expanded_sql`, the legacy trace hook), with `sqlite3_trace_v2`, `sqlite3_trace` and `sqlite3_profile` (Phase 7). |
+| `vdbevtab.c` | | ⬜ | With virtual tables (Phase 8). |
 
 Checks for step 1:
 
@@ -1393,6 +1393,24 @@ Steps:
    callbacks are closures without access to the connection; setting one
    returns the one it replaces.  `tests/api_hooks.rs` gives the same
    output as `tools/golden/api_hooks.c` run against the C library.
+   Since then the WAL hook (`doWalCallbacks` after each statement that
+   commits; until now a WAL database was never checkpointed
+   automatically): `wal_hook`, `wal_autocheckpoint` (C's default hook,
+   `PRAGMA wal_autocheckpoint`), `wal_checkpoint`/`wal_checkpoint_v2`
+   and `sqlite3Checkpoint` shared with `OP_Checkpoint`.  A WAL hook gets
+   the connection, so it may checkpoint.  And tracing (`vdbe/trace.rs`):
+   `trace_v2` with its four events (statements and triggers at `OP_Init`
+   and `OP_Trace`, written `-- ...` when nested, but not after a
+   statement was prepared again; rows; the running time, from the VFS's
+   clock as in C; closing), the deprecated `trace` and `profile`,
+   `Statement::expanded_sql`, and the trace switched off in VACUUM and in
+   `OP_SqlExec` with P1 bit 1.  Two bugs found on the way: prepared
+   statements did not keep their parameters' names
+   (`sqlite3_bind_parameter_name` and `_index` found none), and
+   `sqlite_stat1` was read by a hand-coded program rather than with
+   `sqlite3_exec` as `sqlite3AnalysisLoad` does, so `OP_LoadAnalysis`
+   neither traced it nor reported its errors.  `tests/api_trace.rs`
+   matches `tools/golden/api_trace.c`.
    The last pragmas: `database_list`, `table_list` (with C's way of
    filling in view column counts, which stops at the first view that
    cannot be), `collation_list`, `function_list` (C's registry order is

@@ -9,6 +9,7 @@ static void upd(void*p,int op,const char*d,const char*t,sqlite3_int64 r){printf(
 static int ncommit=0,veto=0;static int com(void*p){ncommit++;printf("C\n");return veto;}
 static void rb(void*p){printf("R\n");}
 static int nprog=0,stopat=0;static int prog(void*p){nprog++;return stopat && nprog>=stopat;}
+static int walret=0;static int walh(void*p,sqlite3*db,const char*d,int n){printf("W %s %d\n",d,n);return walret;}
 static int busy(void*p,int n){printf("B %d\n",n);return n<3;}
 int main(){sqlite3*db;sqlite3_open(":memory:",&db);
 sqlite3_update_hook(db,upd,0);sqlite3_commit_hook(db,com,0);sqlite3_rollback_hook(db,rb,0);
@@ -39,4 +40,18 @@ run(d1,"CREATE TABLE t(x); BEGIN IMMEDIATE; INSERT INTO t VALUES(1)");
 sqlite3_busy_handler(d2,busy,0);run(d2,"INSERT INTO t VALUES(2)");run(d2,"SELECT count(*) FROM t");
 sqlite3_busy_timeout(d2,30);run(d2,"INSERT INTO t VALUES(2)");run(d2,"PRAGMA busy_timeout");
 run(d1,"COMMIT");run(d2,"INSERT INTO t VALUES(2); SELECT count(*) FROM t");
+sqlite3_close(d1);sqlite3_close(d2);
+remove("/tmp/hk/w.db");remove("/tmp/hk/w.db-wal");remove("/tmp/hk/w.db-shm");sqlite3_open("/tmp/hk/w.db",&db);
+run(db,"PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint");
+run(db,"CREATE TABLE t(x); INSERT INTO t VALUES(1)");
+{int a=0,b=0;int rc=sqlite3_wal_checkpoint_v2(db,0,SQLITE_CHECKPOINT_PASSIVE,&a,&b);printf("ck %d %d %d\n",rc,a,b);}
+run(db,"PRAGMA wal_autocheckpoint=3");
+run(db,"INSERT INTO t VALUES(2)");run(db,"INSERT INTO t VALUES(3)");run(db,"INSERT INTO t VALUES(4)");run(db,"PRAGMA wal_checkpoint");
+sqlite3_wal_hook(db,walh,0);run(db,"PRAGMA wal_autocheckpoint");
+run(db,"INSERT INTO t VALUES(5); BEGIN; INSERT INTO t VALUES(6); INSERT INTO t VALUES(7); COMMIT");
+walret=SQLITE_IOERR;run(db,"INSERT INTO t VALUES(8)");walret=0;run(db,"SELECT count(*) FROM t");
+{int a=0,b=0;int rc=sqlite3_wal_checkpoint_v2(db,"nosuch",SQLITE_CHECKPOINT_PASSIVE,&a,&b);printf("ck %d %d %d %s\n",rc,a,b,sqlite3_errmsg(db));}
+{int a=0,b=0;int rc=sqlite3_wal_checkpoint_v2(db,"main",SQLITE_CHECKPOINT_TRUNCATE,&a,&b);printf("ck %d %d %d\n",rc,a,b);}
+{int rc=sqlite3_wal_checkpoint_v2(db,"main",7,0,0);printf("ck %d\n",rc);}
+sqlite3_wal_autocheckpoint(db,0);run(db,"PRAGMA wal_autocheckpoint");run(db,"INSERT INTO t VALUES(9)");
 return 0;}

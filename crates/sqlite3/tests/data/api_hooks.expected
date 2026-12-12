@@ -55,3 +55,18 @@ ERR 5 database is locked
 ERR 5 database is locked
 30
 2
+wal
+1000
+ck 0 3 3
+3
+0|3|3
+0
+W main 1
+W main 2
+W main 3
+ERR 10 disk I/O error
+8
+ck 1 -1 -1 unknown database: nosuch
+ck 0 0 0
+ck 21
+0

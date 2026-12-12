@@ -14,6 +14,7 @@
 use std::sync::{Arc, Mutex};
 
 use crate::connection::Connection;
+use crate::error::ErrorCode;
 use crate::os::Vfs;
 
 /// `SQLITE_DELETE`, the update hook's code for a deleted row.
@@ -36,6 +37,19 @@ pub type RollbackFn = dyn FnMut() + Send;
 pub type UpdateFn = dyn FnMut(i32, &str, &str, i64) + Send;
 /// `sqlite3_progress_handler`'s callback: `true` interrupts the statement.
 pub type ProgressFn = dyn FnMut() -> bool + Send;
+/// `sqlite3_wal_hook`'s callback: called after a transaction commits in
+/// WAL mode with the connection, the database's name and the frames in
+/// its log; an error code other than `SQLITE_OK` fails the statement.
+pub type WalFn = dyn FnMut(&mut Connection, &str, i32) -> ErrorCode + Send;
+
+/// `SQLITE_CHECKPOINT_NOOP`
+pub const CHECKPOINT_NOOP: i32 = -1;
+/// `SQLITE_CHECKPOINT_PASSIVE`
+pub const CHECKPOINT_PASSIVE: i32 = 0;
+/// `SQLITE_CHECKPOINT_TRUNCATE`
+pub const CHECKPOINT_TRUNCATE: i32 = 3;
+/// `SQLITE_MAX_DB`: "every database" to [`Connection::checkpoint`].
+pub const MAX_DB: usize = 12;
 
 /// A callback held by the connection.
 pub struct Hook<T: ?Sized>(pub Box<T>);
@@ -228,5 +242,115 @@ impl Connection {
             let z_db = self.dbs.get(i_db).map_or("", |d| d.name.as_str());
             (h.0)(op, z_db, table, rowid);
         }
+    }
+
+    /// `sqlite3_wal_hook`: call `f` after each commit in WAL mode; returns
+    /// the hook it replaces.  Replaces the automatic checkpoint too.
+    pub fn wal_hook(&mut self, f: Option<Box<WalFn>>) -> Option<Box<WalFn>> {
+        self.wal_autocheckpoint = 0;
+        std::mem::replace(&mut self.wal_cb, f.map(Hook)).map(|h| h.0)
+    }
+
+    /// `sqlite3_wal_autocheckpoint`: checkpoint a database once its log
+    /// has `n_frame` frames after a commit (`sqlite3WalDefaultHook`); 0 or
+    /// less turns that off.
+    pub fn wal_autocheckpoint(&mut self, n_frame: i32) {
+        self.wal_cb = None;
+        self.wal_autocheckpoint = n_frame.max(0);
+    }
+
+    /// `doWalCallbacks`: after a statement commits, the WAL hook for each
+    /// database whose log grew.
+    pub(crate) fn do_wal_callbacks(&mut self) -> ErrorCode {
+        let mut rc = ErrorCode::OK;
+        for i in 0..self.dbs.len() {
+            let n = match self.dbs[i].bt.as_mut() {
+                Some(bt) => bt.pager_mut().wal_callback(),
+                None => continue,
+            };
+            if n <= 0 || rc != ErrorCode::OK {
+                continue;
+            }
+            let name = self.dbs[i].name.clone();
+            if let Some(mut h) = self.wal_cb.take() {
+                rc = (h.0)(self, &name, n);
+                // (Unless the hook set another one meanwhile.)
+                if self.wal_cb.is_none() && self.wal_autocheckpoint == 0 {
+                    self.wal_cb = Some(h);
+                }
+            } else if self.wal_autocheckpoint > 0 && n >= self.wal_autocheckpoint {
+                // sqlite3WalDefaultHook
+                let _ = self.wal_checkpoint_v2(Some(&name), CHECKPOINT_PASSIVE);
+            }
+        }
+        rc
+    }
+
+    /// `sqlite3Checkpoint`: checkpoint database `i_db`, or every one
+    /// ([`MAX_DB`]).  Returns the outcome (`SQLITE_BUSY` if one could not
+    /// finish), and the frames in the first one's log and checkpointed.
+    pub fn checkpoint(&mut self, i_db: usize, mode: i32) -> (Result<(), ErrorCode>, i32, i32) {
+        let (mut n_log, mut n_ckpt) = (-1, -1);
+        let mut busy = false;
+        let mut first = true;
+        for i in 0..self.dbs.len() {
+            if i != i_db && i_db != MAX_DB {
+                continue;
+            }
+            self.sync_btree_config(i);
+            if let Some(bt) = self.dbs[i].bt.as_mut() {
+                let (r, l, c) = bt.checkpoint(mode);
+                if first {
+                    n_log = l;
+                    n_ckpt = c;
+                }
+                match r {
+                    Err(ErrorCode::BUSY) => busy = true,
+                    Err(e) => return (Err(e), n_log, n_ckpt),
+                    Ok(()) => {}
+                }
+            }
+            first = false;
+        }
+        let r = if busy { Err(ErrorCode::BUSY) } else { Ok(()) };
+        (r, n_log, n_ckpt)
+    }
+
+    /// `sqlite3_wal_checkpoint_v2`: checkpoint database `z_db` (every
+    /// database if `None` or empty) in `mode` (`SQLITE_CHECKPOINT_*`).
+    /// Returns the result code, the frames in the log and the frames
+    /// checkpointed (-1 when unknown).
+    pub fn wal_checkpoint_v2(&mut self, z_db: Option<&str>, mode: i32) -> (ErrorCode, i32, i32) {
+        if !(CHECKPOINT_NOOP..=CHECKPOINT_TRUNCATE).contains(&mode) {
+            return (ErrorCode::MISUSE, -1, -1);
+        }
+        let i_db = match z_db.filter(|z| !z.is_empty()) {
+            Some(z) => crate::sql::build::find_db_name(self, z.as_bytes()),
+            None => Some(MAX_DB),
+        };
+        let (rc, n_log, n_ckpt) = match i_db {
+            None => {
+                let z = z_db.unwrap_or_default();
+                self.error_with_msg(ErrorCode::ERROR, format!("unknown database: {z}"));
+                (ErrorCode::ERROR, -1, -1)
+            }
+            Some(i) => {
+                self.reset_busy_count();
+                let (r, l, c) = self.checkpoint(i, mode);
+                let rc = r.err().unwrap_or(ErrorCode::OK);
+                self.error(rc);
+                (rc, l, c)
+            }
+        };
+        let rc = self.api_exit(rc);
+        if self.n_vdbe_active == 0 {
+            self.interrupt.clear();
+        }
+        (rc, n_log, n_ckpt)
+    }
+
+    /// `sqlite3_wal_checkpoint`: a passive checkpoint of `z_db`.
+    pub fn wal_checkpoint(&mut self, z_db: Option<&str>) -> ErrorCode {
+        self.wal_checkpoint_v2(z_db, CHECKPOINT_PASSIVE).0
     }
 }

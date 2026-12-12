@@ -154,6 +154,17 @@ fn var_bit(i: i32) -> u32 {
     }
 }
 
+/// `checkProfileCallback`: report a finished run's time to the profile
+/// callbacks (`invokeProfileCallback`).
+fn check_profile(v: &mut Vdbe, db: &mut Connection) {
+    if v.start_time > 0 {
+        let now = db.vfs.current_time_i64().unwrap_or(v.start_time);
+        let nanos = (now - v.start_time) * 1_000_000;
+        db.trace_profile(v, nanos);
+        v.start_time = 0;
+    }
+}
+
 /// `sqlite3VdbeTransferError`: copy the statement's error to the
 /// connection; returns the statement's code.
 pub fn transfer_error(v: &Vdbe, db: &mut Connection) -> ErrorCode {
@@ -231,6 +242,7 @@ impl Statement {
     /// `sqlite3_finalize`: finish and free the statement.  Returns the
     /// result of its last run.
     pub fn finalize(mut self, db: &mut Connection) -> ErrorCode {
+        check_profile(&mut self.v, db);
         let rc = vdbe_reset(&mut self.v, db);
         drop(self);
         db.api_exit(rc)
@@ -239,6 +251,7 @@ impl Statement {
     /// `sqlite3_reset`: back to the start, keeping the bindings.  Returns
     /// the result of the last run.
     pub fn reset(&mut self, db: &mut Connection) -> ErrorCode {
+        check_profile(&mut self.v, db);
         let rc = vdbe_reset(&mut self.v, db);
         self.v.rewind();
         db.api_exit(rc)
@@ -299,6 +312,12 @@ impl Statement {
             if db.n_vdbe_active == 0 {
                 db.interrupt.clear();
             }
+            if db.m_trace & (super::trace::TRACE_PROFILE | super::trace::TRACE_XPROFILE) != 0
+                && db.init.busy == 0
+                && self.v.sql.is_some()
+            {
+                self.v.start_time = db.vfs.current_time_i64().unwrap_or(0);
+            }
             db.n_vdbe_active += 1;
             if !self.v.read_only {
                 db.n_vdbe_write += 1;
@@ -321,10 +340,13 @@ impl Statement {
             db.err_code = ErrorCode::ROW;
             return ErrorCode::ROW;
         }
+        check_profile(&mut self.v, db);
         self.v.result_row = None;
         if rc == ErrorCode::DONE && db.auto_commit {
-            // doWalCallbacks: no WAL hooks yet.
-            self.v.rc = ErrorCode::OK;
+            self.v.rc = db.do_wal_callbacks();
+            if self.v.rc != ErrorCode::OK {
+                rc = ErrorCode::ERROR;
+            }
         } else if rc != ErrorCode::DONE && self.v.prep_flags & prep::SAVESQL != 0 {
             rc = transfer_error(&self.v, db);
         }
@@ -884,6 +906,12 @@ impl Statement {
     }
 
     // ---- About the statement ----
+
+    /// `sqlite3_expanded_sql`: the statement's SQL with each parameter
+    /// replaced by its bound value.
+    pub fn expanded_sql(&self, db: &Connection) -> Option<Vec<u8>> {
+        super::trace::TraceStmt::new(&self.v, db).expanded_sql()
+    }
 
     /// `sqlite3_sql`: the SQL text the statement was prepared from.
     pub fn sql(&self) -> Option<&[u8]> {

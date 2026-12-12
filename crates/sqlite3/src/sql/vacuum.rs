@@ -121,6 +121,8 @@ pub fn run_vacuum(
     let saved_m_db_flags = db.m_db_flags;
     let saved_n_change = db.n_change;
     let saved_n_total_change = db.n_total_change;
+    let saved_m_trace = db.m_trace;
+    db.m_trace = 0;
     db.flags |= flags::WRITE_SCHEMA
         | flags::IGNORE_CHECKS
         | flags::COMMENTS
@@ -153,6 +155,7 @@ pub fn run_vacuum(
     db.flags = saved_flags;
     db.n_change = saved_n_change;
     db.n_total_change = saved_n_total_change;
+    db.m_trace = saved_m_trace;
     if let Some(bt) = db.dbs[i_db].bt.as_mut() {
         let _ = bt.set_page_size(-1, 0, true);
     }

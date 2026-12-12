@@ -277,43 +277,41 @@ fn exec_table_scan(
     }
 }
 
-/// The rows of `sqlite_stat1` in database `i_db`, as `SELECT tbl,idx,stat
-/// FROM sqlite_stat1` gives them (none if that cannot be compiled).
-fn read_stat1(db: &mut Connection, i_db: usize) -> Vec<[Option<Vec<u8>>; 3]> {
-    let z_db = db.dbs[i_db].name.clone().into_bytes();
-    let Some(t) = super::build::find_table(db, b"sqlite_stat1", Some(&z_db)) else {
-        return Vec::new();
-    };
-    if !t.has_rowid() {
-        // (C reads a WITHOUT ROWID sqlite_stat1 through its PRIMARY KEY
-        // index; nothing makes one but SQL written for the purpose.  The
-        // index scan comes with the code generator.)
-        return Vec::new();
-    }
-    let mut cols = [0i32; 3];
-    for (k, name) in [&b"tbl"[..], b"idx", b"stat"].iter().enumerate() {
-        match t.column_index(name) {
-            Some(j) if t.cols[j].col_flags & super::schema::colflag::VIRTUAL == 0 => {
-                cols[k] = i32::from(t.column_to_storage(j as i16));
-            }
-            // "no such column", or a virtual column computed by the
-            // program (with the code generator).
-            _ => return Vec::new(),
-        }
-    }
-    let n_field = cols.iter().max().copied().unwrap_or(0) + 1;
-    let root = t.tnum;
+/// A row of `sqlite_stat1`: `tbl`, `idx` and `stat`.
+type Stat1Row = [Option<Vec<u8>>; 3];
+
+/// The rows of `sqlite_stat1` in database `i_db`, as `sqlite3AnalysisLoad`
+/// reads them: `sqlite3_exec` of `SELECT tbl,idx,stat FROM %Q.sqlite_stat1`.
+/// The rows read before an error are kept; the error, if any, is the
+/// second value.
+fn exec_stat1(
+    db: &mut Connection,
+    i_db: usize,
+) -> (Vec<Stat1Row>, Option<(ErrorCode, Vec<u8>)>) {
+    let z_db = db.dbs[i_db].name.clone();
+    let sql = crate::printf::mprintf(
+        b"SELECT tbl,idx,stat FROM %Q.sqlite_stat1",
+        &[crate::printf::Arg::Str(Some(z_db.as_bytes()))],
+    )
+    .unwrap_or_default();
     let mut out = Vec::new();
-    exec_table_scan(db, i_db, root, &cols, n_field, |_, r| {
-        let mut it = r.into_iter();
-        out.push([
-            it.next().flatten(),
-            it.next().flatten(),
-            it.next().flatten(),
-        ]);
-        true
-    });
-    out
+    let r = db.exec(
+        &sql,
+        Some(&mut |row: &[Option<Vec<u8>>], _n: &[Vec<u8>]| {
+            let mut it = row.iter().cloned();
+            out.push([
+                it.next().flatten(),
+                it.next().flatten(),
+                it.next().flatten(),
+            ]);
+            true
+        }),
+    );
+    (out, r.err())
+}
+
+fn read_stat1(db: &mut Connection, i_db: usize) -> Vec<[Option<Vec<u8>>; 3]> {
+    exec_stat1(db, i_db).0
 }
 
 /// `sqlite3InitOne`: read database `i_db`'s schema.  On error the result
@@ -658,7 +656,10 @@ pub fn prepare(
         explain: p.explain,
         uses_stmt_journal: p.is_multi_write && p.may_abort,
     };
+    let names: Vec<(i32, Vec<u8>)> = p.v_list.iter().map(|(n, z)| (n, z.to_vec())).collect();
     let v = p.v.take().map(|mut v| {
+        // (sqlite3VdbeMakeReady takes the parameter names.)
+        v.var_names = names;
         v.make_ready(params);
         *v
     });
@@ -713,9 +714,16 @@ impl crate::connection::Preparer for SqlPreparer {
 /// `SQLITE_MAX_PREPARE_RETRY`
 pub const MAX_PREPARE_RETRY: i32 = 25;
 
-/// `OP_LoadAnalysis`: read database `i_db`'s `sqlite_stat1` again.
-pub fn load_analysis(db: &mut Connection, i_db: usize) {
-    analysis_load(db, i_db, read_stat1);
+/// `OP_LoadAnalysis`: read database `i_db`'s `sqlite_stat1` again.  On
+/// error (a `sqlite_stat1` that cannot be read), the code and message.
+pub fn load_analysis(db: &mut Connection, i_db: usize) -> Result<(), (ErrorCode, Vec<u8>)> {
+    let mut err = None;
+    analysis_load(db, i_db, |db, i| {
+        let (rows, e) = exec_stat1(db, i);
+        err = e;
+        rows
+    });
+    err.map_or(Ok(()), Err)
 }
 
 /// `OP_ParseSchema`: read the rows of database `i_db`'s `sqlite_schema`

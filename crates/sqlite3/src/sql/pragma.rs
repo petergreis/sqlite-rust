@@ -926,9 +926,8 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
         }
         typ::WAL_AUTOCHECKPOINT => {
             if let Some(z) = zr {
-                // sqlite3_wal_autocheckpoint
                 let n = atoi(z);
-                p.db.wal_autocheckpoint = n.max(0);
+                p.db.wal_autocheckpoint(n);
             }
             let n = p.db.wal_autocheckpoint;
             return_single_int(p, i64::from(n));
