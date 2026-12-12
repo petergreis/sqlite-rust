@@ -247,7 +247,9 @@ pub fn do_update(p: &mut Parse, u: &UpsertCtx, tab: &Table, ix: Option<usize>, i
                         crate::util::bstr::bstr(&tab.cols[pk.ai_column[i] as usize].name)
                     ));
                 }
-                p.vdbe().add_op0(op::ABORTABLE);
+                if p.explain_always {
+                    p.vdbe().add_op0(op::ABORTABLE);
+                }
                 let a = p.vdbe().add_op4_int(op::FOUND, i_data_cur, 0, i_pk, n_pk);
                 p.vdbe().add_op4(
                     op::HALT,

@@ -841,10 +841,10 @@ impl Resolver<'_, '_> {
         let has_win =
             e.has(ep::WIN_FUNC) && matches!(&e.y, ExprY::Win(w) if w.e_frm_type != tk::FILTER);
         let fname = || bstr(&name);
-        let mut def = find_function(&name, n as i32, enc);
-        match def {
+        let mut def = find_function(self.p.db, &name, n as i32, enc);
+        match def.clone() {
             None => {
-                if find_function(&name, -2, enc).is_none() {
+                if find_function(self.p.db, &name, -2, enc).is_none() {
                     no_such_func = 1;
                 } else {
                     wrong_num_args = true;
@@ -915,17 +915,17 @@ impl Resolver<'_, '_> {
             }
         }
         let nc_flags = self.top().nc_flags;
-        if def.is_some_and(|d| !d.has_value) && has_win {
+        if def.as_ref().is_some_and(|d| !d.has_value) && has_win {
             self.p.error_msg(format!(
                 "{}() may not be used as a window function",
                 fname()
             ));
             self.top().n_nc_err += 1;
         } else if (is_agg && nc_flags & ncf::ALLOW_AGG == 0)
-            || (is_agg && def.is_some_and(|d| d.flags & func::WINDOW != 0) && !has_win)
+            || (is_agg && def.as_ref().is_some_and(|d| d.flags & func::WINDOW != 0) && !has_win)
             || (is_agg && has_win && nc_flags & ncf::ALLOW_WIN == 0)
         {
-            let z_type = if def.is_some_and(|d| d.flags & func::WINDOW != 0) || has_win {
+            let z_type = if def.as_ref().is_some_and(|d| d.flags & func::WINDOW != 0) || has_win {
                 "window"
             } else {
                 "aggregate"
@@ -975,7 +975,7 @@ impl Resolver<'_, '_> {
                 };
                 // sqlite3WindowUpdate
                 let defn = self.top().win_defn.take();
-                window_update(self.p, defn.as_deref(), win, d);
+                window_update(self.p, defn.as_deref(), win, &d);
                 self.top().win_defn = defn;
                 walk_expr_list(self, win.partition.as_deref_mut());
                 walk_expr_list(self, win.order_by.as_deref_mut());
@@ -1080,7 +1080,7 @@ pub fn window_update(
     p: &mut Parse,
     list: Option<&Window>,
     win: &mut Window,
-    d: &super::builtins::Builtin,
+    d: &super::expr::FuncMeta,
 ) {
     if win.z_name.is_some() && win.e_frm_type == 0 {
         let name = win.z_name.clone().expect("a name");

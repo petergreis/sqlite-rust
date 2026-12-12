@@ -364,6 +364,18 @@ pub struct Connection {
     /// RETURNING clause's trigger takes its place among the TEMP
     /// triggers (`sqlite3AddReturning`) before they are read.
     pub schemas_read_by_statement: bool,
+    /// `aFunc`: the functions the application defined on the connection
+    /// (`sqlite3_create_function` and `sqlite3_overload_function`).
+    pub funcs: Vec<UserFunc>,
+}
+
+/// A function the application defined on the connection.
+#[derive(Debug, Clone)]
+pub struct UserFunc {
+    /// The definition (its implementation and `SQLITE_FUNC_*` flags).
+    pub def: Arc<crate::vdbe::program::FuncDef>,
+    /// `xValue`: an aggregate usable as a window function.
+    pub has_value: bool,
 }
 
 /// Compiles SQL into a program (`sqlite3LockAndPrepare`).  An error is
@@ -456,6 +468,7 @@ impl Connection {
             expire_code: 0,
             preparer: None,
             schemas_read_by_statement: false,
+            funcs: Vec::new(),
         }
     }
 

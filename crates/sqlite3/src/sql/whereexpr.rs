@@ -121,11 +121,11 @@ pub fn operator_mask(op: u8) -> u16 {
 
 /// `sqlite3IsLikeFunction`: the wildcards of a LIKE or GLOB, and whether
 /// it ignores case.
-fn is_like_function(e: &Expr) -> Option<([u8; 4], bool)> {
+fn is_like_function(db: &crate::connection::Connection, e: &Expr) -> Option<([u8; 4], bool)> {
     let l = e.list()?;
     let n = l.a.len();
     let name = e.token.as_deref().unwrap_or_default();
-    let f = super::expr::find_function(name, n as i32, 1)?;
+    let f = super::expr::find_function(db, name, n as i32, 1)?;
     if f.flags & super::expr::func::LIKE == 0 {
         return None;
     }
@@ -145,14 +145,18 @@ fn is_like_function(e: &Expr) -> Option<([u8; 4], bool)> {
         }
         wc[3] = z[0];
     }
-    Some((wc, f.flags & super::expr::func::CASE == 0))
+    // (PRAGMA case_sensitive_like registers like() again with
+    // SQLITE_FUNC_CASE.)
+    let case = f.flags & super::expr::func::CASE != 0
+        || (f.user.is_none() && f.name == "like" && db.case_sensitive_like);
+    Some((wc, !case))
 }
 
 /// `isLikeOrGlob`: the prefix a LIKE or GLOB pattern fixes, whether the
 /// pattern is just that prefix and a trailing wildcard, and whether it
 /// ignores case.
 fn is_like_or_glob(p: &mut Parse, e: &Expr) -> Option<(Box<Expr>, bool, bool)> {
-    let (wc, no_case) = is_like_function(e)?;
+    let (wc, no_case) = is_like_function(p.db, e)?;
     let l = e.list().expect("arguments");
     let left = l.a[1].expr.as_deref().expect("an operand");
     let right = super::build::skip_collate(l.a[0].expr.as_deref().expect("an operand"));

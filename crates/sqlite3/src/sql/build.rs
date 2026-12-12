@@ -261,6 +261,10 @@ pub fn start_table(
     }
     // (Authorization comes with the authorizer.)
     let z_db = p.db.dbs[i_db].name.clone().into_bytes();
+    if super::prepare::read_schema(p) != ErrorCode::OK {
+        p.check_schema = true;
+        return;
+    }
     if let Some(t) = find_table(p.db, &name, Some(&z_db)) {
         if !no_err {
             let what = if t.is_view() { "view" } else { "table" };
@@ -2073,6 +2077,9 @@ fn create_index_inner(
         return;
     }
     // (IN_DECLARE_VTAB: virtual tables come with Phase 8.)
+    if super::prepare::read_schema(p) != ErrorCode::OK {
+        return;
+    }
     if has_explicit_nulls(p, list.as_deref()) {
         return;
     }
@@ -2573,4 +2580,22 @@ pub fn unlink_and_delete_trigger(db: &mut Connection, i_db: usize, name: &[u8]) 
         }
     }
     db.m_db_flags |= crate::connection::DBFLAG_SCHEMA_CHANGE;
+}
+
+/// `sqlite3RootPageMoved`: auto-vacuum moved the b-tree rooted at `from`
+/// of database `i_db` to `to`.
+pub fn root_page_moved(db: &mut Connection, i_db: usize, from: u32, to: u32) {
+    let s = &mut db.dbs[i_db].schema;
+    let names: Vec<Vec<u8>> = s.tbl_hash.iter().map(|(k, _)| k.to_vec()).collect();
+    for n in names {
+        let t = s.tbl_hash.find_mut(&n).expect("a table");
+        if t.tnum == from {
+            t.tnum = to;
+        }
+        for x in &mut t.indexes {
+            if x.tnum == from {
+                x.tnum = to;
+            }
+        }
+    }
 }

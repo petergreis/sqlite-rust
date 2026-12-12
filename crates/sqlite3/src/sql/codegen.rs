@@ -45,6 +45,9 @@ impl Parse<'_> {
             let mut v = Vdbe::new();
             v.explain = self.explain;
             v.explain_always = self.explain_always;
+            // (Comments come with SQLITE_DEBUG, as OP_Explain everywhere
+            // does; release builds have neither.)
+            v.comments = self.explain_always;
             self.v = Some(Box::new(v));
         }
         self.v.as_mut().expect("a program")
@@ -287,7 +290,7 @@ fn func_defs() -> &'static HashMap<(&'static str, i16), Arc<FuncDef>> {
                         name: b.name.to_string(),
                         n_arg: b.n_arg,
                         func_flags: b.flags,
-                        imp: Default::default(),
+                        imp: super::func::builtin_impl(b.name, b.n_arg),
                     }),
                 )
             })
@@ -296,16 +299,21 @@ fn func_defs() -> &'static HashMap<(&'static str, i16), Arc<FuncDef>> {
 }
 
 /// `sqlite3FindFunction` (without creating): the definition of the
-/// built-in function `name` with `n_arg` arguments, and the built-in's
-/// description.
+/// function `name` with `n_arg` arguments (the connection's own, or the
+/// built-in one with its implementation), and what the compiler knows of
+/// it.
 pub fn find_func_def(
+    db: &crate::connection::Connection,
     name: &[u8],
     n_arg: i32,
     enc: u8,
-) -> Option<(Arc<FuncDef>, &'static super::builtins::Builtin)> {
-    let b = super::expr::find_function(name, n_arg, enc)?;
-    let d = func_defs().get(&(b.name, b.n_arg))?.clone();
-    Some((d, b))
+) -> Option<(Arc<FuncDef>, super::expr::FuncMeta)> {
+    let m = super::expr::find_function(db, name, n_arg, enc)?;
+    let d = match &m.user {
+        Some(u) => u.clone(),
+        None => func_defs().get(&(m.name.as_ref(), m.n_arg))?.clone(),
+    };
+    Some((d, m))
 }
 
 /// The collation `name` (BINARY, NOCASE or RTRIM) as an instruction

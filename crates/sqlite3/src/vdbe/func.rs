@@ -149,6 +149,8 @@ pub struct FuncContext<'a> {
     pub(crate) i_op: i32,
     /// `pVdbe->pAuxData`
     pub(crate) aux: Option<&'a mut Vec<AuxData>>,
+    /// `sqlite3_context_db_handle`: the connection, where there is one.
+    pub(crate) db: Option<&'a crate::connection::Connection>,
 }
 
 impl fmt::Debug for FuncContext<'_> {
@@ -164,6 +166,16 @@ impl<'a> FuncContext<'a> {
     /// The function being called (`sqlite3_user_data` and friends read it).
     pub fn func(&self) -> &FuncDef {
         self.func
+    }
+
+    /// `sqlite3_context_db_handle`: the connection running the function.
+    pub fn db(&self) -> Option<&crate::connection::Connection> {
+        self.db
+    }
+
+    /// `SQLITE_LIMIT_LENGTH`: the longest string or blob a result may be.
+    pub fn limit_length(&self) -> i64 {
+        self.limit
     }
 
     /// The text encoding of results (`ENC(db)`).

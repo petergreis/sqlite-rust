@@ -180,7 +180,7 @@ fn lookup_parent(
 ) {
     let i_cur = p.n_tab - 1;
     let i_ok = p.make_label();
-    if immediate(p, fk) {
+    if immediate(p, fk) && p.explain_always {
         p.vdbe().add_op0(op::ABORTABLE);
     }
     if n_incr < 0 {

@@ -190,8 +190,9 @@ pub struct Parse<'a> {
     /// 5 tests); the rest of the compiler does not call the code generator
     /// yet.
     pub code_select: bool,
-    /// Programs get `OP_Explain` instructions even outside `EXPLAIN QUERY
-    /// PLAN`, as C's `SQLITE_DEBUG` builds do (for the tests).
+    /// Programs are made as C's `SQLITE_DEBUG` builds make them (for the
+    /// tests): `OP_Explain` even outside `EXPLAIN QUERY PLAN`,
+    /// `OP_Abortable`, and instruction comments.
     pub explain_always: bool,
     /// The subqueries a `TK_SELECT_COLUMN` coded (C shares the node): its
     /// SELECT number, result register and `op2`.

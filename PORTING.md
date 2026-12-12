@@ -1086,6 +1086,11 @@ Checks for step 8:
   could not be yet: `bAscKeyBug` is only set on indexes C fills again
   with REINDEX (caught after 8d), and `DBFLAG_PreferBuiltin` only matters
   once applications can define functions (Phase 7).
+* Phase 7 steps 1 to 3: 12,365 statements run with the same results as
+  C (`golden_exec`), 9,294 skipped after something not supported yet:
+  CREATE VIRTUAL TABLE (52 scripts), `OP_JournalMode` (51), ATTACH (26),
+  ANALYZE's functions (15), VACUUM (6), and date, JSON and window
+  functions.  The code test still matches all 21,233 statements.
 * After 8h: 21,233 statements compared (17,029 programs, 4,204
   errors), all matching: the corpus's ALTER TABLE statements (182 of 184;
   two check with `pragma_quick_check`) and 145 more statements in
@@ -1313,12 +1318,38 @@ Steps:
    schema is read, as `sqlite3FinishCoding` does, so `OP_ParseSchema`'s
    SELECT compiles.  Release builds have no `OP_Explain` outside EXPLAIN
    QUERY PLAN, and the port's prepare follows them.
-2. The function registry (`callback.c`: `FuncDef` hash, collations,
-   `sqlite3_create_function_v2`, `sqlite3_create_collation`) replacing
-   the stand-in table of `sql/builtins.rs`, and `func.c`'s built-in
-   functions; then `date.c`, `json.c`, `carray.c`.
-3. A results golden test: C and the port run the corpus and compare
-   every row and error.
+2. 🟡 Functions.  `func.c`'s built-in functions are ported
+   (`sql/func.rs`: every scalar and aggregate of a default build, with
+   `patternCompare` for LIKE and GLOB, the Kahan-Babuska-Neumaier sums,
+   `group_concat()` with its window inverse, `printf()` through the
+   existing `SQLITE_PRINTF_SQLFUNC` formatter); `builtin_impl` gives the
+   code generator each one's implementation.  Function lookup now goes
+   through the connection (`expr::find_function(db, ...)`, C's
+   `sqlite3FindFunction` order: the connection's own functions, then the
+   built-in ones unless `DBFLAG_PreferBuiltin`), and `sqlite3_overload_function`
+   declares `MATCH` on each new connection.  A function's context can
+   reach its connection (`last_insert_rowid()`, `changes()`, the
+   limits).  Still to come: `sqlite3_create_function_v2` and
+   collations (`callback.c`), the window functions of `window.c`
+   (`row_number()` ...), `date.c`, `json.c`, `carray.c`, and the ALTER
+   TABLE and ANALYZE functions.
+3. ✅ A results golden test (`tools/golden/exec_golden.c`, built with the
+   unpatched amalgamation of a default build; `tests/golden_exec.rs`):
+   both run the corpus, a new in-memory database per script, and compare
+   each statement's result columns (names and declared types), every
+   value of every row (doubles bit for bit), and the final error.  The
+   rest of a script is skipped once the port reports something it does
+   not support yet, or after a statement C interrupted (200,000
+   instructions).  The first run found, besides missing pieces: release
+   builds have no `OP_Abortable` and no EXPLAIN comments (both now come
+   only with the `SQLITE_DEBUG`-like setting the code test uses);
+   `sqlite3StartTable` and `sqlite3CreateIndex` did not read the schema
+   first (`sqlite3ReadSchema`), which mattered after a ROLLBACK TO undid a
+   schema change; `OP_Destroy` did not record a root page auto-vacuum
+   moved (`sqlite3RootPageMoved`, with `resetSchemaOnFault`); a new
+   pager's data version is 1, as `pager_reset` leaves it; `PRAGMA
+   mmap_size` asks the file (`SQLITE_FCNTL_MMAP_SIZE`; an in-memory
+   database has none).
 4. The rest of `main.c`: URIs, `sqlite3_db_config`, limits, busy handler,
    hooks (commit, rollback, update, preupdate, WAL, trace, progress,
    authorizer), `sqlite3_table_column_metadata`, `OP_JournalMode`,

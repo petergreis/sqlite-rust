@@ -388,7 +388,9 @@ impl<E: Default + Send + 'static> Pager<E> {
         }
     }
 
-    fn file_control(&mut self, op: &mut FileControl) -> Result<()> {
+    /// `sqlite3OsFileControl` on the database file (`sqlite3_file_control`):
+    /// `SQLITE_NOTFOUND` without one.
+    pub fn file_control(&mut self, op: &mut FileControl) -> Result<()> {
         match self.fd.as_deref_mut() {
             Some(f) => f.file_control(op),
             None => Err(ErrorCode::NOTFOUND),
@@ -1959,8 +1961,9 @@ impl<E: Default + Send + 'static> Pager<E> {
             read_only = vfs_flags.contains(OpenFlags::READONLY);
         }
 
-        // sqlite3PagerSetPagesize() before the cache exists, then
-        // sqlite3PcacheOpen().
+        // sqlite3PagerSetPagesize() before the cache exists (its
+        // pager_reset() makes the data version 1), then sqlite3PcacheOpen().
+        p.data_version = 1;
         p.page_size = i64::from(sz_page_dflt);
         p.tmp_space = vec![0; sz_page_dflt as usize + 8];
         p.lck_pgno = (PENDING_BYTE / p.page_size) as Pgno + 1;

@@ -929,7 +929,7 @@ impl ConstWalker<'_, '_> {
             }
         }
         let name = e.token.as_deref().unwrap_or_default();
-        match find_function(name, n as i32, p.db.enc as u8) {
+        match find_function(p.db, name, n as i32, p.db.enc as u8) {
             Some(f) if !f.is_agg && f.flags & (func::CONSTANT | func::SLOCHNG) != 0 => Wrc::Prune,
             _ => {
                 self.code = 0;
@@ -986,36 +986,100 @@ pub fn is_constant_or_function(e: &mut Expr, is_init: bool) -> bool {
     expr_is_const(None, e, 4 + i32::from(is_init))
 }
 
-/// `sqlite3FindFunction` (without creating), over the built-in functions
-/// only: the best match for `name` with `n_arg` arguments (-2: any number,
-/// preferring one that is not an aggregate), if it has an `xSFunc`.
+/// What the code generator knows of a function (`FuncDef`): a built-in
+/// one, or one the application defined on the connection (`user`).
+#[derive(Debug, Clone)]
+pub struct FuncMeta {
+    /// `zName` (lower case for the built-in ones)
+    pub name: std::borrow::Cow<'static, str>,
+    /// `nArg`
+    pub n_arg: i16,
+    /// `funcFlags`
+    pub flags: u32,
+    /// `xSFunc!=0`
+    pub has_func: bool,
+    /// `xFinalize!=0`: an aggregate.
+    pub is_agg: bool,
+    /// `xValue!=0`: usable as a window function.
+    pub has_value: bool,
+    /// The application's definition.
+    pub user: Option<std::sync::Arc<crate::vdbe::program::FuncDef>>,
+}
+
+impl FuncMeta {
+    fn of_builtin(b: &'static super::builtins::Builtin) -> FuncMeta {
+        FuncMeta {
+            name: std::borrow::Cow::Borrowed(b.name),
+            n_arg: b.n_arg,
+            flags: b.flags,
+            has_func: b.has_func,
+            is_agg: b.is_agg,
+            has_value: b.has_value,
+            user: None,
+        }
+    }
+
+    fn of_user(u: &crate::connection::UserFunc) -> FuncMeta {
+        let d = &u.def;
+        let is_agg = matches!(d.imp, crate::vdbe::func::FuncImpl::Aggregate(_));
+        FuncMeta {
+            name: std::borrow::Cow::Owned(d.name.clone()),
+            n_arg: d.n_arg,
+            flags: d.func_flags,
+            has_func: !matches!(d.imp, crate::vdbe::func::FuncImpl::None),
+            is_agg,
+            has_value: is_agg && u.has_value,
+            user: Some(d.clone()),
+        }
+    }
+}
+
+/// `sqlite3FindFunction` (without creating): the function `name` that best
+/// takes `n_arg` arguments (-2: any number) in encoding `enc`, among the
+/// connection's own functions and then, if none is found or
+/// `DBFLAG_PreferBuiltin` is set, the built-in ones.
 pub fn find_function(
+    db: &crate::connection::Connection,
     name: &[u8],
     n_arg: i32,
     enc: u8,
-) -> Option<&'static super::builtins::Builtin> {
-    let mut best = None;
+) -> Option<FuncMeta> {
+    let mut best: Option<FuncMeta> = None;
     let mut best_score = 0;
-    for f in super::builtins::BUILTINS {
-        if str_icmp(f.name.as_bytes(), name) != 0 {
+    for u in &db.funcs {
+        if str_icmp(u.def.name.as_bytes(), name) != 0 {
             continue;
         }
-        let score = match_quality(f, n_arg, enc);
+        let m = FuncMeta::of_user(u);
+        let score = match_quality(m.n_arg, m.flags, m.has_func, n_arg, enc);
         if score > best_score {
-            best = Some(f);
+            best = Some(m);
             best_score = score;
+        }
+    }
+    if best.is_none() || db.m_db_flags & crate::connection::DBFLAG_PREFER_BUILTIN != 0 {
+        best_score = 0;
+        for f in super::builtins::BUILTINS {
+            if str_icmp(f.name.as_bytes(), name) != 0 {
+                continue;
+            }
+            let score = match_quality(f.n_arg, f.flags, f.has_func, n_arg, enc);
+            if score > best_score {
+                best = Some(FuncMeta::of_builtin(f));
+                best_score = score;
+            }
         }
     }
     best.filter(|f| f.has_func)
 }
 
 /// `matchQuality`
-fn match_quality(f: &super::builtins::Builtin, n_arg: i32, enc: u8) -> i32 {
-    let fa = i32::from(f.n_arg);
-    let fenc = (f.flags & func::ENCMASK) as u8;
+fn match_quality(f_n_arg: i16, f_flags: u32, has_func: bool, n_arg: i32, enc: u8) -> i32 {
+    let fa = i32::from(f_n_arg);
+    let fenc = (f_flags & func::ENCMASK) as u8;
     if fa != n_arg {
         if n_arg == -2 {
-            return if f.has_func { 6 } else { 0 };
+            return if has_func { 6 } else { 0 };
         }
         if fa >= 0 {
             return 0;

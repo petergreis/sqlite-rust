@@ -129,7 +129,8 @@ impl Walker for Analyzer<'_, '_> {
                     let n_arg = e.list().map_or(0, |l| l.a.len());
                     let enc = self.p.db.enc as u8;
                     let name = e.token.clone().unwrap_or_default();
-                    let Some((func, _)) = super::codegen::find_func_def(&name, n_arg as i32, enc)
+                    let Some((func, _)) =
+                        super::codegen::find_func_def(self.p.db, &name, n_arg as i32, enc)
                     else {
                         return Wrc::Prune;
                     };
@@ -324,7 +325,7 @@ pub fn is_constant_or_group_by(p: &mut Parse, e: &mut Expr, group_by: &ExprList)
                 }
                 let name = e.token.clone().unwrap_or_default();
                 return matches!(
-                    super::expr::find_function(&name, n as i32, p.db.enc as u8),
+                    super::expr::find_function(p.db, &name, n as i32, p.db.enc as u8),
                     Some(f) if !f.is_agg && f.flags & (super::expr::func::CONSTANT | super::expr::func::SLOCHNG) != 0
                 );
             }

@@ -316,6 +316,9 @@ impl Vdbe {
                 }
             };
         }
+        // `resetSchemaOnFault`: auto-vacuum moved a root page (1 + the
+        // database), so the schema is forgotten if the statement fails.
+        let mut reset_schema_on_fault = 0i32;
         let abort: Abort = 'run: {
             if db.interrupt.is_interrupted() {
                 break 'run Abort::Interrupt;
@@ -2075,8 +2078,11 @@ impl Vdbe {
                         let bt = db.dbs[p3 as usize].bt.as_mut().expect("open");
                         let r = bt.drop_table(p1 as u32);
                         self.mem[p2 as usize].set_int(i64::from(*r.as_ref().unwrap_or(&0)));
-                        // (Moved root pages are recorded in the schema from Phase 6 on.)
-                        tri!('run, r);
+                        let moved = tri!('run, r);
+                        if moved != 0 {
+                            crate::sql::build::root_page_moved(db, p3 as usize, moved, p1 as u32);
+                            reset_schema_on_fault = p3 + 1;
+                        }
                     }
                     op::CLEAR => {
                         let mut n_change: i64 = 0;
@@ -2305,7 +2311,11 @@ impl Vdbe {
                             _ => break 'run Abort::Error(ErrorCode::INTERNAL),
                         };
                         let FuncImpl::Scalar(f) = func.imp.clone() else {
-                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                            self.set_error(format!(
+                                "function {}() is not supported yet",
+                                func.name
+                            ));
+                            break 'run Abort::Error(ErrorCode::ERROR);
                         };
                         let mut out = std::mem::take(&mut self.mem[p3 as usize]);
                         out.set_type_flag(mf::NULL);
@@ -2320,6 +2330,7 @@ impl Vdbe {
                             coll: coll_before(&self.ops, pc),
                             i_op,
                             aux: Some(&mut self.aux_data),
+                            db: Some(&*db),
                         };
                         f(&mut ctx, &mut self.mem[p2 as usize..p2 as usize + argc]);
                         let is_error = ctx.is_error;
@@ -2347,7 +2358,11 @@ impl Vdbe {
                             _ => break 'run Abort::Error(ErrorCode::INTERNAL),
                         };
                         let FuncImpl::Aggregate(a) = func.imp.clone() else {
-                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                            self.set_error(format!(
+                                "function {}() is not supported yet",
+                                func.name
+                            ));
+                            break 'run Abort::Error(ErrorCode::ERROR);
                         };
                         let mut out = Mem::null();
                         let mut acc = std::mem::take(&mut self.mem[p3 as usize]);
@@ -2362,6 +2377,7 @@ impl Vdbe {
                             coll: coll_before(&self.ops, pc),
                             i_op: pc as i32,
                             aux: Some(&mut self.aux_data),
+                            db: Some(&*db),
                         };
                         let args = &mut self.mem[p2 as usize..p2 as usize + argc];
                         if p1 != 0 {
@@ -2397,7 +2413,11 @@ impl Vdbe {
                             _ => break 'run Abort::Error(ErrorCode::INTERNAL),
                         };
                         let FuncImpl::Aggregate(a) = func.imp.clone() else {
-                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                            self.set_error(format!(
+                                "function {}() is not supported yet",
+                                func.name
+                            ));
+                            break 'run Abort::Error(ErrorCode::ERROR);
                         };
                         let target = if p3 != 0 { p3 } else { p1 } as usize;
                         let mut acc = std::mem::take(&mut self.mem[p1 as usize]);
@@ -2413,6 +2433,7 @@ impl Vdbe {
                             coll: None,
                             i_op: 0,
                             aux: None,
+                            db: Some(&*db),
                         };
                         if p3 != 0 {
                             // sqlite3VdbeMemAggValue
@@ -2832,6 +2853,9 @@ impl Vdbe {
         }
         if rc == ErrorCode::CORRUPT && !db.auto_commit {
             db.flags |= crate::connection::flags::CORRUPT_RD_ONLY;
+        }
+        if reset_schema_on_fault > 0 {
+            db.reset_one_schema((reset_schema_on_fault - 1) as usize);
         }
         self.counters[STMTSTATUS_VM_STEP] =
             self.counters[STMTSTATUS_VM_STEP].wrapping_add(n_vm_step as u32);

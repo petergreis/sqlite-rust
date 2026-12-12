@@ -611,7 +611,19 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
             }
             // sqlite3_file_control(SQLITE_FCNTL_MMAP_SIZE) with -1: the
             // current size, or SQLITE_NOTFOUND (an in-memory database).
-            let (rc, sz) = p.db.dbs[i_db].stand_in.mmap;
+            let (rc, sz) = match p.db.dbs[i_db].bt.as_mut() {
+                Some(bt) => {
+                    let mut op = crate::os::FileControl::MmapSize(-1);
+                    match bt.pager_mut().file_control(&mut op) {
+                        Ok(()) => match op {
+                            crate::os::FileControl::MmapSize(v) => (ErrorCode::OK.0, v),
+                            _ => (ErrorCode::OK.0, 0),
+                        },
+                        Err(e) => (e.0, 0),
+                    }
+                }
+                None => p.db.dbs[i_db].stand_in.mmap,
+            };
             if rc == ErrorCode::OK.0 {
                 return_single_int(p, sz);
             } else if rc != ErrorCode::NOTFOUND.0 {

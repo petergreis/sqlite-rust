@@ -108,6 +108,8 @@ impl Connection {
         // UTF-8 until it is read.
         db.preparer = Some(PreparerHook(Arc::new(SqlPreparer)));
         db.error(ErrorCode::OK);
+        // sqlite3RegisterPerConnectionBuiltinFunctions
+        crate::sql::func::overload_function(&mut db, "MATCH", 2);
         Ok(db)
     }
 

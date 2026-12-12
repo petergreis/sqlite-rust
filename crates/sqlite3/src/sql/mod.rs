@@ -21,6 +21,7 @@ pub mod expr;
 pub mod exprcode;
 pub mod exprinfo;
 pub mod fkey;
+pub mod func;
 pub mod grammar;
 pub mod insert;
 pub mod parse;

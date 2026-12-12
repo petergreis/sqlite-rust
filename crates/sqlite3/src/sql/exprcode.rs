@@ -1017,7 +1017,7 @@ fn code_function(p: &mut Parse, e: &mut Expr, target: i32) -> i32 {
     let n_farg = e.list().map_or(0, |l| l.a.len());
     let enc = p.db.enc as u8;
     let name = e.token.clone().unwrap_or_default();
-    let def = find_func_def(&name, n_farg as i32, enc);
+    let def = find_func_def(p.db, &name, n_farg as i32, enc);
     let ok = def.as_ref().is_some_and(|(d, b)| {
         !b.is_agg
             && !(d.func_flags & func::INTERNAL != 0
@@ -1589,6 +1589,7 @@ pub fn can_return_subtype(p: &Parse, e: &Expr) -> bool {
         tk::FUNCTION | tk::AGG_FUNCTION => {
             let n = e.list().map_or(0, |l| l.a.len());
             if let Some((d, _)) = find_func_def(
+                p.db,
                 e.token.as_deref().unwrap_or_default(),
                 n as i32,
                 p.db.enc as u8,

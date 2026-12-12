@@ -422,7 +422,8 @@ pub fn window_rewrite(p: &mut Parse, s: &mut Select) -> bool {
     for (k, w) in wins.iter().enumerate() {
         let (name, n_arg, flags) = w.w_func.clone().expect("a resolved window function");
         let enc = rw.p.db.enc as u8;
-        let Some((func, _)) = super::codegen::find_func_def(&name, i32::from(n_arg), enc) else {
+        let Some((func, _)) = super::codegen::find_func_def(rw.p.db, &name, i32::from(n_arg), enc)
+        else {
             rw.p.not_yet("a window function that is not built in");
             return true;
         };
