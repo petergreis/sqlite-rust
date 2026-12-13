@@ -1766,16 +1766,22 @@ over the pipe:
   same process as the parent's, where SQLite's locks between them behave
   as between processes.
 * More extensions of `ext/misc`: `csv`, `prefixes`, `qpvtab`,
-  `randomjson`, `regexp`, `remember`, `stmtrand`, `strdup`.
+  `randomjson`, `regexp`, `remember`, `stmtrand`, `strdup`, `totype`,
+  `explain`, `closure` (`transitive_closure`), `fuzzer`, `unionvtab`
+  (with `swarmvtab`), `nextchar` and `spellfix` (`spellfix1`,
+  `editdist3()`, ...).
+* testfixture's `fpnum_compare`, which `do_test` uses when a result
+  differs from the expected text (it compares the words, numbers to 15
+  digits); the harness reads the test files as UTF-8.
 
-That runs about 813,000 test cases (432,000 before these modules, counted
-the same way); 1,097 files run to their end (954 before), and the rest stop
+That runs about 821,000 test cases (432,000 before these modules, counted
+the same way); 1,111 files run to their end (954 before), and the rest stop
 at a testfixture command the harness does not have: a long tail of single
 test commands (`register_tclvar_module`, `btree_from_db`,
 `test_sqlite3_log`, the memory and fault-injection commands, ...), the
-other extensions of `ext/misc` (`fuzzer`, `spellfix`, `unionvtab`,
-`zipfile`, `closure`, `amatch`, `fileio`, ...), tests that run another
-program, and the FTS5 test commands (`sqlite3_fts5_*`, so the files of
+extensions that need what the port lacks (`zipfile` needs zlib, `amatch`
+FTS3) or are not ported yet (`fileio`), tests that run another program,
+and the FTS5 test commands (`sqlite3_fts5_*`, so the files of
 `ext/fts5/test` are not recorded yet).  All logs but four replay to their
 end:
 
@@ -1794,6 +1800,10 @@ from testfixture a test may fail on both sides alike.
 
 Fixed on the way:
 
+* `VTab::disconnect`: closing a connection calls it for each virtual table
+  while the connection can still be used (C's `disconnectAllVtab`, whose
+  `xDisconnect` may run SQL: `swarmvtab` calls its `openclose` function
+  there).
 * Virtual tables:
   * `xBestIndex` may run SQL (`VTab::best_index_db` gives it the
     connection), and `nSchemaLock` is ported: while a constructor or

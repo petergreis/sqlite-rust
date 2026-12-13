@@ -13,6 +13,8 @@
 # testfixture would make.
 
 lassign $argv ::H(server) ::H(log) ::H(testfile)
+# The test files are UTF-8 (as for a testfixture in a UTF-8 locale).
+encoding system utf-8
 set argv {}
 set ::H(dir) [file dirname [file normalize [info script]]]
 
@@ -733,7 +735,86 @@ proc sqlite3_memory_used {args} { return 0 }
 proc sqlite3_memory_highwater {args} { return 0 }
 proc sqlite3_status {args} { return {0 0 0} }
 proc working_64bit_int {} { return 1 }
-proc fpnum_compare {a b} { return 0 }
+# fpnum_compare A B (test1.c): A and B as whitespace-separated tokens,
+# numbers matching to 15 significant digits (allowing for rounding).
+proc ::fp_c {s i} { return [string index $s $i] }
+proc ::fp_d {c} { return [expr {$c ne "" && [string first $c 0123456789] >= 0}] }
+proc ::fp_s {c} { return [expr {$c ne "" && [string first $c " \t\n\v\f\r"] >= 0}] }
+proc fpnum_compare {zA zB} {
+  set i 0; set j 0
+  while 1 {
+    while {[fp_s [fp_c $zA $i]]} { incr i }
+    while {[fp_s [fp_c $zB $j]]} { incr j }
+    if {[fp_c $zA $i] ne [fp_c $zB $j]} break
+    if {[fp_c $zA $i] eq "-" && [fp_d [fp_c $zA [expr {$i+1}]]]} { incr i; incr j }
+    if {![fp_d [fp_c $zA $i]]} {
+      while {![fp_s [fp_c $zA $i]] && [fp_c $zA $i] ne "" && [fp_c $zA $i] eq [fp_c $zB $j]} { incr i; incr j }
+      if {[fp_c $zA $i] ne [fp_c $zB $j]} break
+      if {[fp_s [fp_c $zA $i]]} continue
+      break
+    }
+    set nDigit 0
+    while {[fp_c $zA $i] eq [fp_c $zB $j] && [fp_d [fp_c $zA $i]]} { incr i; incr j; incr nDigit }
+    if {[fp_c $zA $i] ne [fp_c $zB $j]} break
+    if {[fp_c $zA $i] eq ""} break
+    if {[fp_c $zA $i] eq "." && [fp_c $zB $j] eq "."} {
+      incr i; incr j
+      while {[fp_c $zA $i] eq [fp_c $zB $j] && [fp_d [fp_c $zA $i]]} { incr i; incr j; incr nDigit }
+      if {[fp_c $zA $i] eq ""} {
+        while {[fp_c $zB $j] eq "0" || ([fp_d [fp_c $zB $j]] && $nDigit>=15)} { incr j; incr nDigit }
+        break
+      }
+      if {[fp_c $zB $j] eq ""} {
+        while {[fp_c $zA $i] eq "0" || ([fp_d [fp_c $zA $i]] && $nDigit>=15)} { incr i; incr nDigit }
+        break
+      }
+      if {[fp_s [fp_c $zA $i]] && [fp_s [fp_c $zB $j]]} continue
+      set a [fp_c $zA $i]; set b [fp_c $zB $j]
+      if {[fp_d $a] && [fp_d $b]} {
+        if {$a == $b+1 && ![fp_d [fp_c $zA [expr {$i+1}]]] && [fp_d [fp_c $zB [expr {$j+1}]]]} {
+          incr j
+          while {[fp_c $zB $j] eq "9"} { incr j; incr nDigit }
+          if {$nDigit<14 && ![fp_d [fp_c $zB $j]]} break
+          while {[fp_d [fp_c $zB $j]]} { incr j }
+          incr i
+        } elseif {$b == $a+1 && ![fp_d [fp_c $zB [expr {$j+1}]]] && [fp_d [fp_c $zA [expr {$i+1}]]]} {
+          incr i
+          while {[fp_c $zA $i] eq "9"} { incr i; incr nDigit }
+          if {$nDigit<14 && ![fp_d [fp_c $zA $i]]} break
+          while {[fp_d [fp_c $zA $i]]} { incr i }
+          incr j
+        } else {
+          break
+        }
+      } elseif {![fp_d $a] && [fp_d $b]} {
+        while {[fp_c $zB $j] eq "0"} { incr j; incr nDigit }
+        if {$nDigit<15} break
+        while {[fp_d [fp_c $zB $j]]} { incr j }
+      } elseif {![fp_d $b] && [fp_d $a]} {
+        while {[fp_c $zA $i] eq "0"} { incr i; incr nDigit }
+        if {$nDigit<15} break
+        while {[fp_d [fp_c $zA $i]]} { incr i }
+      } else {
+        break
+      }
+    }
+    if {[fp_c $zA $i] eq "e" && [fp_c $zB $j] eq "e"} {
+      incr i; incr j
+      if {([fp_c $zA $i] eq "+" || [fp_c $zA $i] eq "-") && [fp_c $zB $j] eq [fp_c $zA $i]} { incr i; incr j }
+      if {[fp_c $zA $i] ne [fp_c $zB $j]} {
+        if {[fp_c $zA $i] eq "0" && [fp_c $zA [expr {$i+1}]] eq [fp_c $zB $j]} { incr i }
+        if {[fp_c $zB $j] eq "0" && [fp_c $zB [expr {$j+1}]] eq [fp_c $zA $i]} { incr j }
+      }
+      while {[fp_c $zA $i] eq [fp_c $zB $j] && [fp_d [fp_c $zA $i]]} { incr i; incr j }
+      if {[fp_c $zA $i] ne [fp_c $zB $j]} break
+      if {[fp_c $zA $i] eq ""} break
+      continue
+    }
+  }
+  while {[fp_s [fp_c $zA $i]]} { incr i }
+  while {[fp_s [fp_c $zB $j]]} { incr j }
+  return [expr {[fp_c $zA $i] eq "" && [fp_c $zB $j] eq ""}]
+}
 proc clang_sanitize_address {} { return 0 }
 proc run_thread_tests {args} { return 0 }
 set ::sqlite_open_file_count 0

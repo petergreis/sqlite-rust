@@ -274,7 +274,7 @@ fn with_two_dbs<R>(
 
 /// Open a connection the way the C library does for the harness itself
 /// (tclsqlite's backup and restore), with the auto-extensions.
-fn open_aux(file: &str, flags: u32) -> Result<Connection, (ErrorCode, String)> {
+pub(crate) fn open_aux(file: &str, flags: u32) -> Result<Connection, (ErrorCode, String)> {
     let mut db = Connection::open_v2(file, OpenFlags(flags), None)?;
     let _ = sqlite3::ext::fts5::init(&mut db);
     sqlite3::ext::rtree::init(&mut db);

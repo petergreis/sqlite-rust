@@ -180,6 +180,13 @@ extern int sqlite3_remember_init(sqlite3*,char**,const sqlite3_api_routines*);
 extern int sqlite3_series_init(sqlite3*,char**,const sqlite3_api_routines*);
 extern int sqlite3_stmtrand_init(sqlite3*,char**,const sqlite3_api_routines*);
 extern int sqlite3_strdup_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_unionvtab_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_totype_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_explain_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_closure_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_fuzzer_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_spellfix_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_nextchar_init(sqlite3*,char**,const sqlite3_api_routines*);
 extern int sqlite3_wholenumber_init(sqlite3*,char**,const sqlite3_api_routines*);
 static const struct {
   const char *zName;
@@ -197,6 +204,13 @@ static const struct {
   { "series", sqlite3_series_init },
   { "stmtrand", sqlite3_stmtrand_init },
   { "strdup", sqlite3_strdup_init },
+  { "unionvtab", sqlite3_unionvtab_init },
+  { "totype", sqlite3_totype_init },
+  { "explain", sqlite3_explain_init },
+  { "closure", sqlite3_closure_init },
+  { "fuzzer", sqlite3_fuzzer_init },
+  { "spellfix", sqlite3_spellfix_init },
+  { "nextchar", sqlite3_nextchar_init },
   { "wholenumber", sqlite3_wholenumber_init },
 };
 /* "loadext DB NAME": "ok RC MSG" (MSG "n" for none), or "err" if there

@@ -10,9 +10,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 # Extensions with test-only features (SQLITE_TEST), compiled on their own so
 # the library is not built for testing.
 gcc -c -O1 -DSQLITE_CORE -DSQLITE_TEST -I"$1" "$2/misc/csv.c" -o "$3-csv.o" || exit 1
+gcc -c -O1 -DSQLITE_CORE -DSQLITE_TEST -I"$1" "$2/misc/closure.c" -o "$3-closure.o" || exit 1
 gcc -O1 -DSQLITE_CORE -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_GEOPOLY \
   -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_CARRAY \
   -I"$1" "$here/server.c" "$1/sqlite3.c" \
   "$2/misc/decimal.c" "$2/misc/eval.c" "$2/misc/ieee754.c" "$2/misc/series.c" "$2/misc/wholenumber.c" \
-  "$2/misc/prefixes.c" "$2/misc/qpvtab.c" "$2/misc/randomjson.c" "$2/misc/regexp.c" "$2/misc/remember.c" "$2/misc/stmtrand.c" "$2/misc/strdup.c" \
-  "$3-csv.o" -lm -lpthread -ldl -o "$3" && rm -f "$3-csv.o"
+  "$2/misc/prefixes.c" "$2/misc/qpvtab.c" "$2/misc/randomjson.c" "$2/misc/regexp.c" "$2/misc/remember.c" "$2/misc/stmtrand.c" "$2/misc/strdup.c" "$2/misc/nextchar.c" "$2/misc/spellfix.c" "$2/misc/fuzzer.c" "$2/misc/explain.c" "$2/misc/totype.c" "$2/misc/unionvtab.c" \
+  "$3-csv.o" "$3-closure.o" -lm -lpthread -ldl -o "$3" && rm -f "$3-csv.o" "$3-closure.o"

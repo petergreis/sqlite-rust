@@ -54,15 +54,16 @@ EXTDIR=<sqlite>/ext ./record.sh /tmp/tclsrv_c <sqlite>/test /tmp/clogs ../../cra
 `build.sh` compiles the server with the amalgamation (which must have
 this version's `sqlite3ext.h`: the extensions include it) and the
 extensions of `ext/misc` that `load_static_extension` offers.  A
-recording takes about a quarter of an hour; the harness files are read
-by every test, so they should not be edited while one runs (record from
-a copy of this directory).
+recording takes about a quarter of an hour, and the raw logs in the log
+directory grow to about 9 GB (they can be deleted once cut).  The harness
+files are read by every test, so they should not be edited while one runs
+(record from a copy of this directory).
 
 `record.sh` runs every test file (except `bigsort.test`, which writes a
 3 GB database) in `/tmp/sqlite-tcltest/<name>` with `TZ=UTC`, then cuts
 each log to its first megabyte and gzips it into `crates/tcltest/logs`.
 `<name>.out` in the log directory is the test's own output (with C, about
-813,000 test cases run; 1,097 of the 1,225 files run to their end, the
+821,000 test cases run; 1,111 of the 1,225 files run to their end, the
 others stop at a testfixture command the harness does not have).
 `testapi.tcl` has the testfixture commands of the C API (`test1.c`); the
 shared cache, which the port leaves out, is never turned on.

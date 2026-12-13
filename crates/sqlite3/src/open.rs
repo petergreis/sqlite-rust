@@ -449,9 +449,39 @@ impl Connection {
         Ok(())
     }
 
+    /// `disconnectAllVtab`: [`crate::vtab::VTab::disconnect`] for each
+    /// virtual table of the schemas, then each eponymous one.
+    fn disconnect_all_vtabs(&mut self) {
+        use std::sync::atomic::Ordering;
+        let mut all = Vec::new();
+        for d in &mut self.dbs {
+            let names: Vec<Vec<u8>> = d.schema.vtabs.iter().map(|(n, _)| n.to_vec()).collect();
+            for n in names {
+                if let Some(v) = d.schema.vtabs.remove(&n) {
+                    all.push(v);
+                }
+            }
+        }
+        let names: Vec<Vec<u8>> = self.epo_vtabs.iter().map(|(n, _)| n.to_vec()).collect();
+        for n in names {
+            if let Some(v) = self.epo_vtabs.remove(&n) {
+                all.push(v);
+            }
+        }
+        for v in all {
+            if v.destroyed.load(Ordering::Relaxed) {
+                continue;
+            }
+            if let Ok(mut g) = v.lock() {
+                g.disconnect(self);
+            }
+        }
+    }
+
     /// `sqlite3_close`: roll back what is open and close the databases.
     pub fn close(mut self) -> ErrorCode {
         self.trace_close();
+        self.disconnect_all_vtabs();
         self.rollback_all(ErrorCode::OK);
         for d in &mut self.dbs {
             if let Some(bt) = d.bt.take() {

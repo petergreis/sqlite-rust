@@ -5,18 +5,25 @@
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
 
+mod closure;
 mod csv;
 mod decimal;
 mod eval;
+mod explain;
+mod fuzzer;
 mod ieee754;
+mod nextchar;
 mod prefixes;
 mod qpvtab;
 mod randomjson;
 mod regexp;
 mod remember;
 mod series;
+mod spellfix;
 mod stmtrand;
 mod strdup;
+mod totype;
+mod unionvtab;
 mod wholenumber;
 
 /// Run extension `name`'s initializer on `db`: its result code and error
@@ -36,6 +43,13 @@ pub(crate) fn init(db: &mut Connection, name: &str) -> Option<(ErrorCode, Option
         "series" => series::init(db),
         "stmtrand" => stmtrand::init(db),
         "strdup" => strdup::init(db),
+        "unionvtab" => unionvtab::init(db),
+        "totype" => totype::init(db),
+        "explain" => explain::init(db),
+        "closure" => closure::init(db),
+        "fuzzer" => fuzzer::init(db),
+        "spellfix" => spellfix::init(db),
+        "nextchar" => nextchar::init(db),
         "wholenumber" => wholenumber::init(db),
         _ => return None,
     };

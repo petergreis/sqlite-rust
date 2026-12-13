@@ -189,6 +189,12 @@ pub trait VTab: Send {
     /// `xOpen`
     fn open(&mut self) -> VtabResult<Box<dyn VTabCursor>>;
 
+    /// `xDisconnect` while the connection is closing: the object is about
+    /// to be dropped, and `db` may still be used (by default, nothing).
+    fn disconnect(&mut self, db: &mut Connection) {
+        let _ = db;
+    }
+
     /// `xDestroy`: the table is being dropped (by default, nothing more
     /// than `xDisconnect`, the dropping of the object).
     fn destroy(&mut self, db: &mut Connection) -> VtabResult<()> {
