@@ -1768,8 +1768,9 @@ over the pipe:
 * More extensions of `ext/misc`: `csv`, `prefixes`, `qpvtab`,
   `randomjson`, `regexp`, `remember`, `stmtrand`, `strdup`, `totype`,
   `explain`, `closure` (`transitive_closure`), `fuzzer`, `unionvtab`
-  (with `swarmvtab`), `nextchar` and `spellfix` (`spellfix1`,
-  `editdist3()`, ...).
+  (with `swarmvtab`), `nextchar`, `spellfix` (`spellfix1`,
+  `editdist3()`, ...) and `fileio` (`readfile()`, `writefile()`,
+  `lsmode()`, `realpath()` and the `fsdir` table, `ext/fileio.rs`).
 * testfixture's `fpnum_compare`, which `do_test` uses when a result
   differs from the expected text (it compares the words, numbers to 15
   digits); the harness reads the test files as UTF-8.
@@ -1864,8 +1865,7 @@ stopped; the 821,000 given two versions ago were counted another way),
 rest stop at a testfixture command the harness does not have: a long tail
 of single test commands (`register_tclvar_module`, `test_sqlite3_log`,
 the memory commands, ...), the extensions that need what the port lacks
-(`zipfile` needs zlib, `amatch` FTS3) or are not ported yet (`fileio`),
-and tests that run another program.  Of the FTS5 files only `fts5bigtok2`
+(`zipfile` needs zlib, `amatch` FTS3), and tests that run another program.  Of the FTS5 files only `fts5bigtok2`
 does not finish (it needs more memory than the recording machine has;
 `fts5unicode3` reads `ext/fts3/unicode`, which the recording's copy of
 `ext/` must have).

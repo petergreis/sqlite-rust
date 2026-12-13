@@ -10,6 +10,7 @@ mod csv;
 mod decimal;
 mod eval;
 mod explain;
+mod fileio;
 mod fuzzer;
 mod ieee754;
 mod nextchar;
@@ -51,6 +52,7 @@ pub(crate) fn init(db: &mut Connection, name: &str) -> Option<(ErrorCode, Option
         "spellfix" => spellfix::init(db),
         "nextchar" => nextchar::init(db),
         "wholenumber" => wholenumber::init(db),
+        "fileio" => fileio::init(db),
         _ => return None,
     };
     Some((rc, None))

@@ -194,6 +194,7 @@ extern int sqlite3_fuzzer_init(sqlite3*,char**,const sqlite3_api_routines*);
 extern int sqlite3_spellfix_init(sqlite3*,char**,const sqlite3_api_routines*);
 extern int sqlite3_nextchar_init(sqlite3*,char**,const sqlite3_api_routines*);
 extern int sqlite3_wholenumber_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_fileio_init(sqlite3*,char**,const sqlite3_api_routines*);
 static const struct {
   const char *zName;
   int (*xInit)(sqlite3*,char**,const sqlite3_api_routines*);
@@ -218,6 +219,7 @@ static const struct {
   { "spellfix", sqlite3_spellfix_init },
   { "nextchar", sqlite3_nextchar_init },
   { "wholenumber", sqlite3_wholenumber_init },
+  { "fileio", sqlite3_fileio_init },
 };
 /* "loadext DB NAME": "ok RC MSG" (MSG "n" for none), or "err" if there
 ** is no such extension. */
