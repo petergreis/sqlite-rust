@@ -55,6 +55,7 @@ namespace eval ::srv {
         call    { callback_func $r }
         cmp     { callback_cmp $r }
         auth    { callback_auth $r }
+        vfs     { callback_vfs $r }
         default { return $r }
       }
     }

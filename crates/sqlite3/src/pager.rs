@@ -932,6 +932,7 @@ impl<E: Default + Send + 'static> Pager<E> {
                 self.n_reserve = i16::from(data[20]);
             }
 
+            let mut write_rc = Ok(());
             let mut pg = if self.use_wal() {
                 None
             } else {
@@ -947,11 +948,13 @@ impl<E: Default + Send + 'static> Pager<E> {
                 && is_synced
             {
                 let ofst = i64::from(pgno - 1) * self.page_size;
-                self.fd().write(&data[..ps], ofst)?;
-                self.backup_update(pgno, &data[..ps]);
+                // (A failed write still updates the cached page below, and
+                // releases it, before the error is returned.)
+                write_rc = self.fd().write(&data[..ps], ofst);
                 if pgno > self.db_file_size {
                     self.db_file_size = pgno;
                 }
+                self.backup_update(pgno, &data[..ps]);
             } else if !is_main && pg.is_none() {
                 // A page that was spilled while a savepoint was open: load
                 // it into the cache so the rollback can be applied to it.
@@ -973,7 +976,7 @@ impl<E: Default + Send + 'static> Pager<E> {
                 }
                 self.pcache.release(p);
             }
-            Ok(())
+            write_rc
         })();
         self.tmp_space = data;
         res
@@ -1419,7 +1422,7 @@ impl<E: Default + Send + 'static> Pager<E> {
     /// is passed on to the VFS as C does.
     fn fix_maplimit(&mut self) {
         let sz = self.sz_mmap;
-        if let Some(f) = self.fd.as_deref_mut() {
+        if let Some(f) = self.fd.as_deref_mut().filter(|f| f.io_version() >= 3) {
             crate::os::os_file_control_hint(f, &mut FileControl::MmapSize(sz));
         }
     }

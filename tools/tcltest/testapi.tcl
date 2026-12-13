@@ -352,3 +352,146 @@ proc atomic_batch_write {path} {
   if {$h ne ""} { sqlite3_close $h }
   return 0
 }
+
+# testvfs (test_vfs.c): the VFS lives in the server (tvfs.c, and the
+# port's in crates/tcltest); its script runs here when the server sends
+# "vfs NAME METHOD ARG...".
+namespace eval ::tvfs {}
+proc ::harness_prefix {word list what} {
+  if {[lsearch -exact $list $word] >= 0} { return $word }
+  set m [lsearch -all -inline -glob $list [string map {* \\* ? \\? [ \\[} $word]*]
+  if {[llength $m] == 1} { return [lindex $m 0] }
+  error "bad $what \"$word\": must be [join [lrange $list 0 end-1] {, }], or [lindex $list end]"
+}
+proc testvfs {name args} {
+  if {[llength $args] % 2} {
+    error {wrong # args: should be "testvfs VFSNAME ?-noshm BOOL? ?-fullshm BOOL? ?-default BOOL? ?-mxpathname INT? ?-szosfile INT? ?-iversion INT?"}
+  }
+  set noshm 0; set fullshm 0; set default 0; set iversion 3; set mxpath -1; set szos 0
+  foreach {k v} $args {
+    set n [string length $k]
+    if {$n > 2 && [string equal -length $n $k -noshm]} {
+      set noshm [string is true -strict $v]; if {$noshm} { set fullshm 0 }
+    } elseif {$n > 2 && [string equal -length $n $k -default]} {
+      set default [string is true -strict $v]
+    } elseif {$n > 2 && [string equal -length $n $k -szosfile]} {
+      set szos $v
+    } elseif {$n > 2 && [string equal -length $n $k -mxpathname]} {
+      set mxpath $v
+    } elseif {$n > 2 && [string equal -length $n $k -iversion]} {
+      set iversion $v
+    } elseif {$n > 2 && [string equal -length $n $k -fullshm]} {
+      set fullshm [string is true -strict $v]; if {$fullshm} { set noshm 0 }
+    } else {
+      error {wrong # args: should be "testvfs VFSNAME ?-noshm BOOL? ?-fullshm BOOL? ?-default BOOL? ?-mxpathname INT? ?-szosfile INT? ?-iversion INT?"}
+    }
+  }
+  ::srv::call tvfs_new $name $noshm $fullshm $default $iversion $mxpath $szos
+  set ::tvfs::SCRIPT($name) {}
+  set ::tvfs::DEVCHAR($name) -1
+  uplevel #0 [list proc $name {sub args} "::tvfs::cmd [list $name] \$sub {*}\$args"]
+  return {}
+}
+set ::tvfs::METHODS {
+  xShmOpen 0x1 xShmLock 0x10 xShmBarrier 0x40 xShmUnmap 0x80 xShmMap 0x20
+  xSync 0x200 xDelete 0x400 xWrite 0x1000 xRead 0x10000 xTruncate 0x2000
+  xOpen 0x100 xClose 0x800 xAccess 0x4000 xFullPathname 0x8000
+  xUnlock 0x20000 xLock 0x40000 xCheckReservedLock 0x80000
+  xFileControl 0x100000 xSleep 0x200000
+}
+set ::tvfs::DEVFLAGS {
+  default -1 atomic 0x1 atomic512 0x2 atomic1k 0x4 atomic2k 0x8 atomic4k 0x10
+  atomic8k 0x20 atomic16k 0x40 atomic32k 0x80 atomic64k 0x100
+  sequential 0x400 safe_append 0x200 undeletable_when_open 0x800
+  powersafe_overwrite 0x1000 immutable 0x2000
+}
+proc ::tvfs::cmd {name sub args} {
+  set sub [::harness_prefix $sub {shm delete filter ioerr fullerr cantopenerr script devchar sectorsize} subcommand]
+  switch -- $sub {
+    script {
+      if {[llength $args] == 1} {
+        set ::tvfs::SCRIPT($name) [lindex $args 0]
+        ::srv::call tvfs $name script [expr {[string length [lindex $args 0]] > 0}]
+      }
+      return $::tvfs::SCRIPT($name)
+    }
+    filter {
+      set mask 0
+      foreach m [lindex $args 0] {
+        set i [lsearch -exact $::tvfs::METHODS $m]
+        if {$i < 0 || $i % 2} { error "unknown method: $m" }
+        set mask [expr {$mask | [lindex $::tvfs::METHODS [expr {$i + 1}]]}]
+      }
+      ::srv::call tvfs $name filter $mask
+      return {}
+    }
+    ioerr - fullerr - cantopenerr {
+      if {[llength $args] == 2} {
+        set r [::srv::call tvfs $name $sub [lindex $args 0] [string is true -strict [lindex $args 1]]]
+      } else {
+        set r [::srv::call tvfs $name $sub]
+      }
+      return [lindex $r 1]
+    }
+    delete {
+      ::srv::call tvfs $name delete
+      unset -nocomplain ::tvfs::SCRIPT($name)
+      rename ::$name {}
+      return {}
+    }
+    devchar {
+      if {[llength $args] == 1} {
+        set flags [lindex $args 0]
+        set new 0
+        set names {}
+        foreach {k v} $::tvfs::DEVFLAGS { lappend names $k }
+        foreach fl $flags {
+          set fl [::harness_prefix $fl $names flag]
+          set v [dict get $::tvfs::DEVFLAGS $fl]
+          if {$v < 0 && [llength $flags] > 1} { error "bad flags: $flags" }
+          set new [expr {$new | $v}]
+        }
+        set r [::srv::call tvfs $name devchar [expr {$new | 0x10000000}]]
+      } else {
+        set r [::srv::call tvfs $name devchar]
+      }
+      set cur [lindex $r 1]
+      set out {}
+      foreach {k v} $::tvfs::DEVFLAGS {
+        if {$cur & $v} { lappend out $k }
+      }
+      return $out
+    }
+    sectorsize {
+      if {[llength $args] == 1} {
+        set r [::srv::call tvfs $name sectorsize [lindex $args 0]]
+      } else {
+        set r [::srv::call tvfs $name sectorsize]
+      }
+      return [lindex $r 1]
+    }
+    shm {
+      set f [::srv::u8 [lindex $args 0]]
+      if {[llength $args] == 2} {
+        set r [::srv::call tvfs $name shm $f [lindex $args 1]]
+      } else {
+        set r [::srv::call tvfs $name shm $f]
+      }
+      if {[lindex $r 0] ne "ok"} { error [::srv::fromu8 [lindex $r 2]] }
+      return [lindex $r 1]
+    }
+  }
+}
+proc ::srv::callback_vfs {r} {
+  set name [lindex $r 1]
+  set res {}
+  if {[info exists ::tvfs::SCRIPT($name)] && $::tvfs::SCRIPT($name) ne ""} {
+    set cmd $::tvfs::SCRIPT($name)
+    foreach a [lrange $r 2 end] { lappend cmd [fromu8 $a] }
+    if {[catch {uplevel #0 $cmd} res]} {
+      catch { bgerror $res }
+      set res {}
+    }
+  }
+  send [list ret "t[u8 $res]"]
+}

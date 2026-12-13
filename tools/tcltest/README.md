@@ -14,8 +14,10 @@ plain `tclsh` instead, and the library is reached through a pipe:
   (deleting and copying databases and directories, writing corrupt bytes
   into them, truncating them, making symbolic links with `file link` or
   `exec ln -s`) go through the server too, so the replay does them at the
-  same moment.  Testfixture commands for fault injection,
-  custom VFSes and the like are stubs, or missing; a test file stops at
+  same moment.  `testvfs` (a VFS whose methods call a TCL script) is
+  there: `tvfs.c` in the C server, `src/tvfs.rs` in the port's, and the
+  script is called back over the pipe.  Other testfixture commands for
+  fault injection and the like are stubs, or missing; a test file stops at
   the first one it needs.
 * `server.c` is the server, built on the C library.  It logs every
   request and reply.
@@ -40,7 +42,7 @@ EXTDIR=<sqlite>/ext ./record.sh /tmp/tclsrv_c <sqlite>/test /tmp/clogs ../../cra
 3 GB database) in `/tmp/sqlite-tcltest/<name>` with `TZ=UTC`, then cuts
 each log to its first megabyte and gzips it into `crates/tcltest/logs`.
 `<name>.out` in the log directory is the test's own output (with C, about
-447,000 test cases run; 934 of the 1,225 files run to their end, the
+458,000 test cases run; 954 of the 1,225 files run to their end, the
 others stop at a testfixture command the harness does not have).
 `testapi.tcl` has the testfixture commands of the C API (`test1.c`); the
 shared cache, which the port leaves out, is never turned on.
@@ -62,3 +64,9 @@ test directory when that test starts: `server.c` to
 `/tmp/tcltest-snapshot-c`, `tclreplay` to `/tmp/tcltest-snapshot`.  From
 there the statements of the test can be run on a copy of the database
 with each library to find where they part.
+
+`TVFS_TRACE` traces the calls a `testvfs` can fail, with the test names:
+`server.c` appends them to the file it names, `tclreplay` prints them to
+stderr.  Comparing the two shows the first call where C and the port
+part, which is how a fault-injection test that gives a different error
+is found.

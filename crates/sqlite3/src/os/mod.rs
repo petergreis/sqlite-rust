@@ -397,6 +397,17 @@ pub enum FileControl {
     CommitPhaseTwo,
     /// `SQLITE_FCNTL_LOCK_TIMEOUT`: in: new timeout (ms); out: old.
     LockTimeout(i32),
+    /// `SQLITE_FCNTL_PRAGMA`: a PRAGMA the VFS may handle.  In: the name and
+    /// the value (if any); out: a result to return (or, with an error, its
+    /// message).  `SQLITE_NOTFOUND` lets SQLite handle the pragma.
+    Pragma {
+        /// The pragma's name.
+        name: Vec<u8>,
+        /// Its argument, if any.
+        value: Option<Vec<u8>>,
+        /// The result (or error message).
+        result: Option<Vec<u8>>,
+    },
     /// Any other opcode, with an integer argument (in/out).
     Other {
         /// The `SQLITE_FCNTL_*` opcode.
@@ -425,6 +436,7 @@ impl FileControl {
             FileControl::LockTimeout(_) => 34,
             FileControl::ExternalReader(_) => 40,
             FileControl::NullIo => 43,
+            FileControl::Pragma { .. } => 14,
             FileControl::Other { op, .. } => *op,
         }
     }
@@ -480,6 +492,13 @@ pub trait VfsFile: Send {
     /// `xDeviceCharacteristics`
     fn device_characteristics(&mut self) -> IoCap {
         IoCap(0)
+    }
+
+    /// `pMethods->iVersion`: 1 has no shared memory, 2 no memory mapping,
+    /// 3 (the default) everything.  The pager sets the mmap limit only on
+    /// a file of version 3.
+    fn io_version(&self) -> i32 {
+        3
     }
 
     /// Does this file support shared memory (has `xShmMap`)?

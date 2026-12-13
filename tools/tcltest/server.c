@@ -17,6 +17,8 @@
 #include <stdint.h>
 #include <sys/stat.h>
 #include <ftw.h>
+#include <stdarg.h>
+#include <stddef.h>
 
 typedef struct { int n, cap; char **z; int *len; } Frame;
 static FILE *logf = 0;
@@ -150,6 +152,8 @@ static int tclAuth(void *p, int code, const char *a1, const char *a2, const char
 static int rmEntry(const char *p, const struct stat *s, int t, struct FTW *w){
   (void)s; (void)t; (void)w; remove(p); return 0;
 }
+#include "tvfs.c"
+
 static void reply_rc(int rc){ Frame o={0}; fr_str(&o,"ok"); fr_int(&o,rc); send(&o); fr_free(&o); }
 
 /* Handle one request; returns 0 at a "ret"/"reterr" (left in *f). */
@@ -322,6 +326,7 @@ static int handle(Frame *f){
   }else if(!strcmp(c,"note")){        /* the name of the test that starts */
     /* TCLTEST_SNAPSHOT=NAME: copy the test directory's files when test NAME
     ** starts (compare with tclreplay's snapshot of the port). */
+    if( tvfsTrace() ){ fprintf(tvfsTrace(), "%s...\n", f->z[1]); fflush(tvfsTrace()); }
     const char *z = getenv("TCLTEST_SNAPSHOT");
     if( z && !strcmp(z, f->z[1]) ){
       if( system("rm -rf /tmp/tcltest-snapshot-c && mkdir -p /tmp/tcltest-snapshot-c"
@@ -367,6 +372,8 @@ static int handle(Frame *f){
     reply_rc(mkdir(f->z[1], 0777)!=0); return 1;
   }else if(!strcmp(c,"ftruncate")){
     reply_rc(truncate(f->z[1], atol(f->z[2]))); return 1;
+  }else if(!strncmp(c,"tvfs",4)){
+    tvfsRequest(f, &o);
   }else{
     fr_str(&o,"err"); fr_int(&o,1); fr_str(&o,"harness: unknown request");
   }
@@ -388,10 +395,13 @@ static int serve(Frame *done){
 ** TZ=UTC), so date('now') gives the same result in every run. */
 static int fixedTime(sqlite3_vfs *v, sqlite3_int64 *p){ (void)v; *p = 212663836800000LL; return 0; }
 
+static int fixedTimeReal(sqlite3_vfs *v, double *p){ (void)v; *p = 212663836800000LL/86400000.0; return 0; }
+
 int main(int argc, char **argv){
   if(argc>1) logf = fopen(argv[1],"wb");
   sqlite3_initialize();
   sqlite3_vfs_find(0)->xCurrentTimeInt64 = fixedTime;
+  sqlite3_vfs_find(0)->xCurrentTime = fixedTimeReal;   /* (testvfs uses it) */
   sqlite3_test_control(SQLITE_TESTCTRL_PRNG_SEED, 1, (sqlite3*)0);
   Frame d = {0};
   serve(&d);

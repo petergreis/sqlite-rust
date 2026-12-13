@@ -18,6 +18,7 @@
 #![allow(clippy::missing_panics_doc)]
 
 pub mod inflate;
+mod tvfs;
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -99,7 +100,17 @@ struct State {
 /// The first handle of a zombie connection.
 const ZOMBIE_BASE: usize = 1 << 30;
 
+/// The test VFSes ("testvfs"), by name: the VFS and its registration.
+type TvfsMap = std::collections::HashMap<
+    String,
+    (
+        std::sync::Arc<tvfs::TestVfs>,
+        std::sync::Arc<dyn sqlite3::os::Vfs>,
+    ),
+>;
+
 thread_local! {
+    static TVFS: RefCell<TvfsMap> = RefCell::new(TvfsMap::new());
     static STATE: RefCell<State> = RefCell::new(State::default());
     static IO: RefCell<Option<Box<dyn Io>>> = RefCell::new(None);
 }
@@ -663,6 +674,37 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             });
             ok_rc(ErrorCode::OK)
         }
+        b"tvfs_new" => {
+            // tvfs_new NAME NOSHM FULLSHM DEFAULT IVERSION MXPATHNAME SZOSFILE
+            let name = text(&f, 1);
+            if let Some((_, old)) = TVFS.with(|t| t.borrow_mut().remove(&name)) {
+                sqlite3::os::vfs_unregister(&old);
+            }
+            let (t, v) = tvfs::TestVfs::create(
+                &name,
+                num(&f, 2) != 0,
+                num(&f, 3) != 0,
+                num(&f, 4) != 0,
+                num(&f, 5) as i32,
+                num(&f, 6) as i32,
+            );
+            TVFS.with(|m| m.borrow_mut().insert(name, (t, v)));
+            vec![s("ok"), Vec::new()]
+        }
+        b"tvfs" => {
+            let name = text(&f, 1);
+            let Some((t, v)) = TVFS.with(|m| m.borrow().get(&name).cloned()) else {
+                send(vec![s("err"), int(1), s("no such testvfs")]);
+                return Ok(());
+            };
+            if f.get(2).map(Vec::as_slice) == Some(b"delete") {
+                sqlite3::os::vfs_unregister(&v);
+                TVFS.with(|m| m.borrow_mut().remove(&name));
+                vec![s("ok"), Vec::new()]
+            } else {
+                tvfs::request(&t, &f)
+            }
+        }
         b"testctrl" => {
             // sqlite3_test_control: SQLITE_TESTCTRL_INTERNAL_FUNCTIONS (17),
             // SQLITE_TESTCTRL_IMPOSTER (25) and SQLITE_TESTCTRL_SORTER_MMAP
@@ -947,6 +989,22 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
     Ok(())
 }
 
+/// Send a call back and serve requests until its reply comes (as for a
+/// collation, no connection is lent: the one being used is busy).
+pub(crate) fn call_back(f: Frame) -> Option<Frame> {
+    send(f);
+    let mut lent: Lent<'_> = None;
+    serve_until_ret(&mut lent)
+}
+
+/// Unregister the test VFSes (as a new server process starts without them).
+fn drop_test_vfses() {
+    let all: Vec<_> = TVFS.with(|t| t.borrow_mut().drain().collect());
+    for (_, (_, v)) in all {
+        sqlite3::os::vfs_unregister(&v);
+    }
+}
+
 /// Serve requests until the reply to a call back comes (returned), or the
 /// input ends (`None`).
 fn serve_until_ret(lent: &mut Lent<'_>) -> Option<Frame> {
@@ -1142,6 +1200,7 @@ pub fn replay(log: &[u8], paths: Vec<(Vec<u8>, Vec<u8>)>) -> ReplayResult {
     // Each log starts from a fresh server (what the last one left open is
     // dropped).
     STATE.with(|st| *st.borrow_mut() = State::default());
+    drop_test_vfses();
     let mut entries = parse_log(log);
     let truncated = entries.last().is_some_and(|e| e.0 == b'!');
     if truncated {
@@ -1250,6 +1309,9 @@ fn same_but_pointers(a: &Frame, b: &Frame) -> bool {
 /// test directory (the current one) to `/tmp/tcltest-snapshot`, to look at
 /// the state the port is in there.
 fn snapshot(test: &str) {
+    if std::env::var_os("TVFS_TRACE").is_some() {
+        eprintln!("{test}...");
+    }
     if std::env::var("TCLTEST_SNAPSHOT").ok().as_deref() != Some(test) {
         return;
     }

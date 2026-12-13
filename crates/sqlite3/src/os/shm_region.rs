@@ -43,6 +43,12 @@ impl ShmRegion {
         ShmRegion { mem, base, len }
     }
 
+    /// A region of `len` zeroed bytes of process-private memory (for a VFS
+    /// that keeps its shared memory itself, as the test VFS does).
+    pub fn heap(len: usize) -> Self {
+        ShmRegion::new(Arc::new(ShmMemory::heap(len)), 0, len)
+    }
+
     /// Size of the region in bytes.
     pub fn len(&self) -> usize {
         self.len

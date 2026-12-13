@@ -1705,7 +1705,7 @@ port (`tools/tcltest/README.md`):
   request and reply.  Both servers fix the time and seed the PRNG.
 * `crates/tcltest` is the server on the port, with the `tclsrv` binary
   (to run TCL tests on the port directly) and `tests/replay.rs`, which
-  replays every log (`crates/tcltest/logs`, cut to 1 MB each, 14 MB
+  replays every log (`crates/tcltest/logs`, cut to 1 MB each, 15 MB
   gzipped) and checks each reply against C's.  Logs listed in
   `known_differences.txt` must get at least as far as listed.
 
@@ -1715,20 +1715,42 @@ built with FTS5, R-Tree and Geopoly as the port has them.  The harness has
 the database commands of `tclsqlite.c` (with the authorizer) and, from
 `test1.c`, the statement API (`sqlite3_prepare*`, `sqlite3_step`,
 `sqlite3_column_*`, `sqlite3_bind_*`, ...), `sqlite3_open`/`close_v2`,
-`sqlite3_exec`, `sqlite3_db_config`, `sqlite3_limit` and a few test
-controls.  That runs about 447,000 test cases; 934 files run to their end,
-and the rest stop at a testfixture command the harness does not have:
-`testvfs` (VFSes written in TCL), `load_static_extension` (the extensions
-of `ext/misc`, not ported), the TCL virtual tables (`register_echo_module`,
-`register_tcl_module`), tests that start a second process
-(`do_multiclient_test`), and the FTS5 test commands (`sqlite3_fts5_*`, so
-the files of `ext/fts5/test` are not recorded yet).  All 1,225 logs replay
-to their end.  The C library is the reference, not the tests' expected
-results: where the harness differs from testfixture a test may fail on
-both sides alike.
+`sqlite3_exec`, `sqlite3_db_config`, `sqlite3_limit`, a few test
+controls and `testvfs` (`test_vfs.c`: a VFS whose methods call a TCL
+script, which can fail them with I/O errors, full disks or open errors,
+filter them and change the device characteristics).  `testvfs` is
+`tools/tcltest/tvfs.c` on the C side and `crates/tcltest/src/tvfs.rs` on
+the port; its script is called back over the pipe like a function.  With
+`TVFS_TRACE` set, both sides write each faultable method call and test
+name (C to the file it names, the port to stderr), to find where the two
+first part.  That runs about 458,000 test cases; 954 files run to their
+end, and the rest stop at a testfixture command the harness does not
+have: the TCL virtual tables (`register_echo_module`,
+`register_tcl_module`), `load_static_extension` (the extensions of
+`ext/misc`, not ported), tests that start a second process
+(`do_multiclient_test`), a long tail of single test commands
+(`sqlite3_blob_open`, `sqlite3_config`, `md5`, ...), and the FTS5 test
+commands (`sqlite3_fts5_*`, so the files of `ext/fts5/test` are not
+recorded yet).  All logs but one replay to their end: in `walvfs` a VFS
+script runs SQL on the connection whose call it is in, and the port's
+connection is borrowed for the whole call (a `&mut`), so it cannot be
+entered again from inside it.  The log is listed in
+`known_differences.txt`.  The C library is the reference, not the tests'
+expected results: where the harness differs from testfixture a test may
+fail on both sides alike.
 
 Fixed on the way:
 
+* Rolling back a journal: when writing a page to the database file
+  failed, `playback_one_page` returned at once and kept the reference it
+  had taken on the cached page, so the pager never went back to the
+  unlocked state and the next statement failed with the old error
+  (`btreefault`).
+* The memory-map size was given to a VFS of version 1 or 2, which has no
+  `xFetch`; a `VfsFile` now says its version (`io_version`).
+* `PRAGMA` names the database does not know are offered to the VFS first
+  (`SQLITE_FCNTL_PRAGMA`), which can answer them or fail them with its
+  own error.
 * Resolving a function call in ALTER TABLE's checks of the schema
   (`IN_RENAME_OBJECT`) did not treat a call with `FILTER` or an `ORDER BY`
   as an aggregate, so the subqueries in its `ORDER BY` were not resolved

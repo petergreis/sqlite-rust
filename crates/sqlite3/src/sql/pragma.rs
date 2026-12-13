@@ -358,8 +358,41 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
     ) {
         return;
     }
-    // (SQLITE_FCNTL_PRAGMA: no VFS of this port claims a pragma, so the
-    // file control says SQLITE_NOTFOUND.)
+    // Send SQLITE_FCNTL_PRAGMA to the database file (of "main" unless a
+    // schema was named): a VFS may handle the pragma itself.
+    let i_fcntl = if id2.n > 0 { i_db } else { 0 };
+    let mut fc = crate::os::FileControl::Pragma {
+        name: z_left.clone(),
+        value: z_right.clone(),
+        result: None,
+    };
+    let rc = match p.db.dbs.get_mut(i_fcntl).and_then(|d| d.bt.as_mut()) {
+        Some(bt) => bt.pager_mut().file_control(&mut fc),
+        // No file to ask (a schema without a btree, as the code-golden
+        // test builds): nothing handles the pragma.
+        None => Err(ErrorCode::NOTFOUND),
+    };
+    let crate::os::FileControl::Pragma { result, .. } = fc else {
+        unreachable!()
+    };
+    match rc {
+        Ok(()) => {
+            let v = p.vdbe();
+            v.set_num_cols(1);
+            v.set_col_name(0, 0, result.clone().unwrap_or_default());
+            return_single_text(p, result.as_deref());
+            return;
+        }
+        Err(e) if e != ErrorCode::NOTFOUND => {
+            if let Some(m) = result {
+                p.error_msg(String::from_utf8_lossy(&m));
+            }
+            p.n_err += 1;
+            p.rc = e;
+            return;
+        }
+        Err(_) => {}
+    }
     let Some(pragma) = pragma_locate(&z_left, p.explain_always) else {
         return;
     };
