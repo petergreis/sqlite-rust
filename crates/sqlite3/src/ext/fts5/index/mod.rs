@@ -22,6 +22,7 @@ use crate::vdbe::api::{prep, Statement};
 use crate::vdbe::blob::Blob;
 use crate::vdbe::exec::Step;
 
+pub(crate) mod debug;
 mod iter;
 mod write;
 
@@ -276,6 +277,11 @@ impl Structure {
             i += k;
             if n_total < n_merge || n_total < 0 {
                 return Err(ErrorCode::CORRUPT_VTAB);
+            }
+            // (C allocates the segments, 56 bytes each; it refuses requests
+            // over SQLITE_MAX_ALLOCATION_SIZE.)
+            if n_total as u64 * 56 > crate::malloc::MAX_ALLOCATION_SIZE {
+                return Err(ErrorCode::NOMEM);
             }
             n_segment -= n_total;
             let mut lvl = Level {

@@ -1966,8 +1966,7 @@ fn end_table_code(
     )
     .unwrap_or_default();
     let n_db = p.db.dbs.len();
-    p.vdbe()
-        .add_parse_schema_op(i_db as i32, Some(&String::from_utf8_lossy(&w)), 0, n_db);
+    p.vdbe().add_parse_schema_op(i_db as i32, Some(&w), 0, n_db);
     if t.tab_flags & tf::HAS_GENERATED != 0 {
         let q = mprintf_internal(
             i64::MAX,
@@ -2642,7 +2641,7 @@ fn create_index_inner(
             .unwrap_or_default();
             let n_db = p.db.dbs.len();
             let v = p.vdbe();
-            v.add_parse_schema_op(i_db as i32, Some(&String::from_utf8_lossy(&w)), 0, n_db);
+            v.add_parse_schema_op(i_db as i32, Some(&w), 0, n_db);
             v.add_op2(op::EXPIRE, 0, 1);
         }
         let addr = x.tnum as i32;

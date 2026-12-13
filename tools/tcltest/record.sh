@@ -7,10 +7,11 @@ here=$(cd "$(dirname "$0")" && pwd)
 server=$1; testdir=$2; logdir=$3; out=$4
 mkdir -p "$logdir" "$out"
 # Left out: bigsort (writes a 3 GB database).  EXTDIR, if set, is the
-# source tree's ext/: its R-Tree tests run too, with TESTDIR's tester.tcl.
+# source tree's ext/: its R-Tree and FTS5 tests run too, with TESTDIR's
+# tester.tcl.
 export TCLTEST_TESTDIR="$testdir"
 { ls "$testdir"/*.test | grep -v '/bigsort.test$'
-  [ -n "$EXTDIR" ] && ls "$EXTDIR"/rtree/*.test
+  [ -n "$EXTDIR" ] && ls "$EXTDIR"/rtree/*.test "$EXTDIR"/fts5/test/*.test
 } | xargs -P 2 -I{} "$here/run.sh" "$server" "$logdir" {}
 rm -f "$out"/*.log.gz
 for f in "$logdir"/*.log; do

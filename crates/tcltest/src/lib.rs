@@ -20,6 +20,7 @@
 mod devsym;
 mod echo;
 mod ext;
+mod fts5;
 mod hooks;
 pub mod inflate;
 mod md5;
@@ -276,7 +277,9 @@ fn with_two_dbs<R>(
 /// (tclsqlite's backup and restore), with the auto-extensions.
 pub(crate) fn open_aux(file: &str, flags: u32) -> Result<Connection, (ErrorCode, String)> {
     let mut db = Connection::open_v2(file, OpenFlags(flags), None)?;
-    let _ = sqlite3::ext::fts5::init(&mut db);
+    if let Ok(g) = sqlite3::ext::fts5::init(&mut db) {
+        sqlite3::ext::fts5::register_debug_functions(&mut db, &g);
+    }
     sqlite3::ext::rtree::init(&mut db);
     sqlite3::ext::rtree::geopoly::init(&mut db);
     if STATE.with(|st| st.borrow().autoinstall) {
@@ -418,8 +421,12 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                 (!vfs.is_empty()).then_some(vfs.as_str()),
             ) {
                 Ok(mut db) => STATE.with(|st| {
-                    // The extensions C has built in (sqlite3BuiltinExtensions).
-                    let _ = sqlite3::ext::fts5::init(&mut db);
+                    // The extensions C has built in (sqlite3BuiltinExtensions),
+                    // FTS5 with its debugging functions (SQLITE_FTS5_DEBUG).
+                    let g = sqlite3::ext::fts5::init(&mut db).ok();
+                    if let Some(g) = &g {
+                        sqlite3::ext::fts5::register_debug_functions(&mut db, g);
+                    }
                     sqlite3::ext::rtree::init(&mut db);
                     sqlite3::ext::rtree::geopoly::init(&mut db);
                     sqlite3::sql::dbstat::register(&mut db);
@@ -1494,6 +1501,7 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                 .is_err();
             vec![s("ok"), int(i64::from(rc))]
         }
+        c if c.starts_with(b"f5t") => fts5::request(c, &f, lent).unwrap_or_else(err_unknown),
         _ => err_unknown(),
     };
     send(reply);
@@ -1564,6 +1572,7 @@ pub fn serve(io: Box<dyn Io>) {
     sqlite3::os::set_alt_localtime(Some(sqlite3::os::gmtime));
     sqlite3::os::set_prng_seed(1);
     sqlite3::random::randomness(&mut []);
+    fts5::reset();
     IO.with(|x| *x.borrow_mut() = Some(io));
     let mut lent: Lent<'_> = None;
     serve_until_ret(&mut lent);

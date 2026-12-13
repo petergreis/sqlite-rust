@@ -352,6 +352,7 @@ impl Vdbe {
                 while n_vm_step >= n_progress_limit && db.progress_cb.is_some() {
                     n_progress_limit = n_progress_limit.saturating_add(u64::from(db.n_progress_ops));
                     if db.call_progress() {
+                        n_progress_limit = u64::MAX;
                         break $l Abort::Interrupt;
                     }
                 }
@@ -3238,16 +3239,44 @@ impl Vdbe {
             }
         };
 
-        // abort_due_to_error
+        // abort_due_to_error, then vdbe_return: the progress handler runs
+        // once more there (also after an error), and if it asks to stop the
+        // statement goes back through abort_due_to_error as interrupted.
+        let mut abort = abort;
+        loop {
+            let ret = self.abort_due_to_error(db, abort, pc, reset_schema_on_fault);
+            let mut fired = false;
+            while n_vm_step >= n_progress_limit && db.progress_cb.is_some() {
+                n_progress_limit = n_progress_limit.saturating_add(u64::from(db.n_progress_ops));
+                if db.call_progress() {
+                    n_progress_limit = u64::MAX;
+                    fired = true;
+                    break;
+                }
+            }
+            if fired {
+                abort = Abort::Interrupt;
+                continue;
+            }
+            self.counters[STMTSTATUS_VM_STEP] =
+                self.counters[STMTSTATUS_VM_STEP].wrapping_add(n_vm_step as u32);
+            return ret;
+        }
+    }
+
+    /// `abort_due_to_error` (nothing for a plain `vdbe_return`): the code
+    /// the statement returns.
+    fn abort_due_to_error(
+        &mut self,
+        db: &mut Connection,
+        abort: Abort,
+        pc: usize,
+        reset_schema_on_fault: i32,
+    ) -> ErrorCode {
         let rc = match abort {
             Abort::Error(ErrorCode::IOERR_CORRUPTFS) => ErrorCode::CORRUPT,
             Abort::Error(rc) => rc,
-            Abort::Return(rc) => {
-                // vdbe_return without abort_due_to_error.
-                self.counters[STMTSTATUS_VM_STEP] =
-                    self.counters[STMTSTATUS_VM_STEP].wrapping_add(n_vm_step as u32);
-                return rc;
-            }
+            Abort::Return(rc) => return rc,
             Abort::TooBig => {
                 self.set_error("string or blob too big");
                 ErrorCode::TOOBIG
@@ -3272,8 +3301,6 @@ impl Vdbe {
         if reset_schema_on_fault > 0 {
             db.reset_one_schema((reset_schema_on_fault - 1) as usize);
         }
-        self.counters[STMTSTATUS_VM_STEP] =
-            self.counters[STMTSTATUS_VM_STEP].wrapping_add(n_vm_step as u32);
         ErrorCode::ERROR
     }
 }

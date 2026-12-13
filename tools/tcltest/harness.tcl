@@ -69,6 +69,10 @@ namespace eval ::srv {
         vt      { callback_vt $r }
         tcl     { callback_tcl $r }
         hook    { callback_hook $r }
+        f5tcall { callback_f5tcall $r }
+        f5tcb   { callback_f5tcb $r }
+        f5tqp   { callback_f5tqp $r }
+        f5ttok  { callback_f5ttok $r }
         default { return $r }
       }
     }
@@ -324,7 +328,7 @@ proc ::db::eval {name level args} {
     set brk 0
     while 1 {
       set s [step $name $st types]
-      if {$s eq "done"} break
+      if {[lindex $s 0] eq "done"} break
       set vals [lindex $s 1]
       if {[llength $args] == 1} {
         lappend result {*}$vals
@@ -455,7 +459,7 @@ proc ::db::cmd {name sub args} {
       lassign $p st
       set s [step $name $st]
       finalize $name $st
-      if {$s eq "done"} { return {} }
+      if {[lindex $s 0] eq "done"} { return {} }
       return [lindex $s 1 0]
     }
     exists {
@@ -465,7 +469,7 @@ proc ::db::cmd {name sub args} {
       lassign $p st
       set s [step $name $st]
       finalize $name $st
-      return [expr {$s ne "done"}]
+      return [expr {[lindex $s 0] ne "done"}]
     }
     close {
       # closeIncrblobChannels
@@ -837,6 +841,7 @@ set ::argv0 [file normalize $::H(testfile)]
 
 # Plain tclsh has no testfixture-specific `puts` behaviour to keep.
 source [file join [file dirname [info script]] testapi.tcl]
+source [file join [file dirname [info script]] fts5.tcl]
 # tester.tcl's start-up (skipped, as ::cmdlinearg is set): the test
 # functions go in every connection.  (A child testfixture, see
 # ::harness_child_open, has the commands only.)

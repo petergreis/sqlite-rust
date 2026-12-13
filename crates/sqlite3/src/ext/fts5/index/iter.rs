@@ -211,9 +211,19 @@ impl SegIter {
     }
 
     /// `fts5SegIterAllocTombstone`
-    pub(super) fn alloc_tombstone(&mut self) {
+    pub(super) fn alloc_tombstone(&mut self, rc: &mut ErrorCode) {
         if let Some(s) = self.seg {
             if s.n_pg_tombstone > 0 {
+                // (sqlite3Fts5MallocZero of the array: C refuses requests
+                // over SQLITE_MAX_ALLOCATION_SIZE.)
+                let n_byte = 8 + 8 * (i64::from(s.n_pg_tombstone) + 1);
+                if *rc != ErrorCode::OK {
+                    return;
+                }
+                if n_byte as u64 > crate::malloc::MAX_ALLOCATION_SIZE {
+                    *rc = ErrorCode::NOMEM;
+                    return;
+                }
                 let mut t = TombArray::default();
                 t.pages.resize_with(s.n_pg_tombstone as usize, || None);
                 self.tomb = Some(Arc::new(Mutex::new(t)));
@@ -245,7 +255,7 @@ impl SegIter {
             it.i_pgidx_off = it.leaf().sz_leaf + 1;
             it.load_term(ix, 0);
             it.load_npos(ix);
-            it.alloc_tombstone();
+            it.alloc_tombstone(&mut ix.p.rc);
         }
         it
     }
@@ -754,7 +764,7 @@ impl SegIter {
         }
         it.set_next(ix);
         if flags & query::SCANONETERM == 0 {
-            it.alloc_tombstone();
+            it.alloc_tombstone(&mut ix.p.rc);
         }
         it
     }
@@ -933,7 +943,9 @@ pub(super) fn chunk_iterate(
     seg: &mut SegIter,
     x: &mut dyn FnMut(&mut Ix<'_>, &[u8]),
 ) {
-    let mut n_rem = seg.n_pos.max(0) as usize;
+    // (Signed, as in C: an offset past the end of the page makes the first
+    // chunk negative, which leaves more to read.)
+    let mut n_rem = seg.n_pos as isize;
     let mut pgno = seg.i_leaf_pgno;
     let pgno_save = if seg.flags & SEGITER_REVERSE == 0 {
         pgno + 1
@@ -942,9 +954,9 @@ pub(super) fn chunk_iterate(
     };
     {
         let leaf = seg.leaf.as_ref().expect("a leaf");
-        let n_chunk = n_rem.min(leaf.sz_leaf.saturating_sub(seg.i_leaf_offset));
+        let n_chunk = n_rem.min(leaf.sz_leaf as isize - seg.i_leaf_offset as isize);
         let start = seg.i_leaf_offset.min(leaf.p.len());
-        let end = (start + n_chunk).min(leaf.p.len());
+        let end = (start + n_chunk.max(0) as usize).min(leaf.p.len());
         x(ix, &leaf.p[start..end]);
         n_rem -= n_chunk;
     }
@@ -957,8 +969,8 @@ pub(super) fn chunk_iterate(
         let Some(data) = ix.leaf_read(segment_rowid(s.i_segid, pgno)) else {
             break;
         };
-        let n_chunk = n_rem.min(data.sz_leaf - 4);
-        x(ix, &data.p[4..4 + n_chunk]);
+        let n_chunk = n_rem.min(data.sz_leaf as isize - 4);
+        x(ix, &data.p[4..4 + n_chunk.max(0) as usize]);
         n_rem -= n_chunk;
         if pgno == pgno_save {
             seg.next_leaf = Some(data);

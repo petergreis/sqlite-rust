@@ -163,6 +163,7 @@ static int rmEntry(const char *p, const struct stat *s, int t, struct FTW *w){
 #include "backup.c"
 #include "hooks.c"
 #include "test1func.c"
+#include "fts5.c"
 #include "blob.c"
 #include "devsym.c"
 
@@ -576,6 +577,20 @@ static int handle(Frame *f){
     echoRegister(f, &o);
   }else if(!strcmp(c,"declarevtab")){
     echoDeclareRequest(f, &o);
+  }else if(!strcmp(c,"f5tapi")){
+    f5tApiRequest(f, &o);
+  }else if(!strcmp(c,"f5tfunc")){
+    f5tCreateFunction(f, &o);
+  }else if(!strcmp(c,"f5ttokenize")){
+    f5tTokenizeRequest(f, &o);
+  }else if(!strcmp(c,"f5tcreatetok")){
+    f5tCreateTokRequest(f, &o);
+  }else if(!strcmp(c,"f5ttoken")){
+    f5tTokenRequest(f, &o);
+  }else if(!strcmp(c,"f5tlocale")){
+    f5tLocaleRequest(&o);
+  }else if(!strcmp(c,"f5treg")){
+    f5tRegRequest(f, &o);
   }else if(!strcmp(c,"bestindex")){
     tvtBestIndexRequest(f, &o);
   }else{

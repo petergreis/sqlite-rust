@@ -635,8 +635,8 @@ impl Vdbe {
     }
 
     /// `sqlite3VdbeLoadString`
-    pub fn load_string(&mut self, dest: i32, z: &str) -> i32 {
-        self.add_op4(op::STRING8, 0, dest, 0, P4::str(z))
+    pub fn load_string(&mut self, dest: i32, z: impl AsRef<[u8]>) -> i32 {
+        self.add_op4(op::STRING8, 0, dest, 0, P4::str(z.as_ref()))
     }
 
     /// `sqlite3VdbeMultiLoad`: load the values into consecutive registers
@@ -731,14 +731,8 @@ impl Vdbe {
     /// `sqlite3VdbeAddParseSchemaOp`: reparse the schema of database
     /// `i_db` (the entries matching `where_` if given); marks all `n_db`
     /// databases as used.
-    pub fn add_parse_schema_op(&mut self, i_db: i32, where_: Option<&str>, p5: u16, n_db: usize) {
-        self.add_op4(
-            op::PARSE_SCHEMA,
-            i_db,
-            0,
-            0,
-            P4::str_n(where_.map(str::as_bytes), 0),
-        );
+    pub fn add_parse_schema_op(&mut self, i_db: i32, where_: Option<&[u8]>, p5: u16, n_db: usize) {
+        self.add_op4(op::PARSE_SCHEMA, i_db, 0, 0, P4::str_n(where_, 0));
         self.change_p5(p5);
         for j in 0..n_db {
             self.uses_btree(j);

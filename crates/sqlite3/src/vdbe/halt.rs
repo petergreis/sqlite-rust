@@ -278,10 +278,6 @@ impl Vdbe {
 /// `xSync` that fails leaves its message in `err_msg` (the statement's,
 /// as `sqlite3VtabImportErrmsg` does).
 pub fn vdbe_commit(db: &mut Connection, err_msg: &mut Option<Vec<u8>>) -> Result<()> {
-    // (The b-trees read `db->nVdbeRead` when their transactions end.)
-    for i in 0..db.dbs.len() {
-        db.sync_btree_config(i);
-    }
     // The xSync of the virtual tables written, first (it may add a
     // database to the transaction).
     if let Err(e) = crate::sql::vtab::sync(db) {
@@ -289,6 +285,11 @@ pub fn vdbe_commit(db: &mut Connection, err_msg: &mut Option<Vec<u8>>) -> Result
             *err_msg = e.msg;
         }
         return Err(e.code);
+    }
+    // (The b-trees read `db->nVdbeRead` when their transactions end: after
+    // the xSyncs, whose own statements leave their snapshot otherwise.)
+    for i in 0..db.dbs.len() {
+        db.sync_btree_config(i);
     }
     // aMJNeeded: which journal modes need a super-journal.
     let mj_needed = |mode: u8| {

@@ -2219,7 +2219,7 @@ impl Ix<'_> {
                             new.seg[k].tomb = Some(t);
                         }
                     } else {
-                        new.seg[k].alloc_tombstone();
+                        new.seg[k].alloc_tombstone(&mut self.p.rc);
                     }
                     k += 1;
                     if !self.ok() {

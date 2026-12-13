@@ -279,8 +279,7 @@ pub fn finish_trigger(p: &mut Parse, steps: Vec<TriggerStep>, all: Token) {
         )
         .unwrap_or_default();
         let n_db = p.db.dbs.len();
-        p.vdbe()
-            .add_parse_schema_op(i_db as i32, Some(&String::from_utf8_lossy(&w)), 0, n_db);
+        p.vdbe().add_parse_schema_op(i_db as i32, Some(&w), 0, n_db);
         return;
     }
     let (i_tab_db, table) = (trig.i_tab_db, trig.table.clone());

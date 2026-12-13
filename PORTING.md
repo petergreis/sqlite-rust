@@ -1706,7 +1706,7 @@ port (`tools/tcltest/README.md`):
   request and reply.  Both servers fix the time and seed the PRNG.
 * `crates/tcltest` is the server on the port, with the `tclsrv` binary
   (to run TCL tests on the port directly) and `tests/replay.rs`, which
-  replays every log (`crates/tcltest/logs`, cut to 1 MB each, 17 MB
+  replays every log (`crates/tcltest/logs`, cut to 1 MB each, 23 MB
   gzipped) and checks each reply against C's.  Logs listed in
   `known_differences.txt` must get at least as far as listed.
 
@@ -1774,16 +1774,55 @@ over the pipe:
   differs from the expected text (it compares the words, numbers to 15
   digits); the harness reads the test files as UTF-8.
 
-That runs about 821,000 test cases (432,000 before these modules, counted
-the same way); 1,111 files run to their end (954 before), and the rest stop
+* The FTS5 tests of `ext/fts5/test` (148 files): `tools/tcltest/fts5.tcl`
+  and `fts5.c` (`crates/tcltest/src/fts5.rs` on the port) give them
+  `sqlite3_fts5_create_function` (auxiliary functions written in TCL,
+  with the `xColumnText`, `xInst`, `xQueryPhrase`, ... commands of their
+  API handle), `sqlite3_fts5_create_tokenizer` (TCL tokenizers, with a
+  parent tokenizer for `-v2`), `sqlite3_fts5_tokenize`,
+  `sqlite3_fts5_token`, `sqlite3_fts5_locale` and the test modules
+  `fts5_test_mi.c` (`matchinfo`) and `fts5_test_tok.c` (`fts5tokenize`),
+  ported to Rust.  The port has FTS5's debug functions
+  (`SQLITE_FTS5_DEBUG`: `fts5_decode`, `fts5_decode_none`, `fts5_rowid`,
+  `fts5_expr`, `fts5_expr_tcl`, `fts5_isalnum`, `fts5_fold` and the
+  `fts5_structure` table), registered by
+  `ext::fts5::register_debug_functions`, and `ext::fts5::api_from_db`
+  gets a connection's `fts5_api` as C's `SELECT fts5(?1)` does.
+
+Running them found these differences in the port, now fixed:
+
+* A commit took its count of active readers before the virtual tables'
+  `xSync`, whose own statements left it stale, so after an FTS5 write the
+  connection kept a read lock until its next statement and other
+  connections got `SQLITE_BUSY` (`vdbe_commit`).
+* `OP_ParseSchema` and the vtab name of `OP_VCreate` were built from the
+  SQL text through a lossy UTF-8 conversion: a `CREATE` whose text is not
+  valid UTF-8 (a lone surrogate in a tokenizer argument) then found no
+  schema row and failed as corrupt.  They take the bytes now.
+* The progress handler is called again when a statement returns, also
+  after an error, as C's `vdbe_return` does, and not again after it has
+  interrupted; the schema is read by the same program as C's (with its
+  `Noop`), so a progress handler is called as many times.
+* FTS5: `snippet()` of a column with no text (a contentless table) is
+  NULL; an error in one column of `snippet()` follows C (a later column can
+  clear it); a position list that runs past its page is corrupt; a
+  structure or tombstone too big to allocate is `SQLITE_NOMEM`; a sorter
+  error keeps no message.
+
+That runs about 699,000 test cases (counted as each file counts them: its
+final "errors out of N tests" line, or the tests it ran before it
+stopped; the 821,000 given before were counted another way), 59,000 of
+them FTS5's; 1,257 of the 1,373 files run to their end, and the rest stop
 at a testfixture command the harness does not have: a long tail of single
 test commands (`register_tclvar_module`, `btree_from_db`,
 `test_sqlite3_log`, the memory and fault-injection commands, ...), the
 extensions that need what the port lacks (`zipfile` needs zlib, `amatch`
-FTS3) or are not ported yet (`fileio`), tests that run another program,
-and the FTS5 test commands (`sqlite3_fts5_*`, so the files of
-`ext/fts5/test` are not recorded yet).  All logs but four replay to their
-end:
+FTS3) or are not ported yet (`fileio`), and tests that run another
+program.  Of the FTS5 files, `fts5fault1`, `fts5faultE` and `fts5faultF`
+stop at the I/O fault injection, `fts5unicode3` needs the scripts of
+`ext/fts3/unicode` (not in the recording's copy of `ext/`), and
+`fts5bigtok2` needs more memory than the recording machine has.  All logs but four replay to
+their end:
 
 * `dbstatus` and `lookaside`: the port has no lookaside allocator and does
   not measure memory per connection, so `sqlite3_db_status` gives zero

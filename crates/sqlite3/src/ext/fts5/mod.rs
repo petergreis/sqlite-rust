@@ -18,6 +18,7 @@ use crate::error::ErrorCode;
 
 mod aux;
 mod config;
+mod debug;
 mod expr;
 mod hash;
 mod index;
@@ -354,6 +355,46 @@ impl Termset {
 /// `sqlite3_mprintf` for the FTS5 code.
 pub(crate) fn mprintf(fmt: &[u8], args: &[crate::printf::Arg<'_>]) -> Vec<u8> {
     crate::printf::mprintf_internal(i64::MAX, fmt, args).unwrap_or_default()
+}
+
+pub use debug::register_debug_functions;
+
+/// What `SELECT fts5(?1)` fills in when `?1` is bound to one with
+/// [`crate::vdbe::Statement::bind_pointer`] and the type `"fts5_api_ptr"`:
+/// the connection's FTS5 (C's `fts5_api` pointer, see [`api_from_db`]).
+pub type ApiSlot = Mutex<Option<Arc<Fts5Global>>>;
+
+/// `fts5_api_from_db()` of the FTS5 documentation: the FTS5 of `db`, from
+/// `SELECT fts5(?1)`; the code of the statement if it fails, and `None`
+/// if `fts5()` is not FTS5's.  `legacy` prepares it with
+/// `sqlite3_prepare()` rather than `sqlite3_prepare_v2()`.
+pub fn api_from_db(
+    db: &mut crate::connection::Connection,
+    legacy: bool,
+) -> Result<Option<Arc<Fts5Global>>, ErrorCode> {
+    let sql: &[u8] = b"SELECT fts5(?1)";
+    let r = if legacy {
+        db.prepare_legacy(sql)
+    } else {
+        db.prepare_v2(sql)
+    };
+    let mut st = match r {
+        Ok((Some(st), _)) => st,
+        Ok((None, _)) => return Ok(None),
+        Err(rc) => return Err(rc),
+    };
+    let slot: Arc<ApiSlot> = Arc::new(Mutex::new(None));
+    st.bind_pointer(db, 1, slot.clone(), "fts5_api_ptr");
+    let _ = st.step(db);
+    let rc = st.finalize(db);
+    if rc != ErrorCode::OK {
+        return Err(rc);
+    }
+    let g = slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
+    Ok(g)
 }
 
 /// `sqlite3Fts5Init`: register FTS5 on `db`: the `fts5` and `fts5vocab`

@@ -235,22 +235,38 @@ fn snippet_score(
     i_col: i32,
     i_pos: i32,
     n_token: i64,
-) -> Result<(i32, i32), ErrorCode> {
+    rc: &mut ErrorCode,
+) -> (i32, i32) {
     let mut n_score = 0;
     let mut i_first = -1i64;
     let mut i_last = 0i64;
     let i_end = i64::from(i_pos) + n_token;
-    let n_inst = api.inst_count()?;
-    for i in 0..n_inst {
-        let (ip, ic, io) = api.inst(i)?;
-        if ic == i_col && io >= i_pos && i64::from(io) < i_end {
-            n_score += if seen[ip as usize] { 1 } else { 1000 };
-            seen[ip as usize] = true;
-            if i_first < 0 {
-                i_first = i64::from(io);
-            }
-            i_last = i64::from(io) + i64::from(api.phrase_size(ip));
+    let n_inst = match api.inst_count() {
+        Ok(n) => {
+            *rc = ErrorCode::OK;
+            n
         }
+        Err(e) => {
+            *rc = e;
+            0
+        }
+    };
+    let mut i = 0;
+    while i < n_inst && *rc == ErrorCode::OK {
+        match api.inst(i) {
+            Ok((ip, ic, io)) => {
+                if ic == i_col && io >= i_pos && i64::from(io) < i_end {
+                    n_score += if seen[ip as usize] { 1 } else { 1000 };
+                    seen[ip as usize] = true;
+                    if i_first < 0 {
+                        i_first = i64::from(io);
+                    }
+                    i_last = i64::from(io) + i64::from(api.phrase_size(ip));
+                }
+            }
+            Err(e) => *rc = e,
+        }
+        i += 1;
     }
     let mut i_adj = i_first - (n_token - (i_last - i_first)) / 2;
     if i_adj + n_token > i64::from(n_docsize) {
@@ -259,14 +275,30 @@ fn snippet_score(
     if i_adj < 0 {
         i_adj = 0;
     }
-    Ok((n_score, i_adj as i32))
+    (n_score, i_adj as i32)
 }
 
 /// `fts5SnippetFunction`
 struct SnippetFn;
 
+/// `rc = X` in C, for an API call: its value, and the code it leaves.
+fn try_rc<T: Default>(r: Result<T, ErrorCode>, rc: &mut ErrorCode) -> T {
+    match r {
+        Ok(v) => {
+            *rc = ErrorCode::OK;
+            v
+        }
+        Err(e) => {
+            *rc = e;
+            T::default()
+        }
+    }
+}
+
 impl SnippetFn {
-    fn run(api: &mut Fts5Context<'_>, args: &mut [Mem]) -> Result<Vec<u8>, ErrorCode> {
+    /// As C, an error of one column's scoring is forgotten when a later
+    /// column is looked at (each step there sets `rc` afresh).
+    fn run(api: &mut Fts5Context<'_>, args: &mut [Mem]) -> Result<Option<Vec<u8>>, ErrorCode> {
         let n_col = api.column_count();
         let i_col = clamped_int(&args[0]);
         let mut h = Highlight {
@@ -283,18 +315,31 @@ impl SnippetFn {
         let mut n_col_size = 0;
         let n_phrase = api.phrase_count().max(0) as usize;
         let mut seen = vec![false; n_phrase];
-        let n_inst = api.inst_count()?;
+        let mut rc = ErrorCode::OK;
+        let n_inst = match api.inst_count() {
+            Ok(n) => n,
+            Err(e) => {
+                rc = e;
+                0
+            }
+        };
 
         for i in 0..n_col {
             if i_col >= 0 && i_col != i {
                 continue;
             }
-            let doc = api.column_text(i)?.unwrap_or_default();
-            let loc = api.column_locale(i)?;
+            let doc = try_rc(api.column_text(i), &mut rc).unwrap_or_default();
+            if rc != ErrorCode::OK {
+                break;
+            }
+            let loc = try_rc(api.column_locale(i), &mut rc);
+            if rc != ErrorCode::OK {
+                break;
+            }
             // fts5SentenceFinderCb
             let mut first: Vec<i32> = Vec::new();
             let mut i_pos = 0;
-            let rc = api.tokenize(&doc, loc.as_deref(), &mut |tf, _t, start, _end| {
+            rc = api.tokenize(&doc, loc.as_deref(), &mut |tf, _t, start, _end| {
                 if tf & TOKEN_COLOCATED == 0 {
                     if i_pos > 0 {
                         let mut c = 0u8;
@@ -317,26 +362,42 @@ impl SnippetFn {
                 ErrorCode::OK
             });
             if rc != ErrorCode::OK {
-                return Err(rc);
+                break;
             }
-            let n_docsize = api.column_size(i)?;
-            for ii in 0..n_inst {
-                let (_ip, ic, io) = api.inst(ii)?;
+            let n_docsize = try_rc(api.column_size(i), &mut rc);
+            if rc != ErrorCode::OK {
+                break;
+            }
+            let (mut ic, mut io) = (0, 0);
+            let mut ii = 0;
+            while rc == ErrorCode::OK && ii < n_inst {
+                match api.inst(ii) {
+                    Ok((_ip, c, o)) => {
+                        ic = c;
+                        io = o;
+                    }
+                    Err(e) => rc = e,
+                }
+                ii += 1;
                 if ic != i {
                     continue;
                 }
                 if io > n_docsize {
-                    return Err(ErrorCode::CORRUPT_VTAB);
+                    rc = ErrorCode::CORRUPT_VTAB;
+                }
+                if rc != ErrorCode::OK {
+                    continue;
                 }
                 seen.fill(false);
-                let (n_score, i_adj) = snippet_score(api, n_docsize, &mut seen, i, io, n_token)?;
-                if n_score > n_best_score {
+                let (n_score, i_adj) =
+                    snippet_score(api, n_docsize, &mut seen, i, io, n_token, &mut rc);
+                if rc == ErrorCode::OK && n_score > n_best_score {
                     n_best_score = n_score;
                     i_best_col = i;
                     i_best_start = i_adj;
                     n_col_size = n_docsize;
                 }
-                if !first.is_empty() && i64::from(n_docsize) > n_token {
+                if rc == ErrorCode::OK && !first.is_empty() && i64::from(n_docsize) > n_token {
                     let mut jj = 0;
                     while jj < first.len() - 1 {
                         if first[jj + 1] > io {
@@ -346,10 +407,11 @@ impl SnippetFn {
                     }
                     if first[jj] < io {
                         seen.fill(false);
-                        let (mut n_score, _) =
-                            snippet_score(api, n_docsize, &mut seen, i, first[jj], n_token)?;
+                        let (mut n_score, _) = snippet_score(
+                            api, n_docsize, &mut seen, i, first[jj], n_token, &mut rc,
+                        );
                         n_score += if first[jj] == 0 { 120 } else { 100 };
-                        if n_score > n_best_score {
+                        if rc == ErrorCode::OK && n_score > n_best_score {
                             n_best_score = n_score;
                             i_best_col = i;
                             i_best_start = first[jj];
@@ -360,37 +422,55 @@ impl SnippetFn {
             }
         }
 
-        let input = api.column_text(i_best_col)?;
-        if n_col_size == 0 {
-            n_col_size = api.column_size(i_best_col)?;
+        let mut input = None;
+        // (A NULL column, as in a contentless table, gives a NULL snippet.)
+        let mut is_null = true;
+        if rc == ErrorCode::OK {
+            input = try_rc(api.column_text(i_best_col), &mut rc);
+        }
+        if rc == ErrorCode::OK && n_col_size == 0 {
+            n_col_size = try_rc(api.column_size(i_best_col), &mut rc);
         }
         if let Some(input) = input {
+            is_null = false;
             h.input = input;
-            h.iter = CInstIter::new(api, i_best_col)?;
+            if rc == ErrorCode::OK {
+                match CInstIter::new(api, i_best_col) {
+                    Ok(it) => h.iter = it,
+                    Err(e) => rc = e,
+                }
+            }
             h.i_range_start = i_best_start;
             h.i_range_end = i_best_start + n_token as i32 - 1;
-            if i_best_start > 0 {
+            if i_best_start > 0 && rc == ErrorCode::OK {
                 h.append(Some(&ellips));
             }
-            while h.iter.i_start >= 0 && h.iter.i_start < i_best_start {
+            while h.iter.i_start >= 0 && h.iter.i_start < i_best_start && rc == ErrorCode::OK {
                 h.iter.next();
             }
-            let loc = api.column_locale(i_best_col)?;
-            let rc = highlight_tokens(api, &mut h, loc.as_deref());
-            if rc != ErrorCode::OK {
-                return Err(rc);
+            let mut loc = None;
+            if rc == ErrorCode::OK {
+                loc = try_rc(api.column_locale(i_best_col), &mut rc);
             }
-            if h.b_open {
-                let c = h.close.clone();
-                h.append(c.as_deref());
+            if rc == ErrorCode::OK {
+                rc = highlight_tokens(api, &mut h, loc.as_deref());
             }
-            if h.i_range_end >= n_col_size - 1 {
-                h.append_rest();
-            } else {
-                h.append(Some(&ellips));
+            if rc == ErrorCode::OK {
+                if h.b_open {
+                    let c = h.close.clone();
+                    h.append(c.as_deref());
+                }
+                if h.i_range_end >= n_col_size - 1 {
+                    h.append_rest();
+                } else {
+                    h.append(Some(&ellips));
+                }
             }
         }
-        Ok(h.out)
+        if rc != ErrorCode::OK {
+            return Err(rc);
+        }
+        Ok((!is_null).then_some(h.out))
     }
 }
 
@@ -400,7 +480,8 @@ impl AuxFunction for SnippetFn {
             return err_msg("wrong number of arguments to function snippet()");
         }
         match SnippetFn::run(api, args) {
-            Ok(out) => Ok(Mem::from_text(&out, Encoding::Utf8)),
+            Ok(Some(out)) => Ok(Mem::from_text(&out, Encoding::Utf8)),
+            Ok(None) => Ok(Mem::null()),
             Err(rc) => Err((rc, None)),
         }
     }

@@ -231,18 +231,21 @@ fn exec_table_scan(
     let n = cols.len() as i32;
     // (A new program starts with its OP_Init.)
     let mut v = Vdbe::new();
-    // Init / OpenRead / Rewind / Column... / ResultRow / Next / Halt /
-    // Transaction / Goto, as C codes the SELECT (while a schema is read,
-    // OP_Transaction does not check the schema cookie: P5 is 0).
-    let end = 3 + n + 3;
+    // Init / Noop / OpenRead / Rewind / Column... / ResultRow / Next /
+    // Halt / Transaction / Goto, as C codes the SELECT (the Noop is the
+    // sorter that ORDER BY rowid did not need; while a schema is read,
+    // OP_Transaction does not check the schema cookie: P5 is 0).  The ops
+    // count matters to a progress handler.
+    let end = 4 + n + 3;
     v.ops[0].p2 = end;
+    v.add_op2(op::NOOP, 1, n + 2);
     v.add_op4_int(op::OPEN_READ, 0, root as i32, i_db as i32, n_field);
     v.add_op2(op::REWIND, 0, end - 1);
     for (k, &c) in cols.iter().enumerate() {
         v.add_op3(op::COLUMN, 0, c, k as i32 + 1);
     }
     v.add_op2(op::RESULT_ROW, 1, n);
-    v.add_op2(op::NEXT, 0, 3);
+    v.add_op2(op::NEXT, 0, 4);
     v.change_p5(1);
     v.add_op0(op::HALT);
     let d = &db.dbs[i_db];

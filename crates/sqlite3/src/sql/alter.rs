@@ -215,7 +215,7 @@ pub fn rename_table(p: &mut Parse, src: &SrcList, name: &Token) {
     if let Some(vt) = vtab {
         p.n_mem += 1;
         let i = p.n_mem;
-        p.vdbe().load_string(i, &String::from_utf8_lossy(&z_name));
+        p.vdbe().load_string(i, &z_name);
         p.vdbe()
             .add_op4(op::V_RENAME, i, 0, 0, crate::vdbe::program::P4::Vtab(vt));
     }

@@ -166,11 +166,10 @@ pub fn finish_parse(p: &mut Parse, end: Option<&Token>) {
         )
         .unwrap_or_default();
         let n_db = p.db.dbs.len();
-        p.vdbe()
-            .add_parse_schema_op(i_db as i32, Some(&String::from_utf8_lossy(&w)), 0, n_db);
+        p.vdbe().add_parse_schema_op(i_db as i32, Some(&w), 0, n_db);
         p.n_mem += 1;
         let i_reg = p.n_mem;
-        p.vdbe().load_string(i_reg, &String::from_utf8_lossy(&name));
+        p.vdbe().load_string(i_reg, &name[..]);
         p.vdbe().add_op2(op::V_CREATE, i_db as i32, i_reg);
     } else {
         // Reading the schema: the table goes into it.

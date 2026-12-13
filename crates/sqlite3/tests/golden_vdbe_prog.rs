@@ -260,7 +260,7 @@ fn replay(v: &mut Vdbe, f: &[&str], pools: &Pools) -> Option<i64> {
         }
         "parseschema" => {
             let w = unhex(f[2]).map(|b| String::from_utf8(b).unwrap());
-            v.add_parse_schema_op(n(1), w.as_deref(), n(3) as u16, 2);
+            v.add_parse_schema_op(n(1), w.as_deref().map(str::as_bytes), n(3) as u16, 2);
             return None;
         }
         "appendp4" => {

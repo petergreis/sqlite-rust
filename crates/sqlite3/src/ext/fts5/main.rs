@@ -1339,11 +1339,12 @@ impl CursorState {
         let rc = self.sorter_next(db);
         *lk(&t.sort) = None;
         if rc != ErrorCode::OK {
-            let msg = db.errmsg();
+            // (The error of the sorting statement is not copied: the
+            // message is the one the table kept, if any.)
             if let Some(s) = self.sorter.take() {
                 s.stmt.finalize(db);
             }
-            return Err(verr(rc, Some(msg)));
+            return Err(VtabError::code(rc));
         }
         Ok(())
     }
@@ -2450,14 +2451,20 @@ pub(crate) fn register(db: &mut Connection, g: &Arc<Fts5Global>) -> ErrorCode {
     let flags_det = 1 | cb::DETERMINISTIC | cb::INNOCUOUS;
     let gl = g.clone();
     let funcs: Vec<(&str, i32, u32, FuncImpl)> = vec![
-        (
-            "fts5",
-            1,
-            1,
-            FuncImpl::Scalar(Arc::new(|ctx: &mut FuncContext<'_>, _a: &mut [Mem]| {
+        ("fts5", 1, 1, {
+            // fts5Fts5Func: fill the slot bound as an "fts5_api_ptr".
+            let g = g.clone();
+            FuncImpl::Scalar(Arc::new(move |ctx: &mut FuncContext<'_>, a: &mut [Mem]| {
+                if let Some(p) = a[0].value_pointer("fts5_api_ptr") {
+                    if let Some(slot) = p.downcast_ref::<super::ApiSlot>() {
+                        *slot
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(g.clone());
+                    }
+                }
                 ctx.result_null()
-            })),
-        ),
+            }))
+        }),
         (
             "fts5_source_id",
             0,
