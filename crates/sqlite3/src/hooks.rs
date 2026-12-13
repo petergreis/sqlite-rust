@@ -27,16 +27,19 @@ pub const UPDATE: i32 = 23;
 /// `sqlite3_busy_handler`'s callback: given how many times the lock was
 /// found busy so far, whether to try again.
 pub type BusyFn = dyn FnMut(i32) -> bool + Send;
-/// `sqlite3_commit_hook`'s callback: `true` turns the commit into a
-/// rollback (`SQLITE_CONSTRAINT_COMMITHOOK`).
-pub type CommitFn = dyn FnMut() -> bool + Send;
-/// `sqlite3_rollback_hook`'s callback.
-pub type RollbackFn = dyn FnMut() + Send;
-/// `sqlite3_update_hook`'s callback: the change ([`INSERT`], [`UPDATE`]
-/// or [`DELETE`]), the database's and the table's names, and the rowid.
-pub type UpdateFn = dyn FnMut(i32, &str, &str, i64) + Send;
-/// `sqlite3_progress_handler`'s callback: `true` interrupts the statement.
-pub type ProgressFn = dyn FnMut() -> bool + Send;
+/// `sqlite3_commit_hook`'s callback, given the connection (which it may
+/// read, as C's may through its own pointer): `true` turns the commit
+/// into a rollback (`SQLITE_CONSTRAINT_COMMITHOOK`).
+pub type CommitFn = dyn FnMut(&mut Connection) -> bool + Send;
+/// `sqlite3_rollback_hook`'s callback, given the connection.
+pub type RollbackFn = dyn FnMut(&mut Connection) + Send;
+/// `sqlite3_update_hook`'s callback: the connection, the change
+/// ([`INSERT`], [`UPDATE`] or [`DELETE`]), the database's and the table's
+/// names, and the rowid.
+pub type UpdateFn = dyn FnMut(&mut Connection, i32, &str, &str, i64) + Send;
+/// `sqlite3_progress_handler`'s callback, given the connection: `true`
+/// interrupts the statement.
+pub type ProgressFn = dyn FnMut(&mut Connection) -> bool + Send;
 /// `sqlite3_wal_hook`'s callback: called after a transaction commits in
 /// WAL mode with the connection, the database's name and the frames in
 /// its log; an error code other than `SQLITE_OK` fails the statement.
@@ -189,24 +192,28 @@ impl Connection {
     /// `sqlite3_commit_hook`: call `f` before each commit; returns the hook
     /// it replaces.
     pub fn commit_hook(&mut self, f: Option<Box<CommitFn>>) -> Option<Box<CommitFn>> {
+        self.hook_gen += 1;
         std::mem::replace(&mut self.commit_cb, f.map(Hook)).map(|h| h.0)
     }
 
     /// `sqlite3_rollback_hook`: call `f` after each rollback; returns the
     /// hook it replaces.
     pub fn rollback_hook(&mut self, f: Option<Box<RollbackFn>>) -> Option<Box<RollbackFn>> {
+        self.hook_gen += 1;
         std::mem::replace(&mut self.rollback_cb, f.map(Hook)).map(|h| h.0)
     }
 
     /// `sqlite3_update_hook`: call `f` for each row a statement inserts,
     /// updates or deletes in a rowid table; returns the hook it replaces.
     pub fn update_hook(&mut self, f: Option<Box<UpdateFn>>) -> Option<Box<UpdateFn>> {
+        self.hook_gen += 1;
         std::mem::replace(&mut self.update_cb, f.map(Hook)).map(|h| h.0)
     }
 
     /// `sqlite3_progress_handler`: call `f` about every `n_ops` virtual
     /// machine instructions (`n_ops` 0 or less removes it).
     pub fn progress_handler(&mut self, n_ops: i32, f: Option<Box<ProgressFn>>) {
+        self.hook_gen += 1;
         if n_ops > 0 {
             self.progress_cb = f.map(Hook);
             self.n_progress_ops = if self.progress_cb.is_some() {
@@ -222,25 +229,52 @@ impl Connection {
 
     /// Call the progress handler (`xProgress`): whether it asks to stop.
     pub(crate) fn call_progress(&mut self) -> bool {
-        match self.progress_cb.as_mut() {
-            Some(h) => (h.0)(),
-            None => false,
+        // (The hook is taken out while it runs, so it can have the
+        // connection; it goes back unless it was replaced meanwhile.)
+        let gen = self.hook_gen;
+        let Some(mut h) = self.progress_cb.take() else {
+            return false;
+        };
+        let r = (h.0)(self);
+        if self.hook_gen == gen {
+            self.progress_cb = Some(h);
         }
+        r
     }
 
     /// Call the commit hook: whether it turns the commit into a rollback.
     pub(crate) fn call_commit_hook(&mut self) -> bool {
-        match self.commit_cb.as_mut() {
-            Some(h) => (h.0)(),
-            None => false,
+        let gen = self.hook_gen;
+        let Some(mut h) = self.commit_cb.take() else {
+            return false;
+        };
+        let r = (h.0)(self);
+        if self.hook_gen == gen {
+            self.commit_cb = Some(h);
+        }
+        r
+    }
+
+    /// Call the rollback hook.
+    pub(crate) fn call_rollback_hook(&mut self) {
+        let gen = self.hook_gen;
+        if let Some(mut h) = self.rollback_cb.take() {
+            (h.0)(self);
+            if self.hook_gen == gen {
+                self.rollback_cb = Some(h);
+            }
         }
     }
 
     /// Call the update hook for `rowid` of `table` in database `i_db`.
     pub(crate) fn call_update_hook(&mut self, op: i32, i_db: usize, table: &str, rowid: i64) {
-        if let Some(h) = self.update_cb.as_mut() {
-            let z_db = self.dbs.get(i_db).map_or("", |d| d.name.as_str());
-            (h.0)(op, z_db, table, rowid);
+        let gen = self.hook_gen;
+        if let Some(mut h) = self.update_cb.take() {
+            let z_db = self.dbs.get(i_db).map_or(String::new(), |d| d.name.clone());
+            (h.0)(self, op, &z_db, table, rowid);
+            if self.hook_gen == gen {
+                self.update_cb = Some(h);
+            }
         }
     }
 

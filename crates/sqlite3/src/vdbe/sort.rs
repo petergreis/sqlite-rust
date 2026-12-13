@@ -38,6 +38,22 @@ use crate::util::varint::{get_varint, put_varint, varint_len};
 
 /// `SORTER_MAX_MERGE_COUNT`: the most PMAs one merge engine merges.
 const MAX_MERGE_COUNT: usize = 16;
+/// `sqlite3GlobalConfig.szPma`
+static PMASZ: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(crate::connection::SORTER_PMASZ);
+
+/// `sqlite3_config(SQLITE_CONFIG_PMASZ, n)`: the least memory, in pages,
+/// sorters fill before spilling to a temporary file (for the sorters
+/// made from now on).
+pub fn config_pmasz(n: u32) {
+    PMASZ.store(n, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `sqlite3GlobalConfig.szPma`
+pub fn pmasz() -> u32 {
+    PMASZ.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `SQLITE_MAX_PMASZ`
 const MAX_PMASZ: i64 = 1 << 29;
 /// `sizeof(SorterRecord)` on a 64-bit build: what each record costs in

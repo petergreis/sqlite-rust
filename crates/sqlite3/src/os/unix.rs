@@ -1705,7 +1705,7 @@ impl VfsFile for UnixFile {
     }
 
     /// `unixShmMap`
-    fn shm_map(&mut self, region: usize, region_size: usize, extend: bool) -> Result<ShmMapped> {
+    fn shm_map(&mut self, region: usize, region_size: usize, extend: u8) -> Result<ShmMapped> {
         if self.shm.is_none() {
             self.open_shared_memory()?;
         }
@@ -1719,7 +1719,7 @@ impl VfsFile for UnixFile {
             }
         }
         if rc.is_ok() {
-            rc = map_regions(&mut st, &node.filename, region, region_size, extend);
+            rc = map_regions(&mut st, &node.filename, region, region_size, extend != 0);
         }
         let out = ShmMapped {
             region: st.regions.get(region).cloned(),

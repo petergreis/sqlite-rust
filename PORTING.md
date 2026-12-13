@@ -1741,25 +1741,41 @@ over the pipe:
 * `load_static_extension` with the extensions of `ext/misc` ported so far
   (`eval`, `wholenumber`, `ieee754`, `series`, `decimal`;
   `crates/tcltest/src/ext`); the C server compiles the same files in.
+* The connection's hooks (`busy`, `commit_hook`, `rollback_hook`,
+  `update_hook`, `wal_hook`, `progress`, `trace`), whose scripts are
+  called back (`hooks.c`, `hooks.rs`).
+* The functions of `sqlite3_create_function` (`test1.c`: `x_coalesce()`,
+  `hex16()`, `pointer_change()`, `intreal()`, `strtod()`, ...;
+  `test1func.c`, `test1func.rs`).
+* The incremental blob API (`test_blob.c`) and `db incrblob`, whose
+  channel is a TCL reflected channel reading and writing through the
+  server (`blob.c`).
+* `sqlite3_shutdown`, `sqlite3_initialize` and the `sqlite3_config`
+  commands the port has (`uri`, `pmasz`, the threading modes),
+  `sqlite3_db_status`, the `file_control_*` commands,
+  `sqlite3_next_stmt`, `sqlite3_open_v2` and the `sorter_test_*` helpers.
 
-That runs about 444,000 test cases (432,000 before these modules, counted
-the same way); 1,019 files run to their end (954 before), and the rest stop
+That runs about 767,000 test cases (432,000 before these modules, counted
+the same way); 1,060 files run to their end (954 before), and the rest stop
 at a testfixture command the harness does not have: a long tail of single
-test commands (`sqlite3_create_function`, `sqlite3_simulate_device`,
-`sqlite3_blob_open`, `sqlite3_config`, ...), the other extensions of
+test commands (`sqlite3_simulate_device`, `register_tclvar_module`,
+`btree_from_db`, the memory and fault-injection commands, ...), the other extensions of
 `ext/misc` (`fuzzer`, `spellfix`, `unionvtab`, `zipfile`, `regexp`,
 ...), `dbstat`, tests that start a second process (`do_multiclient_test`),
 and the FTS5 test commands (`sqlite3_fts5_*`, so the files of
-`ext/fts5/test` are not recorded yet).  All logs but two replay to their
+`ext/fts5/test` are not recorded yet).  All logs but four replay to their
 end:
 
+* `dbstatus` and `lookaside`: the port has no lookaside allocator and does
+  not measure memory per connection, so `sqlite3_db_status` gives zero
+  for those counters.
 * `walvfs`: a VFS script runs SQL on the connection whose call it is in,
   and the port's connection is borrowed for the whole call (a `&mut`), so
   it cannot be entered again from inside it.
 * `mmap3`: memory-mapped I/O is not ported, so `PRAGMA mmap_size` changes
   the limit even while a statement holds mapped pages, which C refuses.
 
-Both are listed in `known_differences.txt`.  The C library is the
+They are listed in `known_differences.txt`.  The C library is the
 reference, not the tests' expected results: where the harness differs
 from testfixture a test may fail on both sides alike.
 
@@ -1878,6 +1894,27 @@ Fixed on the way:
 * The test functions `expr_implies_expr()` and `implies_nonnull_row()`
   (`SQLITE_TESTCTRL_INTERNAL_FUNCTIONS`).
 * `Connection::prepare_legacy` (`sqlite3_prepare`).
+* The commit, rollback, update and progress hooks are given the
+  connection (`&mut Connection`), so that they can run SQL on it as C's
+  can through their own pointer; the hook is taken out while it runs and
+  put back unless it was replaced or removed meanwhile.
+* `sqlite3ProgressCheck` was missing: a long prepare (a deep view, many
+  labels, many terms) now calls the progress handler and sees
+  `sqlite3_interrupt`.
+* `TF_MaybeReanalyze` was never set (the planner works on copies of the
+  tables), so `PRAGMA optimize` passed over the tables whose statistics a
+  plan had used; it is set on the schema's table.
+* The WAL gives `xShmMap` its write-lock state (1, or 2 while recovering
+  with a lock just taken) as C does, not a flag, so a VFS sees the same
+  value.
+* New: `Connection::db_status` (`sqlite3_db_status`; the lookaside and
+  memory measures are zero, see below), `Connection::file_control`
+  (`sqlite3_file_control`, with `DATA_VERSION`, `RESERVE_BYTES` and
+  `RESET_CACHE` answered by the connection), `vdbe::sort::config_pmasz`
+  and `open::config_uri` (`SQLITE_CONFIG_PMASZ` and `SQLITE_CONFIG_URI`,
+  process-wide as in C), `os::os_reinit` (what `sqlite3_initialize` does
+  again after `sqlite3_shutdown`) and `FuncContext::result_intreal`
+  (`SQLITE_TESTCTRL_RESULT_INTREAL`).
 
 Ported by hand earlier:
 
@@ -1906,8 +1943,9 @@ the reason, at the top of the generated file.
   heap limits behave as in C for those buffers; exact byte counts differ
   from C's, and tests that check them must be adapted.
 * **Lookaside** (the per-connection slot allocator) is not ported; Rust's
-  allocator makes it unnecessary.  `SQLITE_DBSTATUS_LOOKASIDE_*` will
-  report zero.
+  allocator makes it unnecessary.  `SQLITE_DBSTATUS_LOOKASIDE_*` report
+  zero, as do the per-connection memory measures (`CACHE_USED`,
+  `SCHEMA_USED`, `STMT_USED`).
 * **The fault injector is per thread** (C's is global), so tests that
   inject allocation failures can run in parallel.
 * **Application-supplied allocators and mutexes** (`SQLITE_CONFIG_MALLOC`,

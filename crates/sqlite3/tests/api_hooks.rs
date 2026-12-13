@@ -48,19 +48,23 @@ fn hooks_as_c() {
     let out: Out = Arc::new(Mutex::new(Vec::new()));
     let mut db = Connection::open_default(":memory:").unwrap();
     let o = out.clone();
-    db.update_hook(Some(Box::new(move |op, d: &str, t: &str, r| {
-        push(&o, format!("U {op} {d} {t} {r}"));
-    })));
+    db.update_hook(Some(Box::new(
+        move |_: &mut Connection, op, d: &str, t: &str, r| {
+            push(&o, format!("U {op} {d} {t} {r}"));
+        },
+    )));
     let n_commit = Arc::new(AtomicI32::new(0));
     let veto = Arc::new(AtomicBool::new(false));
     let (o, n, v) = (out.clone(), n_commit.clone(), veto.clone());
-    db.commit_hook(Some(Box::new(move || {
+    db.commit_hook(Some(Box::new(move |_: &mut Connection| {
         n.fetch_add(1, Ordering::SeqCst);
         push(&o, "C".into());
         v.load(Ordering::SeqCst)
     })));
     let o = out.clone();
-    db.rollback_hook(Some(Box::new(move || push(&o, "R".into()))));
+    db.rollback_hook(Some(Box::new(move |_: &mut Connection| {
+        push(&o, "R".into())
+    })));
     let o = &out;
     run(&mut db, o, "ATTACH ':memory:' AS aux");
     run(
@@ -115,7 +119,7 @@ fn hooks_as_c() {
     let (n, s) = (n_prog.clone(), stop_at.clone());
     db.progress_handler(
         10,
-        Some(Box::new(move || {
+        Some(Box::new(move |_: &mut Connection| {
             let k = n.fetch_add(1, Ordering::SeqCst) + 1;
             let s = s.load(Ordering::SeqCst);
             s != 0 && k >= s

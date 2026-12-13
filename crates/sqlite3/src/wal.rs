@@ -438,7 +438,7 @@ impl Wal {
             let mem = Arc::new(ShmMemory::heap(WALINDEX_PGSZ));
             self.wi_data[i_page] = Some(ShmRegion::new(mem, 0, WALINDEX_PGSZ));
         } else {
-            match db.shm_map(i_page, WALINDEX_PGSZ, self.write_lock != 0) {
+            match db.shm_map(i_page, WALINDEX_PGSZ, self.write_lock) {
                 Ok(m) => {
                     if m.readonly {
                         // C: SQLITE_READONLY with a mapping.
@@ -935,7 +935,7 @@ impl Wal {
                 Err(e) => return Err(e),
             }
             self.read_lock = 0;
-            match db.shm_map(0, WALINDEX_PGSZ, false) {
+            match db.shm_map(0, WALINDEX_PGSZ, 0) {
                 Err(ErrorCode::READONLY_CANTINIT) => {}
                 Err(ErrorCode::READONLY) => return Err(WAL_RETRY),
                 Err(e) => return Err(e),

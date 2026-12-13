@@ -210,7 +210,7 @@ fn vdbe_database_programs_match_c() {
                 assert!(held.is_none());
                 drop(std::mem::take(&mut stmts));
                 db = Connection::new(Encoding::from_code(f[2].parse().unwrap()).unwrap());
-                db.sorter_pma_pages = pma_pages;
+                db.sorter_pma_pages = Some(pma_pages);
                 templates.clear();
             }
             "pmasz" => {

@@ -6,6 +6,8 @@
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
+use crate::error::ErrorCode;
+
 use crate::utf::Encoding;
 use crate::vdbe::mem::CollSeq;
 use crate::vdbe::opcodes::op;
@@ -113,7 +115,36 @@ impl Parse<'_> {
 
     /// `sqlite3VdbeResolveLabel`
     pub fn resolve_label(&mut self, x: i32) {
-        self.vdbe().resolve_label(x);
+        let v = self.vdbe();
+        v.resolve_label(x);
+        let due = std::mem::take(&mut v.progress_due);
+        for _ in 0..due {
+            self.progress_check();
+        }
+    }
+
+    /// `sqlite3ProgressCheck`: stop a long prepare if the connection was
+    /// interrupted, or if the progress handler, called about every
+    /// `nProgressOps` checks, asks to.
+    pub fn progress_check(&mut self) {
+        if self.db.interrupt.is_interrupted() {
+            self.n_err += 1;
+            self.rc = ErrorCode::INTERRUPT;
+        }
+        if self.db.progress_cb.is_some() {
+            if self.rc == ErrorCode::INTERRUPT {
+                self.n_progress_steps = 0;
+            } else {
+                self.n_progress_steps += 1;
+                if self.n_progress_steps >= self.db.n_progress_ops {
+                    if self.db.call_progress() {
+                        self.n_err += 1;
+                        self.rc = ErrorCode::INTERRUPT;
+                    }
+                    self.n_progress_steps = 0;
+                }
+            }
+        }
     }
 
     /// `sqlite3VdbeComment` (C formats only when comments are on).

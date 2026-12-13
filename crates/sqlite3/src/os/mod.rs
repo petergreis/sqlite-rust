@@ -506,10 +506,12 @@ pub trait VfsFile: Send {
         false
     }
     /// `xShmMap`: region `region` of `region_size` bytes of the WAL index.
-    /// The region is `None` if it does not exist and `extend` is false.  C
+    /// The region is `None` if it does not exist and `extend` is 0
+    /// (nonzero creates it; the WAL passes its write-lock state, 1 or 2,
+    /// as C passes `pWal->writeLock`, which a test VFS may see).  C
     /// signals a read-only mapping by returning `SQLITE_READONLY` together
     /// with the pointer; here that is [`ShmMapped::readonly`].
-    fn shm_map(&mut self, _region: usize, _region_size: usize, _extend: bool) -> Result<ShmMapped> {
+    fn shm_map(&mut self, _region: usize, _region_size: usize, _extend: u8) -> Result<ShmMapped> {
         Err(ErrorCode::IOERR_SHMMAP)
     }
     /// `xShmLock`: take or release WAL-index locks `offset..offset+n`.
@@ -615,6 +617,26 @@ pub fn os_init() {
         }
         let _ = &mut list;
     });
+}
+
+/// `sqlite3_os_init` and `sqlite3MemdbInit` again, as `sqlite3_initialize`
+/// runs them after `sqlite3_shutdown`: register the built-in VFSes once
+/// more (the same objects), so the first is the default again.
+pub fn os_reinit() {
+    os_init();
+    let mut list = vfs_list();
+    #[cfg(unix)]
+    for (i, v) in unix::builtin_vfses().into_iter().enumerate() {
+        let v = list
+            .iter()
+            .find(|x| x.name() == v.name())
+            .cloned()
+            .unwrap_or(v);
+        register_locked(&mut list, v, i == 0);
+    }
+    if let Some(m) = list.iter().find(|x| x.name() == "memdb").cloned() {
+        register_locked(&mut list, m, false);
+    }
 }
 
 /// `sqlite3_vfs_find`: the VFS called `name`, or the default if `name` is

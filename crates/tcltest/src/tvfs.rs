@@ -719,7 +719,7 @@ impl VfsFile for TvfsFile {
         self.shm_ok && (!self.fullshm || self.real.has_shm())
     }
 
-    fn shm_map(&mut self, region: usize, region_size: usize, extend: bool) -> Result<ShmMapped> {
+    fn shm_map(&mut self, region: usize, region_size: usize, extend: u8) -> Result<ShmMapped> {
         if self.fullshm {
             return self.real.shm_map(region, region_size, extend);
         }
@@ -728,7 +728,7 @@ impl VfsFile for TvfsFile {
         }
         let mut rc = 0;
         if self.script(SHMMAP) {
-            let a = format!("{region} {region_size} {}", i32::from(extend));
+            let a = format!("{region} {region_size} {}", extend);
             let r = self.exec("xShmMap", &[&self.file, &self.id, a.as_bytes()]);
             if let Some(x) = result_code(&r) {
                 rc = x;
@@ -744,7 +744,7 @@ impl VfsFile for TvfsFile {
             .iter_mut()
             .find(|b| b.file == file)
             .expect("the file's shared memory");
-        if rc == 0 && extend && b.pages.len() <= region {
+        if rc == 0 && extend != 0 && b.pages.len() <= region {
             alloc_page(b, region, region_size);
         }
         if rc == 0 || rc == 8 {

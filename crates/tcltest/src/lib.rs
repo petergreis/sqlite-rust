@@ -19,9 +19,11 @@
 
 mod echo;
 mod ext;
+mod hooks;
 pub mod inflate;
 mod md5;
 mod tclvt;
+mod test1func;
 mod testfunc;
 mod tvfs;
 
@@ -97,6 +99,15 @@ struct State {
     /// caller never sees, until the last statement is finalized.
     zombies: std::collections::HashMap<usize, Option<Connection>>,
     next_zombie: usize,
+    /// Connections being closed: their changes, total changes and last
+    /// rowid, for `sqlite3_errcode` and friends called back meanwhile
+    /// (which C answers with SQLITE_MISUSE, the handle being half gone).
+    closing: std::collections::HashMap<usize, (i64, i64, i64)>,
+    /// `sqlite3_shutdown` was called and `sqlite3_initialize` not since
+    /// (`!sqlite3GlobalConfig.isInit`): only now may `sqlite3_config` run.
+    shut_down: bool,
+    /// Incremental blob handles (from 1), with their connection's handle.
+    blobs: Vec<Option<(usize, sqlite3::vdbe::blob::Blob)>>,
     /// Handles of opens that failed but were kept (`sqlite3_open` gives a
     /// connection even then): the error code and message.
     failed: std::collections::HashMap<usize, (ErrorCode, Vec<u8>)>,
@@ -396,6 +407,7 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
     let reply: Frame = match &cmd[..] {
         b"ret" | b"reterr" => return Err(f),
         b"open" => {
+            initialize(); // (sqlite3_open_v2 calls sqlite3_initialize.)
             let file = text(&f, 1);
             let flags = num(&f, 2) as u32;
             let vfs = text(&f, 3);
@@ -452,6 +464,16 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             });
             ok_rc(ErrorCode::OK)
         }
+        b"dbapi" if STATE.with(|st| st.borrow().failed.contains_key(&(num(&f, 1) as usize))) => {
+            // A connection that failed to open has no databases.
+            let v = match &f.get(2).cloned().unwrap_or_default()[..] {
+                b"filename" => tagged(b'n', None),
+                b"readonly" | b"error_offset" => int(-1),
+                b"txn_state" | b"cacheflush" => int(0),
+                _ => int(-1),
+            };
+            vec![s("ok"), v]
+        }
         b"dbinfo" if STATE.with(|st| st.borrow().failed.contains_key(&(num(&f, 1) as usize))) => {
             let (rc, msg) = STATE.with(|st| st.borrow().failed[&(num(&f, 1) as usize)].clone());
             vec![
@@ -468,7 +490,11 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
         b"close" => {
             let h = num(&f, 1) as usize;
             let v2 = num(&f, 2) == 2;
-            let busy = STATE.with(|st| st.borrow().stmts.iter().flatten().any(|e| e.0 == h));
+            let busy = STATE.with(|st| {
+                let st = st.borrow();
+                st.stmts.iter().flatten().any(|e| e.0 == h)
+                    || st.blobs.iter().flatten().any(|e| e.0 == h)
+            });
             if busy && v2 {
                 // sqlite3_close_v2: a zombie until its statements are gone.
                 STATE.with(|st| {
@@ -483,6 +509,11 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                             e.0 = z;
                         }
                     }
+                    for e in st.blobs.iter_mut().flatten() {
+                        if e.0 == h {
+                            e.0 = z;
+                        }
+                    }
                 });
                 ok_rc(ErrorCode::OK)
             } else if busy {
@@ -493,9 +524,16 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                     if h < st.open.len() {
                         st.open[h] = false;
                     }
-                    st.dbs.get_mut(h).and_then(Option::take)
+                    let db = st.dbs.get_mut(h).and_then(Option::take);
+                    if let Some(d) = &db {
+                        st.closing
+                            .insert(h, (d.changes(), d.total_changes(), d.last_insert_rowid()));
+                    }
+                    db
                 });
-                ok_rc(db.map_or(ErrorCode::OK, Connection::close))
+                let rc = db.map_or(ErrorCode::OK, Connection::close);
+                STATE.with(|st| st.borrow_mut().closing.remove(&h));
+                ok_rc(rc)
             }
         }
         b"prepare" => {
@@ -757,6 +795,12 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             STATE.with(|st| st.borrow_mut().autoinstall = false);
             ok_rc(ErrorCode::OK)
         }
+        b"hook" => {
+            let h = num(&f, 1) as usize;
+            let kind = f.get(2).cloned().unwrap_or_default();
+            with_db(h, lent, |db| hooks::request(db, h, &kind, &f));
+            ok_rc(ErrorCode::OK)
+        }
         b"bk_init" => {
             let (hd, hs) = (num(&f, 1) as usize, num(&f, 3) as usize);
             let (dn, sn) = (text(&f, 2), text(&f, 4));
@@ -918,6 +962,49 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                 None => vec![s("err"), int(1), s("no such extension")],
             }
         }
+        b"shutdown" => {
+            STATE.with(|st| {
+                let mut st = st.borrow_mut();
+                if !st.shut_down {
+                    // sqlite3_reset_auto_extension, and the directories
+                    // are forgotten with the heap.
+                    st.shut_down = true;
+                    st.autoinstall = false;
+                    sqlite3::os::unix::set_temp_directory(None);
+                }
+            });
+            ok_rc(ErrorCode::OK)
+        }
+        b"initialize" => {
+            initialize();
+            ok_rc(ErrorCode::OK)
+        }
+        b"config" => {
+            let n = num(&f, 2);
+            let rc = if !STATE.with(|st| st.borrow().shut_down) {
+                ErrorCode::MISUSE
+            } else {
+                match &f.get(1).cloned().unwrap_or_default()[..] {
+                    b"uri" => {
+                        sqlite3::open::config_uri(n != 0);
+                        ErrorCode::OK
+                    }
+                    b"pmasz" => {
+                        sqlite3::vdbe::sort::config_pmasz(n as u32);
+                        ErrorCode::OK
+                    }
+                    // SINGLETHREAD, MULTITHREAD, SERIALIZED: the port's
+                    // connections are safe to share in every mode.
+                    _ if (1..=3).contains(&n) => ErrorCode::OK,
+                    _ => ErrorCode::ERROR,
+                }
+            };
+            ok_rc(rc)
+        }
+        b"t1func" => {
+            let h = num(&f, 1) as usize;
+            ok_rc(with_db(h, lent, test1func::register).unwrap_or(ErrorCode::MISUSE))
+        }
         b"echomod" => {
             let h = num(&f, 1) as usize;
             let r = with_db(h, lent, |db| {
@@ -1007,6 +1094,100 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             })
             .unwrap_or_else(err_unknown)
         }
+        b"blob_open" => {
+            let h = num(&f, 1) as usize;
+            let (zdb, table, column) = (text(&f, 2), text(&f, 3), text(&f, 4));
+            let (row, flags) = (num(&f, 5), num(&f, 6));
+            let r = if table.is_empty() {
+                // (No table: C would crash; the harness says MISUSE.)
+                Some(Err(ErrorCode::MISUSE))
+            } else {
+                with_db(h, lent, |db| {
+                    db.blob_open(Some(&zdb), &table, &column, row, flags != 0)
+                })
+            };
+            match r {
+                Some(Ok(b)) => {
+                    let id = STATE.with(|st| {
+                        let mut st = st.borrow_mut();
+                        if st.blobs.is_empty() {
+                            st.blobs.push(None);
+                        }
+                        st.blobs.push(Some((h, b)));
+                        st.blobs.len() - 1
+                    });
+                    vec![s("ok"), int(0), int(id as i64)]
+                }
+                Some(Err(rc)) => vec![s("ok"), int(i64::from(rc.0)), int(0)],
+                None => vec![s("ok"), int(21), int(0)],
+            }
+        }
+        b"blob_close" | b"blob_bytes" | b"blob_read" | b"blob_write" | b"blob_reopen" => {
+            blob_request(&cmd, &f, lent)
+        }
+        b"fcntl" => {
+            use sqlite3::os::FileControl as Fc;
+            let h = num(&f, 1) as usize;
+            let zdb = f.get(2).cloned().unwrap_or_default();
+            let (op, arg) = (num(&f, 3) as i32, num(&f, 4));
+            let mut fc = match op {
+                5 => Fc::SizeHint(arg),
+                6 => Fc::ChunkSize(arg as i32),
+                10 => Fc::PersistWal(arg as i32),
+                12 => Fc::VfsName(None),
+                13 => Fc::PowersafeOverwrite(arg as i32),
+                16 => Fc::TempFilename(None),
+                35 => Fc::Other { op, arg: 0 },
+                _ => Fc::Other {
+                    op,
+                    arg: i64::from(arg as i32),
+                },
+            };
+            let rc = with_db(h, lent, |db| {
+                db.file_control((!zdb.is_empty()).then_some(&zdb[..]), &mut fc)
+            })
+            .unwrap_or(ErrorCode::MISUSE);
+            let out = match fc {
+                Fc::VfsName(z) => z.map(String::into_bytes).unwrap_or_default(),
+                Fc::TempFilename(z) => z.unwrap_or_default(),
+                Fc::SizeHint(x) => int(x),
+                Fc::ChunkSize(x) | Fc::PersistWal(x) | Fc::PowersafeOverwrite(x) => {
+                    int(i64::from(x))
+                }
+                Fc::Other { op: 35, arg } => int(arg),
+                Fc::Other { arg, .. } => int(i64::from(arg as i32)),
+                _ => int(arg),
+            };
+            vec![s("ok"), int(i64::from(rc.0)), out]
+        }
+        b"dbstatus" => {
+            let (h, op, reset) = (num(&f, 1) as usize, num(&f, 2) as i32, num(&f, 3) != 0);
+            match with_db(h, lent, |db| db.db_status(op, reset)) {
+                Some(Ok((cur, hi))) => vec![
+                    s("ok"),
+                    int(0),
+                    int(i64::from(cur as i32)),
+                    int(i64::from(hi as i32)),
+                ],
+                Some(Err(rc)) => vec![s("ok"), int(i64::from(rc.0)), int(0), int(0)],
+                None => vec![s("ok"), int(21), int(0), int(0)],
+            }
+        }
+        b"nextstmt" => {
+            // sqlite3_next_stmt: the connection's statements, newest
+            // (the highest handle) first.
+            let (h, cur) = (num(&f, 1) as usize, num(&f, 2) as usize);
+            let next = STATE.with(|st| {
+                st.borrow()
+                    .stmts
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, e)| matches!(e, Some((d, _)) if *d == h) && (cur == 0 || *i < cur))
+                    .map(|(i, _)| i)
+                    .max()
+            });
+            vec![s("ok"), int(next.unwrap_or(0) as i64)]
+        }
         b"stmt_info" => {
             let h = num(&f, 1) as usize;
             with_stmt(h, lent, |st, _db| {
@@ -1046,19 +1227,7 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             match e {
                 Some((dbh, Some(st))) => {
                     let rc = with_db(dbh, lent, |db| st.finalize(db)).unwrap_or(ErrorCode::MISUSE);
-                    // The last statement of a zombie connection closes it.
-                    let db = STATE.with(|stt| {
-                        let mut stt = stt.borrow_mut();
-                        let last = stt.zombies.contains_key(&dbh)
-                            && !stt.stmts.iter().flatten().any(|e| e.0 == dbh);
-                        if !last {
-                            return None;
-                        }
-                        stt.zombies.remove(&dbh).flatten()
-                    });
-                    if let Some(db) = db {
-                        db.close();
-                    }
+                    reap_zombie(dbh);
                     ok_rc(rc)
                 }
                 _ => ok_rc(ErrorCode::OK),
@@ -1078,18 +1247,30 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                     int(i64::from(db.get_autocommit())),
                 ]
             })
-            // sqlite3_errcode(NULL) and friends.
             .unwrap_or_else(|| {
-                vec![
-                    s("ok"),
-                    int(7),
-                    int(7),
-                    s("out of memory"),
-                    int(0),
-                    int(0),
-                    int(0),
-                    int(1),
-                ]
+                match STATE.with(|st| st.borrow().closing.get(&h).copied()) {
+                    Some((n, t, r)) => vec![
+                        s("ok"),
+                        int(21),
+                        int(21),
+                        s("bad parameter or other API misuse"),
+                        int(n),
+                        int(t),
+                        int(r),
+                        int(1),
+                    ],
+                    // sqlite3_errcode(NULL) and friends.
+                    None => vec![
+                        s("ok"),
+                        int(7),
+                        int(7),
+                        s("out of memory"),
+                        int(0),
+                        int(0),
+                        int(0),
+                        int(1),
+                    ],
+                }
             })
         }
         b"function" => {
@@ -1154,6 +1335,7 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             match &f.get(1).cloned().unwrap_or_default()[..] {
                 b"save" => sqlite3::random::save_state(),
                 b"restore" => sqlite3::random::restore_state(),
+                b"reset" => sqlite3::random::randomness(&mut []),
                 _ => {}
             }
             ok_rc(ErrorCode::OK)
@@ -1476,6 +1658,90 @@ pub fn parse_log(data: &[u8]) -> Vec<(u8, Frame)> {
     v
 }
 
+/// Close zombie connection `h` (`sqlite3_close_v2`'d) if its last statement
+/// or blob handle is gone.
+fn reap_zombie(h: usize) {
+    let db = STATE.with(|stt| {
+        let mut stt = stt.borrow_mut();
+        let last = stt.zombies.contains_key(&h)
+            && !stt.stmts.iter().flatten().any(|e| e.0 == h)
+            && !stt.blobs.iter().flatten().any(|e| e.0 == h);
+        if !last {
+            return None;
+        }
+        stt.zombies.remove(&h).flatten()
+    });
+    if let Some(db) = db {
+        db.close();
+    }
+}
+
+/// The requests on an incremental blob handle (`blob_close`,
+/// `blob_bytes`, `blob_read`, `blob_write`, `blob_reopen`).
+fn blob_request(cmd: &[u8], f: &Frame, lent: &mut Lent<'_>) -> Frame {
+    let id = num(f, 1) as usize;
+    let taken = STATE.with(|st| st.borrow_mut().blobs.get_mut(id).and_then(Option::take));
+    let Some((h, mut b)) = taken else {
+        // A NULL handle: sqlite3_blob_close(0) is a no-op, the
+        // others are misuse (or 0 bytes).
+        return match cmd {
+            b"blob_close" => ok_rc(ErrorCode::OK),
+            b"blob_bytes" => vec![s("ok"), int(0)],
+            b"blob_read" => vec![s("ok"), int(21), Vec::new()],
+            _ => ok_rc(ErrorCode::MISUSE),
+        };
+    };
+    if cmd == b"blob_bytes" {
+        let n = b.bytes();
+        STATE.with(|st| st.borrow_mut().blobs[id] = Some((h, b)));
+        return vec![s("ok"), int(i64::from(n))];
+    }
+    if cmd == b"blob_close" {
+        let rc = with_db(h, lent, |db| b.close(db)).unwrap_or(ErrorCode::MISUSE);
+        reap_zombie(h);
+        return ok_rc(rc);
+    }
+    let out = with_db(h, lent, |db| match cmd {
+        b"blob_read" => {
+            let (off, n) = (num(f, 2) as i32, num(f, 3) as i32);
+            if n < 0 {
+                db.error(ErrorCode::ERROR);
+                return vec![s("ok"), int(1), Vec::new()];
+            }
+            let mut buf = vec![0u8; n as usize];
+            let rc = b.read(db, &mut buf, off);
+            if rc != ErrorCode::OK {
+                buf.clear();
+            }
+            vec![s("ok"), int(i64::from(rc.0)), buf]
+        }
+        b"blob_write" => {
+            let off = num(f, 2) as i32;
+            let n = num(f, 4) as i32;
+            if n < 0 {
+                db.error(ErrorCode::ERROR);
+                return ok_rc(ErrorCode::ERROR);
+            }
+            let mut data = f.get(3).cloned().unwrap_or_default();
+            data.resize(n as usize, 0);
+            ok_rc(b.write(db, &data, off))
+        }
+        _ => ok_rc(b.reopen(db, num(f, 2))),
+    })
+    .unwrap_or_else(|| ok_rc(ErrorCode::MISUSE));
+    STATE.with(|st| st.borrow_mut().blobs[id] = Some((h, b)));
+    out
+}
+
+/// `sqlite3_initialize` after `sqlite3_shutdown`: the built-in VFSes are
+/// registered again.
+fn initialize() {
+    let was_down = STATE.with(|st| std::mem::replace(&mut st.borrow_mut().shut_down, false));
+    if was_down {
+        sqlite3::os::os_reinit();
+    }
+}
+
 /// Replay a log in the current directory.  `paths` maps prefixes of the
 /// port's replies (the real path of the directory) to the ones recorded.
 pub fn replay(log: &[u8], paths: Vec<(Vec<u8>, Vec<u8>)>) -> ReplayResult {
@@ -1484,8 +1750,13 @@ pub fn replay(log: &[u8], paths: Vec<(Vec<u8>, Vec<u8>)>) -> ReplayResult {
     STATE.with(|st| *st.borrow_mut() = State::default());
     drop_test_vfses();
     tclvt::reset();
-    // (A new server process: sqlite3_temp_directory is not set.)
+    test1func::reset();
+    // (A new server process: sqlite3_temp_directory is not set, nor the
+    // global configuration.)
     sqlite3::os::unix::set_temp_directory(None);
+    sqlite3::open::config_uri(false);
+    sqlite3::vdbe::sort::config_pmasz(sqlite3::connection::SORTER_PMASZ);
+    sqlite3::os::os_reinit();
     let mut entries = parse_log(log);
     let truncated = entries.last().is_some_and(|e| e.0 == b'!');
     if truncated {

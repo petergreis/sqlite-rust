@@ -59,9 +59,18 @@ pub fn db_config(db: &Connection, i_db: usize) -> DbConfig {
 /// flags it controls, the highest it may set, and its name.
 type UriMode = (&'static [(&'static [u8], u32)], u32, u32, &'static str);
 
+/// `sqlite3GlobalConfig.bOpenUri` (`SQLITE_USE_URI`, 0)
+static OPEN_URI_ALWAYS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `sqlite3_config(SQLITE_CONFIG_URI, on)`: whether every file name that
+/// starts "file:" is a URI, as if opened with `SQLITE_OPEN_URI`.
+pub fn config_uri(on: bool) {
+    OPEN_URI_ALWAYS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// `sqlite3ParseUri`: split `uri` into the file name and its query
 /// parameters, if it is a URI (`file:...`, with `SQLITE_OPEN_URI` in
-/// `flags`), applying the `mode` and `cache` parameters to `flags`; and
+/// `flags` or [`config_uri`] on), applying the `mode` and `cache` parameters to `flags`; and
 /// find its VFS (`vfs=` or `default_vfs`).  On error, the code and message.
 pub fn parse_uri(
     default_vfs: Option<&str>,
@@ -72,7 +81,10 @@ pub fn parse_uri(
     let mut f = *flags;
     let mut z_vfs: Option<Vec<u8>> = default_vfs.map(|v| v.as_bytes().to_vec());
     let name;
-    if f & OPEN_URI != 0 && uri.len() >= 5 && &uri[..5] == b"file:" {
+    if (f & OPEN_URI != 0 || OPEN_URI_ALWAYS.load(std::sync::atomic::Ordering::Relaxed))
+        && uri.len() >= 5
+        && &uri[..5] == b"file:"
+    {
         f |= OPEN_URI;
         let at = |i: usize| uri.get(i).copied().unwrap_or(0);
         let mut i_in = 5;

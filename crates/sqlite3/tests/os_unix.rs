@@ -367,7 +367,7 @@ sys.stdin.read(1)
     let vfs = vfs_find(None).unwrap();
     let mut f = open_db(&*vfs, &p);
     f.lock(LockLevel::Shared).unwrap();
-    let m = f.shm_map(0, 32768, false).unwrap();
+    let m = f.shm_map(0, 32768, 0).unwrap();
     assert!(!m.readonly);
     let r = m.region.expect("C created region 0");
     assert_eq!(r.len(), 32768);
@@ -381,7 +381,7 @@ sys.stdin.read(1)
     assert_eq!(h1[12], 1);
     assert_eq!(h1, h2);
     // A region nobody created is absent unless we extend.
-    assert!(f.shm_map(5, 32768, false).unwrap().region.is_none());
+    assert!(f.shm_map(5, 32768, 0).unwrap().region.is_none());
 
     // The WAL write lock (slot 0) keeps C writers out.
     f.shm_lock(0, 1, ShmLockOp::LockExclusive).unwrap();
@@ -392,7 +392,7 @@ sys.stdin.read(1)
     // Shared locks of two connections in this process are counted.
     let mut g = open_db(&*vfs, &p);
     g.lock(LockLevel::Shared).unwrap();
-    let mg = g.shm_map(0, 32768, false).unwrap().region.unwrap();
+    let mg = g.shm_map(0, 32768, 0).unwrap().region.unwrap();
     f.shm_lock(3, 1, ShmLockOp::LockShared).unwrap();
     g.shm_lock(3, 1, ShmLockOp::LockShared).unwrap();
     f.shm_lock(3, 1, ShmLockOp::UnlockShared).unwrap();
@@ -431,7 +431,7 @@ fn c_joins_our_shared_memory() {
     let vfs = vfs_find(None).unwrap();
     let mut f = open_db(&*vfs, &p);
     f.lock(LockLevel::Shared).unwrap();
-    let r = f.shm_map(0, 32768, true).unwrap().region.unwrap();
+    let r = f.shm_map(0, 32768, 1).unwrap().region.unwrap();
     // We are first: the file was truncated (to 3 bytes) and then extended.
     assert_eq!(std::fs::metadata(d.join("j.db-shm")).unwrap().len(), 32768);
     // C opens, runs a query (recovering the index into our memory), and
@@ -460,10 +460,10 @@ fn unix_excl_shared_memory_on_heap() {
     let vfs = vfs_find(Some("unix-excl")).unwrap();
     let mut f = open_db(&*vfs, &p);
     f.lock(LockLevel::Shared).unwrap();
-    let r = f.shm_map(1, 32768, true).unwrap().region.unwrap();
+    let r = f.shm_map(1, 32768, 1).unwrap().region.unwrap();
     r.store_u32(100, 42, Ordering::SeqCst);
     let mut g = open_db(&*vfs, &p);
-    let r2 = g.shm_map(1, 32768, false).unwrap().region.unwrap();
+    let r2 = g.shm_map(1, 32768, 0).unwrap().region.unwrap();
     assert_eq!(r2.load_u32(100, Ordering::SeqCst), 42);
     assert!(!d.join("e.db-shm").exists());
     g.shm_unmap(false).unwrap();
@@ -509,9 +509,9 @@ fn stale_shared_memory_is_reset() {
     let vfs = vfs_find(None).unwrap();
     let mut f = open_db(&*vfs, &p);
     f.lock(LockLevel::Shared).unwrap();
-    assert!(f.shm_map(0, 32768, false).unwrap().region.is_none());
+    assert!(f.shm_map(0, 32768, 0).unwrap().region.is_none());
     assert_eq!(std::fs::metadata(&shm).unwrap().len(), 3);
-    let r = f.shm_map(0, 32768, true).unwrap().region.unwrap();
+    let r = f.shm_map(0, 32768, 1).unwrap().region.unwrap();
     // C truncates to 3 bytes, not 0, so those survive; the rest is new.
     let mut b = [0u8; 8];
     r.read_bytes(0, &mut b);

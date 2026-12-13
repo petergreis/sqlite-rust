@@ -302,6 +302,15 @@ impl<'a> FuncContext<'a> {
         }
     }
 
+    /// `sqlite3_test_control(SQLITE_TESTCTRL_RESULT_INTREAL)`
+    /// (`sqlite3ResultIntReal`): make an integer result an integer that
+    /// claims to be a real (`MEM_IntReal`), for testing.
+    pub fn result_intreal(&mut self) {
+        if self.out.flags & mf::INT != 0 {
+            self.out.flags = (self.out.flags & !mf::INT) | mf::INT_REAL;
+        }
+    }
+
     /// `sqlite3_result_value`: a copy of `v`.
     pub fn result_value(&mut self, v: &Mem) {
         let mut m = v.clone();

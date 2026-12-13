@@ -744,6 +744,7 @@ pub fn columns_from_expr_list(p: &mut Parse, l: Option<&ExprList>) -> Vec<Column
             let mut z = name[..n_name].to_vec();
             z.extend_from_slice(format!(":{cnt}").as_bytes());
             name = z;
+            p.progress_check();
             if cnt > 3 {
                 let mut b = [0u8; 4];
                 crate::random::randomness(&mut b);

@@ -93,8 +93,9 @@ static double getd(const char *z){ double d; memcpy(&d,z,8); return d; }
 
 #define MAXH 1000
 static sqlite3 *aDb[MAXH];
-static sqlite3_stmt *aStmt[100000];
+static sqlite3_stmt **aStmt = 0;   /* grows as statements are made */
 static int nStmt = 1;
+static int nStmtAlloc = 0;
 
 static sqlite3 *getdb(Frame *f,int i){ int h = atoi(f->z[i]); return (h>0 && h<MAXH) ? aDb[h] : 0; }
 static sqlite3_stmt *getst(Frame *f,int i){ int h = atoi(f->z[i]); return (h>0 && h<nStmt) ? aStmt[h] : 0; }
@@ -158,6 +159,9 @@ static int rmEntry(const char *p, const struct stat *s, int t, struct FTW *w){
 #include "testfunc.c"
 #include "md5.c"
 #include "backup.c"
+#include "hooks.c"
+#include "test1func.c"
+#include "blob.c"
 
 /* load_static_extension: the extensions of ext/misc compiled in (see
 ** build.sh), the ones the port has too (crates/tcltest/src/ext). */
@@ -229,7 +233,13 @@ static int handle(Frame *f){
       fr_str(&o,"err"); fr_int(&o,rc); fr_str(&o,sqlite3_errmsg(db));
     }else{
       int h = 0;
-      if(p){ h = nStmt++; aStmt[h] = p; }
+      if(p){
+        if( nStmt>=nStmtAlloc ){
+          nStmtAlloc = nStmtAlloc ? nStmtAlloc*2 : 1024;
+          aStmt = realloc(aStmt, nStmtAlloc*sizeof(aStmt[0]));
+        }
+        h = nStmt++; aStmt[h] = p;
+      }
       fr_str(&o,"ok"); fr_int(&o,h); fr_add(&o, tail, (int)(f->len[2] - (tail - f->z[2])));
       if(p){
         int np = sqlite3_bind_parameter_count(p);
@@ -264,7 +274,7 @@ static int handle(Frame *f){
   }else if(!strcmp(c,"reset")){
     reply_rc(sqlite3_reset(getst(f,1))); return 1;
   }else if(!strcmp(c,"finalize")){
-    int h = atoi(f->z[1]); int rc = sqlite3_finalize(aStmt[h]); aStmt[h]=0;
+    int h = atoi(f->z[1]); sqlite3_stmt *pF = getst(f,1); int rc = sqlite3_finalize(pF); if( pF ) aStmt[h]=0;
     reply_rc(rc); return 1;
   }else if(!strcmp(c,"clear_bindings")){
     reply_rc(sqlite3_clear_bindings(getst(f,1))); return 1;
@@ -328,6 +338,34 @@ static int handle(Frame *f){
     sqlite3_stmt *p = getst(f,1); fr_str(&o,"ok");
     const char *z = sqlite3_sql(p); fr_str(&o, z?z:"");
     char *e = sqlite3_expanded_sql(p); fr_str(&o, e?e:""); sqlite3_free(e);
+  }else if(!strcmp(c,"fcntl")){       /* fcntl DB DBNAME OP ARG: sqlite3_file_control */
+    sqlite3 *db = getdb(f,1); const char *zDb = f->len[2] ? f->z[2] : 0;
+    int op = atoi(f->z[3]); int rc;
+    if( op==SQLITE_FCNTL_VFSNAME || op==SQLITE_FCNTL_TEMPFILENAME ){
+      char *z = 0;
+      rc = sqlite3_file_control(db, zDb, op, (void*)&z);
+      fr_str(&o,"ok"); fr_int(&o,rc); fr_str(&o, z ? z : ""); sqlite3_free(z);
+    }else if( op==SQLITE_FCNTL_SIZE_HINT ){
+      sqlite3_int64 x = atoll(f->z[4]);
+      rc = sqlite3_file_control(db, zDb, op, (void*)&x);
+      fr_str(&o,"ok"); fr_int(&o,rc); fr_int(&o,x);
+    }else if( op==SQLITE_FCNTL_DATA_VERSION ){
+      unsigned int x = 0;
+      rc = sqlite3_file_control(db, zDb, op, (void*)&x);
+      fr_str(&o,"ok"); fr_int(&o,rc); fr_int(&o,x);
+    }else{
+      int x = atoi(f->z[4]);
+      rc = sqlite3_file_control(db, zDb, op, (void*)&x);
+      fr_str(&o,"ok"); fr_int(&o,rc); fr_int(&o,x);
+    }
+  }else if(!strcmp(c,"dbstatus")){    /* dbstatus DB OP RESET: sqlite3_db_status */
+    int cur = 0, hi = 0;
+    int rc = sqlite3_db_status(getdb(f,1), atoi(f->z[2]), &cur, &hi, atoi(f->z[3]));
+    fr_str(&o,"ok"); fr_int(&o,rc); fr_int(&o,cur); fr_int(&o,hi);
+  }else if(!strcmp(c,"nextstmt")){    /* nextstmt DB STMT: sqlite3_next_stmt */
+    sqlite3_stmt *p = sqlite3_next_stmt(getdb(f,1), getst(f,2)); int h = 0;
+    for(int i=1; p && i<nStmt; i++) if( aStmt[i]==p ){ h = i; break; }
+    fr_str(&o,"ok"); fr_int(&o,h);
   }else if(!strcmp(c,"stmt_info")){   /* readonly busy explain */
     sqlite3_stmt *p = getst(f,1); fr_str(&o,"ok");
     fr_int(&o,sqlite3_stmt_readonly(p)); fr_int(&o,sqlite3_stmt_busy(p)); fr_int(&o,sqlite3_stmt_isexplain(p));
@@ -375,9 +413,13 @@ static int handle(Frame *f){
   }else if(!strcmp(c,"xcodes")){      /* sqlite3_extended_result_codes */
     reply_rc(sqlite3_extended_result_codes(getdb(f,1), atoi(f->z[2]))); return 1;
   }else if(!strcmp(c,"prng")){        /* prng save|restore|reset */
-    int op = !strcmp(f->z[1],"save") ? SQLITE_TESTCTRL_PRNG_SAVE
-           : !strcmp(f->z[1],"restore") ? SQLITE_TESTCTRL_PRNG_RESTORE : SQLITE_TESTCTRL_PRNG_RESET;
-    sqlite3_test_control(op); reply_rc(0); return 1;
+    if( !strcmp(f->z[1],"reset") ){
+      sqlite3_randomness(0, 0);   /* reset_prng_state */
+    }else{
+      sqlite3_test_control(!strcmp(f->z[1],"save") ? SQLITE_TESTCTRL_PRNG_SAVE
+                                                   : SQLITE_TESTCTRL_PRNG_RESTORE);
+    }
+    reply_rc(0); return 1;
   }else if(!strcmp(c,"frmdir")){      /* frmdir DIR: delete a directory tree */
     nftw(f->z[1], rmEntry, 16, FTW_DEPTH|FTW_PHYS); reply_rc(0); return 1;
   }else if(!strcmp(c,"fdelete")){
@@ -421,6 +463,8 @@ static int handle(Frame *f){
     reply_rc(rc); return 1;
   }else if(!strcmp(c,"resetautoext")){
     sqlite3_reset_auto_extension(); reply_rc(0); return 1;
+  }else if(!strcmp(c,"hook")){
+    hookRequest(f, &o);
   }else if(!strcmp(c,"bk_init")){
     bkInit(f, &o);
   }else if(!strcmp(c,"bk")){
@@ -439,6 +483,20 @@ static int handle(Frame *f){
     md5fileRequest(f, &o);
   }else if(!strcmp(c,"loadext")){
     loadExtRequest(f, &o);
+  }else if(!strcmp(c,"shutdown")){    /* sqlite3_shutdown */
+    reply_rc(sqlite3_shutdown()); return 1;
+  }else if(!strcmp(c,"initialize")){  /* sqlite3_initialize */
+    reply_rc(sqlite3_initialize()); return 1;
+  }else if(!strcmp(c,"config")){      /* config uri|pmasz|threads N */
+    const char *z = f->z[1]; int n = atoi(f->z[2]); int rc;
+    if( !strcmp(z,"uri") ) rc = sqlite3_config(SQLITE_CONFIG_URI, n);
+    else if( !strcmp(z,"pmasz") ) rc = sqlite3_config(SQLITE_CONFIG_PMASZ, (unsigned int)n);
+    else rc = sqlite3_config(n);   /* SINGLETHREAD, MULTITHREAD, SERIALIZED */
+    reply_rc(rc); return 1;
+  }else if(!strcmp(c,"t1func")){      /* t1func DB: sqlite3_create_function */
+    reply_rc(t1CreateFunctions(getdb(f,1))); return 1;
+  }else if(!strncmp(c,"blob_",5) && blobRequest(c, f, &o)){
+    /* (blob.c) */
   }else if(!strcmp(c,"echomod")){
     echoRegister(f, &o);
   }else if(!strcmp(c,"declarevtab")){

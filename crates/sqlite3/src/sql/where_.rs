@@ -803,6 +803,9 @@ pub struct Planner<'r, 'a, 'w> {
     pub plan_limit: u32,
     /// `bldFlags1`
     pub bld_flags1: u8,
+    /// The FROM items whose tables get `TF_MaybeReanalyze` (C sets the
+    /// flag on the schema's table at once; here the planner sees copies).
+    pub reanalyze: Bitmask,
     /// `mUnusable` of the table whose loops are being added (for the
     /// virtual tables in OR clauses).
     pub m_unusable: Bitmask,
@@ -896,6 +899,7 @@ impl<'w> Planner<'_, '_, 'w> {
             if found {
                 continue;
             }
+            self.p.progress_check();
             if l.mask_self == t.prereq_all
                 && (t.e_operator & 0x3f != 0
                     || self.ctx.src.a[usize::from(l.i_tab)].fg.jointype & (jt::LEFT | jt::LTORJ)
@@ -1303,6 +1307,9 @@ impl<'w> Planner<'_, '_, 'w> {
                 && new.n_eq < idx.n_column
                 && (new.n_eq < idx.n_key_col || idx.idx_type != idxtype::PRIMARYKEY)
             {
+                if new.n_eq > 3 {
+                    self.p.progress_check();
+                }
                 self.add_btree_index(
                     chain,
                     or_set.as_deref_mut(),
@@ -1959,6 +1966,10 @@ impl<'w> Planner<'_, '_, 'w> {
             }
             self.bld_flags1 = 0;
             ok = self.add_btree_index(chain, or_set.as_deref_mut(), new, i_src, probe, 0);
+            if self.bld_flags1 == BLDF1_INDEXED {
+                // stat1 matters for scoring this plan.
+                self.reanalyze |= 1u64 << i_src;
+            }
         }
         ok
     }
@@ -3272,8 +3283,26 @@ fn omit_noop_join(wi: &mut WhereInfo, not_ready: Bitmask) -> Bitmask {
     not_ready
 }
 
-/// `whereCheckIfBloomFilterIsUseful`
-fn check_if_bloom_filter_is_useful(wi: &mut WhereInfo) {
+/// Set `TF_MaybeReanalyze` on the schema's tables of the FROM items in
+/// `mask`.
+fn set_maybe_reanalyze(p: &mut Parse, ctx: &WhereCtx, mask: Bitmask) {
+    for (i, t) in ctx.tabs.iter().enumerate().take(BMS as usize) {
+        if mask & (1u64 << i) != 0 && t.is_ordinary() {
+            if let Some(st) =
+                p.db.dbs
+                    .get_mut(t.i_db)
+                    .and_then(|d| d.schema.tbl_hash.find_mut(&t.name))
+            {
+                st.tab_flags |= super::schema::tf::MAYBE_REANALYZE;
+            }
+        }
+    }
+}
+
+/// `whereCheckIfBloomFilterIsUseful`; returns the FROM items whose tables
+/// get `TF_MaybeReanalyze`.
+fn check_if_bloom_filter_is_useful(wi: &mut WhereInfo) -> Bitmask {
+    let mut reanalyze: Bitmask = 0;
     let mut n_search: LogEst = 0;
     for l in &wi.levels {
         let lp = &l.wloop;
@@ -3281,6 +3310,7 @@ fn check_if_bloom_filter_is_useful(wi: &mut WhereInfo) {
         if tab.tab_flags & super::schema::tf::HAS_STAT1 == 0 {
             break;
         }
+        reanalyze |= 1u64 << lp.i_tab;
         let req = ws::SELFCULL | ws::COLUMN_EQ;
         if !std::ptr::eq(l, &wi.levels[0])
             && lp.flags() & req == req
@@ -3292,6 +3322,7 @@ fn check_if_bloom_filter_is_useful(wi: &mut WhereInfo) {
         }
         n_search += lp.n_out;
     }
+    reanalyze
 }
 
 /// `sqlite3WhereLoopBloomable`
@@ -3462,6 +3493,7 @@ pub fn where_begin(
         ..Default::default()
     };
     let loops;
+    let mut reanalyze: Bitmask;
     {
         let mut pl = Planner {
             p: &mut *p,
@@ -3469,6 +3501,7 @@ pub fn where_begin(
             loops: Vec::new(),
             plan_limit: 0,
             bld_flags1: 0,
+            reanalyze: 0,
             m_unusable: 0,
         };
         if n_tab_list != 1 || !pl.short_cut(&mut sol) {
@@ -3492,6 +3525,7 @@ pub fn where_begin(
             }
         }
         loops = std::mem::take(&mut pl.loops);
+        reanalyze = pl.reanalyze;
     }
     if p.n_err > 0 {
         p.n_query_loop = wi.saved_n_query_loop;
@@ -3538,8 +3572,9 @@ pub fn where_begin(
         not_ready = omit_noop_join(&mut wi, not_ready);
     }
     if wi.levels.len() >= 2 {
-        check_if_bloom_filter_is_useful(&mut wi);
+        reanalyze |= check_if_bloom_filter_is_useful(&mut wi);
     }
+    set_maybe_reanalyze(p, &wi.ctx, reanalyze);
     p.n_query_loop = p.n_query_loop.saturating_add(wi.n_row_out);
     // UPDATE and DELETE: can the rows be changed as the loop finds them?
     let mut b_fordelete = 0u16;

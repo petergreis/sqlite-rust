@@ -1,7 +1,7 @@
 //! Global status counters (`sqlite3_status`).
 //!
-//! Port of the process-wide half of `status.c`.  The per-connection half
-//! (`sqlite3_db_status`) needs the connection object and comes later.
+//! Port of `status.c`: the process-wide counters, and the per-connection
+//! ones (`sqlite3_db_status`, [`crate::connection::Connection::db_status`]).
 //!
 //! In C each counter is guarded by either the memory-allocator mutex or the
 //! page-cache mutex.  Here one mutex covers all ten, since every update is
@@ -117,6 +117,87 @@ pub fn status64(op: StatusOp, reset: bool) -> (i64, i64) {
 pub fn status(op: StatusOp, reset: bool) -> (i32, i32) {
     let (c, h) = status64(op, reset);
     (c as i32, h as i32)
+}
+
+/// The `SQLITE_DBSTATUS_*` codes.
+pub mod dbstatus {
+    pub const LOOKASIDE_USED: i32 = 0;
+    pub const CACHE_USED: i32 = 1;
+    pub const SCHEMA_USED: i32 = 2;
+    pub const STMT_USED: i32 = 3;
+    pub const LOOKASIDE_HIT: i32 = 4;
+    pub const LOOKASIDE_MISS_SIZE: i32 = 5;
+    pub const LOOKASIDE_MISS_FULL: i32 = 6;
+    pub const CACHE_HIT: i32 = 7;
+    pub const CACHE_MISS: i32 = 8;
+    pub const CACHE_WRITE: i32 = 9;
+    pub const DEFERRED_FKS: i32 = 10;
+    pub const CACHE_USED_SHARED: i32 = 11;
+    pub const CACHE_SPILL: i32 = 12;
+    pub const TEMPBUF_SPILL: i32 = 13;
+}
+
+impl crate::connection::Connection {
+    /// `sqlite3_db_status`: the current value and the highwater mark of
+    /// counter `op` (resetting it if `reset`), or `SQLITE_ERROR` for an
+    /// unknown one.
+    ///
+    /// The port has no lookaside allocator and does not account memory
+    /// per connection, so the `LOOKASIDE_*` counters and the memory
+    /// measures (`CACHE_USED`, `CACHE_USED_SHARED`, `SCHEMA_USED`,
+    /// `STMT_USED`) are zero.
+    pub fn db_status(
+        &mut self,
+        op: i32,
+        reset: bool,
+    ) -> Result<(i64, i64), crate::error::ErrorCode> {
+        use dbstatus as d;
+        let pager_stat = |db: &mut Self, which: usize, dbs: std::ops::Range<usize>| {
+            let mut n = 0u64;
+            for i in dbs {
+                if let Some(bt) = db.dbs.get_mut(i).and_then(|x| x.bt.as_mut()) {
+                    n = n.wrapping_add(bt.pager_mut().cache_stat(which, reset));
+                }
+            }
+            n as i64
+        };
+        Ok(match op {
+            d::LOOKASIDE_USED
+            | d::CACHE_USED
+            | d::SCHEMA_USED
+            | d::STMT_USED
+            | d::LOOKASIDE_HIT
+            | d::LOOKASIDE_MISS_SIZE
+            | d::LOOKASIDE_MISS_FULL
+            | d::CACHE_USED_SHARED => (0, 0),
+            d::CACHE_HIT | d::CACHE_MISS | d::CACHE_WRITE | d::CACHE_SPILL => {
+                // (The pager's counters: hit, miss, write, spill.)
+                let which = if op == d::CACHE_SPILL {
+                    3
+                } else {
+                    (op - d::CACHE_HIT) as usize
+                };
+                let n = self.dbs.len();
+                (pager_stat(self, which, 0..n), 0)
+            }
+            d::TEMPBUF_SPILL => {
+                let mut n = pager_stat(self, 2, 1..2);
+                if let Some(bt) = self.dbs.get(1).and_then(|x| x.bt.as_ref()) {
+                    n = n.wrapping_mul(i64::from(bt.page_size()));
+                }
+                n = n.wrapping_add(self.n_spill as i64);
+                if reset {
+                    self.n_spill = 0;
+                }
+                (n, 0)
+            }
+            d::DEFERRED_FKS => (
+                i64::from(self.n_deferred_imm_cons > 0 || self.n_deferred_cons > 0),
+                0,
+            ),
+            _ => return Err(crate::error::ErrorCode::ERROR),
+        })
+    }
 }
 
 #[cfg(test)]

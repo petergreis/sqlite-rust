@@ -48,6 +48,9 @@ pub struct Parse<'a> {
     pub rc: ErrorCode,
     /// `nErr`
     pub n_err: i32,
+    /// `nProgressSteps`: [`Parse::progress_check`] calls since the progress
+    /// handler last ran.
+    pub n_progress_steps: u32,
     /// `nested`: parsing SQL made by `sqlite3NestedParse`.
     pub nested: u8,
     /// `isMultiWrite`: the statement may change more than one row.
@@ -320,6 +323,7 @@ impl<'a> Parse<'a> {
             z_err_msg: None,
             rc: ErrorCode::OK,
             n_err: 0,
+            n_progress_steps: 0,
             nested: 0,
             is_multi_write: false,
             may_abort: false,

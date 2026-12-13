@@ -348,11 +348,11 @@ pub struct Connection {
     pub n_vdbe_active: i32,
     /// `nVdbeExec`: statements inside `sqlite3VdbeExec`.
     pub n_vdbe_exec: i32,
-    /// `sqlite3GlobalConfig.szPma` (`SQLITE_CONFIG_PMASZ`): the least
-    /// memory, in pages, a sorter fills before spilling to a temporary
-    /// file.  A process-wide setting in C; here per connection until the
-    /// configuration interface arrives (Phase 7).
-    pub sorter_pma_pages: u32,
+    /// The least memory, in pages, this connection's sorters fill before
+    /// spilling to a temporary file, if not the process-wide setting
+    /// (`sqlite3GlobalConfig.szPma`, [`crate::vdbe::sort::config_pmasz`]);
+    /// for tests that run side by side.
+    pub sorter_pma_pages: Option<u32>,
     /// `nSpill`: bytes the sorter wrote to temporary files.
     pub n_spill: u64,
     /// `errCode`: the result of the last API call (primary or extended).
@@ -395,6 +395,10 @@ pub struct Connection {
     pub rollback_cb: Option<crate::hooks::Hook<crate::hooks::RollbackFn>>,
     /// `xUpdateCallback`
     pub update_cb: Option<crate::hooks::Hook<crate::hooks::UpdateFn>>,
+    /// Bumped whenever a commit, rollback, update or progress hook is set,
+    /// so a hook that is running (and so taken out) is put back only if it
+    /// was not replaced or removed meanwhile.
+    pub hook_gen: u64,
     /// `xProgress`
     pub progress_cb: Option<crate::hooks::Hook<crate::hooks::ProgressFn>>,
     /// `nProgressOps`
@@ -528,7 +532,7 @@ impl Connection {
             last_rowid: 0,
             n_vdbe_active: 0,
             n_vdbe_exec: 0,
-            sorter_pma_pages: SORTER_PMASZ,
+            sorter_pma_pages: None,
             n_spill: 0,
             err_code: ErrorCode::OK,
             err: None,
@@ -546,6 +550,7 @@ impl Connection {
             rollback_cb: None,
             update_cb: None,
             progress_cb: None,
+            hook_gen: 0,
             n_progress_ops: 0,
             wal_cb: None,
             m_trace: 0,
@@ -631,9 +636,7 @@ impl Connection {
         self.n_deferred_imm_cons = 0;
         self.flags &= !(flags::DEFER_FKS | flags::CORRUPT_RD_ONLY);
         if in_trans || !self.auto_commit {
-            if let Some(h) = self.rollback_cb.as_mut() {
-                (h.0)();
-            }
+            self.call_rollback_hook();
         }
     }
 
@@ -834,5 +837,53 @@ impl Connection {
     pub fn expire_prepared_statements(&mut self, code: u8) {
         self.expire_gen += 1;
         self.expire_code = code;
+    }
+}
+
+impl Connection {
+    /// `sqlite3_file_control`: `op` on the file of database `db_name` (the
+    /// main one if `None`).  `SQLITE_FCNTL_DATA_VERSION` (35, out: the
+    /// pager's data version), `SQLITE_FCNTL_RESERVE_BYTES` (38, in: the
+    /// new reserve if 0 to 255; out: the old) and `SQLITE_FCNTL_RESET_CACHE`
+    /// (42), as [`crate::os::FileControl::Other`], are answered here; the
+    /// rest go to the VFS.  `SQLITE_ERROR` for no such database.
+    pub fn file_control(
+        &mut self,
+        db_name: Option<&[u8]>,
+        op: &mut crate::os::FileControl,
+    ) -> ErrorCode {
+        use crate::os::FileControl;
+        let i = match db_name {
+            None => Some(0),
+            Some(z) => crate::sql::build::find_db_name(self, z),
+        };
+        let Some(bt) = i
+            .and_then(|i| self.dbs.get_mut(i))
+            .and_then(|d| d.bt.as_mut())
+        else {
+            return ErrorCode::ERROR;
+        };
+        match op {
+            FileControl::Other { op: 35, arg } => {
+                *arg = i64::from(bt.pager().data_version());
+                ErrorCode::OK
+            }
+            FileControl::Other { op: 38, arg } => {
+                let new = *arg;
+                *arg = i64::from(bt.requested_reserve());
+                if (0..=255).contains(&new) {
+                    let _ = bt.set_page_size(0, new as i32, false);
+                }
+                ErrorCode::OK
+            }
+            FileControl::Other { op: 42, .. } => {
+                bt.clear_cache();
+                ErrorCode::OK
+            }
+            _ => match bt.pager_mut().file_control(op) {
+                Ok(()) => ErrorCode::OK,
+                Err(rc) => rc,
+            },
+        }
     }
 }

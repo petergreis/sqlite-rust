@@ -60,6 +60,7 @@ namespace eval ::srv {
         vfs     { callback_vfs $r }
         vt      { callback_vt $r }
         tcl     { callback_tcl $r }
+        hook    { callback_hook $r }
         default { return $r }
       }
     }
@@ -204,6 +205,7 @@ proc sqlite3 {args} {
     error [::srv::fromu8 [lindex $r 2]]
   }
   set ::db::DB($name,h) [lindex $r 1]
+  array unset ::db::HOOK $name,*
   set ::db::DB($name,null) {}
   set ::db::DB($name,uri) [expr {$flags & 0x40}]
   proc ::$name {args} "::db::cmd [list $name] {*}\$args"
@@ -357,6 +359,76 @@ set ::db::SUBS {
   total_changes trace trace_v2 transaction unlock_notify update_hook version
   wal_hook
 }
+# An incrblob channel is a reflected channel, which TCL names itself; the
+# channel commands take (and their errors give) tclsqlite's name for it,
+# "incrblob_N".
+set ::db::INCRCOUNT 0
+array set ::db::INCRREAL {}
+array set ::db::INCRNAME {}
+foreach cmd {puts gets read seek tell eof flush close fconfigure chan fcopy fblocked} {
+  rename ::$cmd ::db::orig_$cmd
+  proc ::$cmd {args} [string map [list CMD $cmd] {
+    if {![array size ::db::INCRREAL]} { tailcall ::db::orig_CMD {*}$args }
+    set a {}
+    foreach x $args {
+      if {[info exists ::db::INCRREAL($x)]} { lappend a $::db::INCRREAL($x) } else { lappend a $x }
+    }
+    set m {}
+    foreach {k v} [array get ::db::INCRNAME] { lappend m "\"$k\"" "\"$v\"" }
+    set code [catch {uplevel 1 [list ::db::orig_CMD {*}$a]} res opts]
+    if {$code == 1} {
+      set res [string map $m $res]
+      return -code error -errorcode [dict get $opts -errorcode] $res
+    }
+    return -code $code $res
+  }]
+}
+# The driver of an incrblob channel (tclsqlite's IncrblobChannelType), as
+# a reflected channel: the blob is read, written and sized by the server.
+proc ::db::incrblob_chan {b op c args} {
+  switch -- $op {
+    initialize { return {initialize finalize watch read write seek} }
+    watch { return {} }
+    finalize {
+      set name [lindex $::db::INCR($c) 0]
+      unset ::db::INCRREAL($::db::INCRNAME($c))
+      unset ::db::INCR($c) ::db::ISEEK($c) ::db::INCRNAME($c)
+      set rc [lindex [::srv::call blob_close $b] 1]
+      if {$rc != 0} { error [errmsg $name] }
+      return {}
+    }
+    read {
+      set n [lindex $args 0]
+      set nb [lindex [::srv::call blob_bytes $b] 1]
+      if {$::db::ISEEK($c) + $n > $nb} { set n [expr {$nb - $::db::ISEEK($c)}] }
+      if {$n <= 0} { return {} }
+      set r [::srv::call blob_read $b $::db::ISEEK($c) $n]
+      if {[lindex $r 1] != 0} { error [::harness_errname [lindex $r 1]] }
+      incr ::db::ISEEK($c) $n
+      return [lindex $r 2]
+    }
+    write {
+      set data [lindex $args 0]
+      set n [string length $data]
+      set nb [lindex [::srv::call blob_bytes $b] 1]
+      if {$::db::ISEEK($c) + $n > $nb} { error EINVAL }
+      if {$n <= 0} { return 0 }
+      set r [::srv::call blob_write $b $::db::ISEEK($c) $data $n]
+      if {[lindex $r 1] != 0} { error EIO }
+      incr ::db::ISEEK($c) $n
+      return $n
+    }
+    seek {
+      lassign $args off base
+      switch -- $base {
+        start { set ::db::ISEEK($c) $off }
+        current { incr ::db::ISEEK($c) $off }
+        end { set ::db::ISEEK($c) [expr {[lindex [::srv::call blob_bytes $b] 1] + $off}] }
+      }
+      return $::db::ISEEK($c)
+    }
+  }
+}
 proc ::db::cmd {name sub args} {
   set level [expr {[info level] - 2}]
   set h [h $name]
@@ -388,10 +460,39 @@ proc ::db::cmd {name sub args} {
       return [expr {$s ne "done"}]
     }
     close {
+      # closeIncrblobChannels
+      foreach c [array names ::db::INCR] {
+        if {[lindex $::db::INCR($c) 0] eq $name} { catch {close $c} }
+      }
       ::srv::call close $h
       unset ::db::DB($name,h)
+      array unset ::db::HOOK $name,*
       rename ::$name {}
       return {}
+    }
+    incrblob {
+      set ro 0
+      if {[llength $args] > 3 && [lindex $args 0] eq "-readonly"} {
+        set ro 1
+        set args [lrange $args 1 end]
+      }
+      if {[llength $args] != 3 && [llength $args] != 4} {
+        error "wrong # args: should be \"$name incrblob ?-readonly? ?DB? TABLE COLUMN ROWID\""
+      }
+      set zdb main
+      if {[llength $args] == 4} { set zdb [lindex $args 0] }
+      lassign [lrange $args end-2 end] tab col row
+      set r [::srv::call blob_open $h [::srv::u8 $zdb] [::srv::u8 $tab] \
+          [::srv::u8 $col] $row [expr {!$ro}]]
+      if {[lindex $r 1] != 0} { error [errmsg $name] }
+      set c [::db::orig_chan create [expr {$ro ? {read} : {read write}}] \
+          [list ::db::incrblob_chan [lindex $r 2]]]
+      set ::db::INCR($c) [list $name [lindex $r 2]]
+      set ::db::ISEEK($c) 0
+      set z incrblob_[incr ::db::INCRCOUNT]
+      set ::db::INCRNAME($c) $z
+      set ::db::INCRREAL($z) $c
+      return $z
     }
     serialize {
       if {[llength $args] > 1} { error "wrong # args: should be \"$name serialize ?DATABASE?\"" }
@@ -498,7 +599,7 @@ proc ::db::cmd {name sub args} {
       } else {
         uplevel 1 [list $name eval "SAVEPOINT _tcl_transaction"]
       }
-      set code [catch {uplevel 1 $script} res]
+      set code [catch {uplevel #$level $script} res]
       if {$auto} {
         if {$code == 0 || $code == 2 || $code == 3 || $code == 4} {
           if {[catch {uplevel 1 [list $name eval COMMIT]} msg]} {
@@ -532,6 +633,44 @@ proc ::db::cmd {name sub args} {
       return {}
     }
     status { return 0 }
+    busy - commit_hook - trace {
+      # (tclsqlite keeps a string: an empty one clears the callback.)
+      if {[llength $args] > 1} {
+        error "wrong # args: should be \"$name $sub [expr {$sub eq "busy" ? "CALLBACK" : "?CALLBACK?"}]\""
+      }
+      set old [expr {[info exists ::db::HOOK($name,$sub)] ? $::db::HOOK($name,$sub) : ""}]
+      if {[llength $args] == 0} { return $old }
+      set ::db::HOOK($name,$sub) [lindex $args 0]
+      ::srv::call hook $h $sub [expr {[lindex $args 0] ne ""}]
+      return {}
+    }
+    progress {
+      set old [expr {[info exists ::db::HOOK($name,progress)] ? $::db::HOOK($name,progress) : ""}]
+      if {[llength $args] == 0} {
+        ::srv::call hook $h progress 0 0
+        return $old
+      }
+      if {[llength $args] != 2} { error "wrong # args: should be \"$name progress N CALLBACK\"" }
+      lassign $args n script
+      if {![string is integer -strict $n]} { error "expected integer but got \"$n\"" }
+      set ::db::HOOK($name,progress) $script
+      ::srv::call hook $h progress [expr {$script ne ""}] $n
+      return {}
+    }
+    update_hook - rollback_hook - wal_hook {
+      # DbHookCmd: the old script is the result; an empty one clears it.
+      if {[llength $args] > 1} { error "wrong # args: should be \"$name $sub ?SCRIPT?\"" }
+      set old [expr {[info exists ::db::HOOK($name,$sub)] ? $::db::HOOK($name,$sub) : ""}]
+      if {[llength $args] == 1} { set ::db::HOOK($name,$sub) [lindex $args 0] }
+      # (DbHookCmd sets all three, so any of them drops the automatic
+      # checkpoint, which is a WAL hook.)
+      set on {}
+      foreach k {update_hook rollback_hook wal_hook} {
+        lappend on [expr {[info exists ::db::HOOK($name,$k)] && $::db::HOOK($name,$k) ne ""}]
+      }
+      ::srv::call hook $h dbhook {*}$on
+      return $old
+    }
     default {
       error "harness: unsupported database subcommand \"$sub\""
     }
@@ -570,8 +709,8 @@ windowfunc 1 worker_threads 8 wsd 1 yytrackmaxstackdepth 0
 }] { set ::sqlite_options($k) $v }
 
 foreach c {
-  sqlite3_test_control_pending_byte sqlite3_shutdown install_malloc_faultsim
-  sqlite3_initialize sqlite3_soft_heap_limit64
+  sqlite3_test_control_pending_byte install_malloc_faultsim
+  sqlite3_soft_heap_limit64
   sqlite3_hard_heap_limit64 sqlite3_config_memstatus database_never_corrupt
   extra_schema_checks sqlite3_memdebug_settitle vfs_unlink_test
   sqlite3_memdebug_backtrace
@@ -623,6 +762,7 @@ proc do_ioerr_test {args} {}
 
 proc save_prng_state {} { ::srv::call prng save; return {} }
 proc restore_prng_state {} { ::srv::call prng restore; return {} }
+proc reset_prng_state {} { ::srv::call prng reset; return {} }
 proc sqlite3_extended_result_codes {db onoff} {
   ::srv::call xcodes [::db::h $db] [expr {$onoff ? 1 : 0}]
   return 0

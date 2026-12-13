@@ -2,3 +2,7 @@
 # frames the port matches.  tests/replay.rs fails if a log gets less far.
 mmap3 151
 walvfs 341
+# The port has no lookaside allocator and does not measure memory per
+# connection: sqlite3_db_status gives 0 for those (PORTING.md).
+dbstatus 29
+lookaside 59

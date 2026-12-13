@@ -367,6 +367,10 @@ pub struct Vdbe {
     /// `Parse.aLabel`: the address each resolved label stands for (-1 for
     /// one not resolved).
     labels: Vec<i32>,
+    /// Progress checks owed by [`Vdbe::resolve_label`] (C's
+    /// `resizeResolveLabel` calls `sqlite3ProgressCheck` each time the
+    /// label table passes another 100), paid by the parse.
+    pub progress_due: u32,
     /// `Parse.addrExplain`: the current `EXPLAIN QUERY PLAN` parent.
     pub addr_explain: i32,
     /// `Parse.explain`: 2 for `EXPLAIN QUERY PLAN`, which is when
@@ -510,6 +514,7 @@ impl Vdbe {
             ops: Vec::new(),
             n_label: 0,
             labels: Vec::new(),
+            progress_due: 0,
             addr_explain: 0,
             explain: 0,
             may_abort: false,
@@ -761,6 +766,9 @@ impl Vdbe {
         if (self.labels.len() as i32) + self.n_label < 0 {
             // resizeResolveLabel
             let n_new = (25 - self.n_label) as usize;
+            if n_new >= 100 && n_new / 100 > self.labels.len() / 100 {
+                self.progress_due += 1;
+            }
             self.labels.resize(n_new, -1);
         }
         self.labels[j] = self.current_addr();

@@ -159,6 +159,15 @@ proc sqlite3_step {st} {
   if {[lindex $r 0] eq "row"} { return SQLITE_ROW }
   return [::harness_errname [lindex $r 1]]
 }
+proc sqlite3_sql {st} { ::srv::fromu8 [lindex [::srv::call sql [::harness_stmt $st]] 1] }
+proc sqlite3_expanded_sql {st} { ::srv::fromu8 [lindex [::srv::call sql [::harness_stmt $st]] 2] }
+# sqlite3_next_stmt DB STMT: the connection's statement after STMT (or
+# the first, for ""), newest first; "" at the end.
+proc sqlite3_next_stmt {db st} {
+  set h [lindex [::srv::call nextstmt [::harness_db $db] [::harness_stmt $st]] 1]
+  if {$h == 0} { return "" }
+  return stmt$h
+}
 proc sqlite3_finalize {st} {
   ::harness_errname [lindex [::srv::call finalize [::harness_stmt $st]] 1]
 }
@@ -316,6 +325,114 @@ proc sqlite3_enable_shared_cache {args} {
 # connection is its handle.
 proc sqlite3_open {{file ""} {opts {}}} {
   set r [::srv::call open [::srv::u8 $file] 6 {} 1]
+  if {[lindex $r 0] ne "ok"} { return [lindex $r 3] }
+  return [lindex $r 1]
+}
+# test_blob.c (and test1.c's sqlite3_blob_reopen): a blob handle is
+# "blobN", or an incrblob channel (flushed and rewound first).
+proc ::harness_blob {x} {
+  if {$x eq ""} { return 0 }
+  if {[info exists ::db::INCRREAL($x)]} {
+    set c $::db::INCRREAL($x)
+    catch {::db::orig_flush $c}
+    ::db::orig_seek $c 0 start
+    return [lindex $::db::INCR($c) 1]
+  }
+  if {[regexp {^blob([0-9]+)$} $x -> n]} { return $n }
+  return 0
+}
+proc sqlite3_blob_open {db zdb tab col row flags var} {
+  set r [::srv::call blob_open [::harness_db $db] [::srv::u8 $zdb] [::srv::u8 $tab] \
+      [::srv::u8 $col] $row $flags]
+  if {$var ne ""} {
+    upvar 1 $var v
+    set v [expr {[lindex $r 2] ? "blob[lindex $r 2]" : ""}]
+  }
+  if {[lindex $r 1] != 0} { return -code error [::harness_errname [lindex $r 1]] }
+  return {}
+}
+proc sqlite3_blob_close {b} {
+  set rc [lindex [::srv::call blob_close [::harness_blob $b]] 1]
+  if {$rc} { return [::harness_errname $rc] }
+  return {}
+}
+proc sqlite3_blob_bytes {b} { lindex [::srv::call blob_bytes [::harness_blob $b]] 1 }
+proc sqlite3_blob_read {b off n} {
+  set r [::srv::call blob_read [::harness_blob $b] [expr {int($off)}] [expr {int($n)}]]
+  if {[lindex $r 1] != 0} { return -code error [::harness_errname [lindex $r 1]] }
+  return [lindex $r 2]
+}
+proc sqlite3_blob_write {b off data {n ""}} {
+  set data [::srv::tobytes $data]
+  if {$n eq ""} { set n [string length $data] }
+  set r [::srv::call blob_write [::harness_blob $b] [expr {int($off)}] $data [expr {int($n)}]]
+  if {[lindex $r 1] != 0} { return -code error [::harness_errname [lindex $r 1]] }
+  return {}
+}
+proc sqlite3_blob_reopen {b row} {
+  set rc [lindex [::srv::call blob_reopen [::harness_blob $b] $row] 1]
+  if {$rc != 0} { return -code error [::harness_errname $rc] }
+  return {}
+}
+# The file_control_* commands of test1.c (sqlite3_file_control).
+proc ::harness_fcntl {db zdb op arg} {
+  lrange [::srv::call fcntl [::harness_db $db] [::srv::u8 $zdb] $op $arg] 1 2
+}
+proc file_control_persist_wal {db flag} { ::harness_fcntl $db "" 10 [expr {int($flag)}] }
+proc file_control_powersafe_overwrite {db flag} { ::harness_fcntl $db "" 13 [expr {int($flag)}] }
+proc file_control_vfsname {db {aux main}} { ::srv::fromu8 [lindex [::harness_fcntl $db $aux 12 0] 1] }
+proc file_control_tempfilename {db {aux main}} { ::srv::fromu8 [lindex [::harness_fcntl $db $aux 16 0] 1] }
+proc file_control_reservebytes {db n} {
+  ::harness_errname [lindex [::harness_fcntl $db main 38 [expr {int($n)}]] 0]
+}
+proc file_control_data_version {db {zdb ""}} {
+  lassign [::harness_fcntl $db $zdb 35 0] rc v
+  if {$rc} { error [::harness_errname $rc] }
+  return $v
+}
+proc file_control_chunksize_test {db zdb n} {
+  set rc [lindex [::harness_fcntl $db $zdb 6 [expr {int($n)}]] 0]
+  if {$rc} { error [::harness_errname $rc] }
+  return {}
+}
+proc file_control_sizehint_test {db zdb n} {
+  set rc [lindex [::harness_fcntl $db $zdb 5 [expr {wide($n)}]] 0]
+  if {$rc} { error [::harness_errname $rc] }
+  return {}
+}
+# test_db_status DB PARAMETER RESETFLAG: {rc current highwater}
+proc sqlite3_db_status {db op reset} {
+  set ops {LOOKASIDE_USED CACHE_USED SCHEMA_USED STMT_USED LOOKASIDE_HIT
+    LOOKASIDE_MISS_SIZE LOOKASIDE_MISS_FULL CACHE_HIT CACHE_MISS CACHE_WRITE
+    DEFERRED_FKS CACHE_USED_SHARED CACHE_SPILL TEMPBUF_SPILL}
+  set z $op
+  if {[string match SQLITE_* $z]} { set z [string range $z 7 end] }
+  if {[string match DBSTATUS_* $z]} { set z [string range $z 9 end] }
+  set n [lsearch -exact $ops $z]
+  if {$n < 0} {
+    if {![string is integer -strict $op]} { error "expected integer but got \"$op\"" }
+    set n $op
+  }
+  lrange [::srv::call dbstatus [::harness_db $db] $n [expr {$reset ? 1 : 0}]] 1 3
+}
+# test_open_v2 FILENAME FLAGS VFS
+proc sqlite3_open_v2 {file flags vfs} {
+  set n 0
+  foreach fl $flags {
+    set v [dict get {
+      SQLITE_OPEN_READONLY 0x1 SQLITE_OPEN_READWRITE 0x2 SQLITE_OPEN_CREATE 0x4
+      SQLITE_OPEN_DELETEONCLOSE 0x8 SQLITE_OPEN_EXCLUSIVE 0x10
+      SQLITE_OPEN_AUTOPROXY 0x20 SQLITE_OPEN_URI 0x40 SQLITE_OPEN_MAIN_DB 0x100
+      SQLITE_OPEN_TEMP_DB 0x200 SQLITE_OPEN_TRANSIENT_DB 0x400
+      SQLITE_OPEN_MAIN_JOURNAL 0x800 SQLITE_OPEN_TEMP_JOURNAL 0x1000
+      SQLITE_OPEN_SUBJOURNAL 0x2000 SQLITE_OPEN_SUPER_JOURNAL 0x4000
+      SQLITE_OPEN_NOMUTEX 0x8000 SQLITE_OPEN_FULLMUTEX 0x10000
+      SQLITE_OPEN_SHAREDCACHE 0x20000 SQLITE_OPEN_PRIVATECACHE 0x40000
+      SQLITE_OPEN_WAL 0x80000 SQLITE_OPEN_EXRESCODE 0x2000000
+    } $fl]
+    set n [expr {$n | $v}]
+  }
+  set r [::srv::call open [::srv::u8 $file] $n [::srv::u8 $vfs] 1]
   if {[lindex $r 0] ne "ok"} { return [lindex $r 3] }
   return [lindex $r 1]
 }
@@ -652,6 +769,59 @@ proc ::srv::vt_hdl {hdl args} {
 # and the port's in crates/tcltest); it reaches the interpreter with
 # "tcl getvar NAME", "tcl lappend NAME VALUE", "tcl cmdexists NAME" and
 # "tcl call CMD ARG...".
+# sqlite3_shutdown, sqlite3_initialize and the sqlite3_config commands
+# (test_mutex.c, test_malloc.c): the error code's name.
+proc sqlite3_shutdown {} { ::harness_errname [lindex [::srv::call shutdown] 1] }
+proc sqlite3_initialize {} { ::harness_errname [lindex [::srv::call initialize] 1] }
+proc sqlite3_config_uri {b} {
+  ::harness_errname [lindex [::srv::call config uri [expr {$b ? 1 : 0}]] 1]
+}
+proc sqlite3_config_pmasz {n} { ::harness_errname [lindex [::srv::call config pmasz [expr {int($n)}]] 1] }
+proc sqlite3_config {opt} {
+  switch -- $opt {
+    singlethread { set n 1 }
+    multithread  { set n 2 }
+    serialized   { set n 3 }
+    default {
+      if {![string is integer -strict $opt]} {
+        error "bad flag \"$opt\": must be singlethread, multithread, or serialized"
+      }
+      set n $opt
+    }
+  }
+  ::harness_errname [lindex [::srv::call config threads $n] 1]
+}
+# sorter_test_fakeheap (test1.c) makes the C sorter allocate its records
+# one by one: memory use only, so nothing here.
+proc sorter_test_fakeheap {b} { return {} }
+# sorter_test_sort4_helper DB SQL1 NSTEP SQL2 (test1.c): the first column
+# of SQL1 (NSTEP rows, each with the same value in its last column) and of
+# SQL2 must give the same checksum.
+proc sorter_test_sort4_helper {db sql1 nstep sql2} {
+  set sums {}
+  foreach sql [list $sql1 $sql2] n [list $nstep -1] {
+    if {[catch {sqlite3_prepare_v2 $db $sql -1} st]} {
+      error "sql error: [sqlite3_errmsg $db]"
+    }
+    set iB [expr {[sqlite3_column_count $st]-1}]
+    set c 0
+    for {set i 0} {($n<0 || $i<$n) && [sqlite3_step $st] eq "SQLITE_ROW"} {incr i} {
+      set a [sqlite3_column_int $st 0]
+      if {$n>=0 && $a != [sqlite3_column_int $st $iB]} { error "data error: (a!=b)" }
+      set c [expr {($c + ($c<<3) + ($a & 0xffffffff)) & 0xffffffff}]
+    }
+    if {[sqlite3_finalize $st] ne "SQLITE_OK"} {
+      error "sql error: [sqlite3_errmsg $db]"
+    }
+    lappend sums $c
+  }
+  if {[lindex $sums 0] != [lindex $sums 1]} { error "checksum mismatch" }
+  return {}
+}
+proc sqlite3_create_function {args} {
+  if {[llength $args] != 1} { error {wrong # args: should be "sqlite3_create_function DB"} }
+  ::harness_errname [lindex [::srv::call t1func [::harness_db [lindex $args 0]]] 1]
+}
 proc register_echo_module {args} {
   if {[llength $args] != 1} { error {wrong # args: should be "register_echo_module DB"} }
   ::harness_errname [lindex [::srv::call echomod [::harness_db [lindex $args 0]]] 1]
@@ -818,4 +988,31 @@ proc decode_hexdb {args} {
   }
   if {!$have} { return "" }
   binary format c* $a
+}
+
+# The callbacks of the database command's hooks (tclsqlite.c): the server
+# sends "hook DB KIND ARG..."; the reply is the script's result, or
+# "reterr" if it failed.
+proc ::srv::callback_hook {r} {
+  set h [lindex $r 1]
+  set kind [lindex $r 2]
+  set name ""
+  foreach k [array names ::db::DB *,h] {
+    if {$::db::DB($k) == $h} { set name [string range $k 0 end-2] }
+  }
+  set script ""
+  if {[info exists ::db::HOOK($name,$kind)]} { set script $::db::HOOK($name,$kind) }
+  set args {}
+  foreach a [lrange $r 3 end] { lappend args [fromu8 $a] }
+  switch -- $kind {
+    busy { set cmd "$script [lindex $args 0]" }
+    trace { set cmd "$script [list [lindex $args 0]]" }
+    update_hook - wal_hook { set cmd [concat [list {*}$script] $args] }
+    default { set cmd $script }
+  }
+  if {[catch {uplevel #0 $cmd} res]} {
+    send [list reterr [u8 $res]]
+  } else {
+    send [list ret "t[u8 $res]"]
+  }
 }

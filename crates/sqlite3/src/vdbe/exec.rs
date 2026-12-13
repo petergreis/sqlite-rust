@@ -2676,7 +2676,7 @@ impl Vdbe {
                         let cfg = SorterConfig {
                             page_size,
                             cache_size: db.dbs[0].cache_size,
-                            pma_pages: db.sorter_pma_pages,
+                            pma_pages: db.sorter_pma_pages.unwrap_or_else(super::sort::pmasz),
                             temp_in_memory: false,
                         };
                         let sorter = Sorter::new(db.vfs.clone(), ki.clone(), p3 as u16, cfg);
