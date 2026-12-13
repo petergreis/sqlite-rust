@@ -10,6 +10,11 @@
 */
 #define _GNU_SOURCE
 #include "sqlite3.h"
+/* The simulated I/O errors (ioerr_patch.py, -DTCLTEST_IOERR). */
+extern int sqlite3_io_error_pending, sqlite3_io_error_hit, sqlite3_io_error_hardhit,
+  sqlite3_io_error_persist, sqlite3_io_error_benign, sqlite3_diskfull_pending,
+  sqlite3_diskfull;
+int tcltest_pager_stats(sqlite3*, int, int*);
 #include <stdio.h>
 #include <errno.h>
 #include <sys/uio.h>
@@ -463,7 +468,9 @@ static int handle(Frame *f){
     fr_str(&o,"ok"); fr_int(&o, sqlite3_limit(getdb(f,1), atoi(f->z[2]), atoi(f->z[3])));
   }else if(!strcmp(c,"db_config")){   /* db_config DB OP VALUE */
     int v = -1;
-    int rc = sqlite3_db_config(getdb(f,1), atoi(f->z[2]), atoi(f->z[3]), &v);
+    sqlite3 *db = getdb(f,1);
+    /* (sqlite3_db_config() of no connection would crash: misuse.) */
+    int rc = db ? sqlite3_db_config(db, atoi(f->z[2]), atoi(f->z[3]), &v) : SQLITE_MISUSE;
     fr_str(&o,"ok"); fr_int(&o,rc); fr_int(&o,v);
   }else if(!strcmp(c,"complete")){
     fr_str(&o,"ok"); fr_int(&o, sqlite3_complete(f->z[1]));
@@ -481,6 +488,28 @@ static int handle(Frame *f){
     reply_rc(0); return 1;
   }else if(!strcmp(c,"xcodes")){      /* sqlite3_extended_result_codes */
     reply_rc(sqlite3_extended_result_codes(getdb(f,1), atoi(f->z[2]))); return 1;
+  }else if(!strcmp(c,"pagerstats")){  /* pagerstats DB I: btree_pager_stats */
+    sqlite3 *db = getdb(f,1); int a[11], i;
+    if( db==0 || tcltest_pager_stats(db, atoi(f->z[2]), a) ){
+      fr_str(&o,"err"); fr_int(&o,1); fr_str(&o,"no such b-tree");
+    }else{
+      fr_str(&o,"ok"); for(i=0; i<11; i++) fr_int(&o, a[i]);
+    }
+  }else if(!strcmp(c,"ioerr")){       /* ioerr get NAME | ioerr set NAME VALUE */
+    /* The simulated I/O errors (test2.c links these to TCL variables). */
+    static const char *azName[] = { "pending", "hit", "hardhit", "persist",
+                                    "benign", "diskfull_pending", "diskfull" };
+    int *aVar[] = { &sqlite3_io_error_pending, &sqlite3_io_error_hit,
+                    &sqlite3_io_error_hardhit, &sqlite3_io_error_persist,
+                    &sqlite3_io_error_benign, &sqlite3_diskfull_pending,
+                    &sqlite3_diskfull };
+    int i;
+    for(i=0; i<7 && strcmp(f->z[2], azName[i]); i++){}
+    if( i==7 ){ fr_str(&o,"err"); fr_int(&o,1); fr_str(&o,"no such variable"); }
+    else{
+      if( !strcmp(f->z[1],"set") ) *aVar[i] = atoi(f->z[3]);
+      fr_str(&o,"ok"); fr_int(&o, *aVar[i]);
+    }
   }else if(!strcmp(c,"prng")){        /* prng save|restore|reset */
     if( !strcmp(f->z[1],"reset") ){
       sqlite3_randomness(0, 0);   /* reset_prng_state */

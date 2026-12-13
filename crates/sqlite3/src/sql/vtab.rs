@@ -502,6 +502,7 @@ pub fn sync(db: &mut Connection) -> VtabResult<()> {
 /// `callFinaliser`: commit (or roll back) each table in the transaction,
 /// and empty the list.
 fn call_finaliser(db: &mut Connection, commit: bool) {
+    run_deferred_finalisers(db);
     let list = match db.v_trans.as_mut() {
         Some(l) => std::mem::take(l),
         None => return,
@@ -510,10 +511,33 @@ fn call_finaliser(db: &mut Connection, commit: bool) {
         if vt.destroyed.load(Ordering::Relaxed) {
             continue;
         }
-        if let Ok(mut v) = vt.lock() {
+        if vt.is_busy() {
+            // A method of this table is running (and its SQL ended the
+            // transaction): the call waits until it returns.
+            db.v_trans_deferred.push((vt.clone(), commit));
+        } else if let Ok(mut v) = vt.lock() {
             let _ = if commit { v.commit(db) } else { v.rollback(db) };
         }
         vt.i_savepoint.store(0, Ordering::Relaxed);
+    }
+}
+
+/// The `xCommit`/`xRollback` calls that waited for a method of their
+/// table to return (see `Connection::v_trans_deferred`).
+pub fn run_deferred_finalisers(db: &mut Connection) {
+    if db.v_trans_deferred.is_empty() {
+        return;
+    }
+    let list = std::mem::take(&mut db.v_trans_deferred);
+    for (vt, commit) in list {
+        if vt.destroyed.load(Ordering::Relaxed) {
+            continue;
+        }
+        if vt.is_busy() {
+            db.v_trans_deferred.push((vt, commit));
+        } else if let Ok(mut v) = vt.lock() {
+            let _ = if commit { v.commit(db) } else { v.rollback(db) };
+        }
     }
 }
 

@@ -436,6 +436,11 @@ pub struct Connection {
     /// `aVTrans`: the virtual tables in the transaction; `None` while
     /// `xSync` methods run (`sqlite3VtabInSync`).
     pub v_trans: Option<Vec<Arc<crate::vtab::VTable>>>,
+    /// Ends of transactions (`true` for a commit) for virtual tables whose
+    /// method was running when the transaction ended (a statement inside
+    /// that method failed and rolled everything back).  C calls them
+    /// re-entrantly; the port calls them once the method has returned.
+    pub v_trans_deferred: Vec<(Arc<crate::vtab::VTable>, bool)>,
     /// `vtabOnConflict`
     pub vtab_on_conflict: u8,
 }
@@ -565,6 +570,7 @@ impl Connection {
             epo_vtabs: crate::hash::Hash::new(),
             vtab_ctx: Vec::new(),
             v_trans: Some(Vec::new()),
+            v_trans_deferred: Vec::new(),
             vtab_on_conflict: 0,
         };
         crate::sql::callback::register_builtin_collations(&mut db);

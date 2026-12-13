@@ -833,7 +833,7 @@ pub fn compileoption_used(name: &[u8]) -> bool {
     };
     let name = cstr(name);
     let n = name.len();
-    COMPILE_OPTIONS.iter().any(|o| {
+    compile_options().any(|o| {
         let o = o.as_bytes();
         o.len() >= n && o[..n].eq_ignore_ascii_case(name) && !is_id_char(at(o, n))
     })
@@ -843,7 +843,24 @@ pub fn compileoption_used(name: &[u8]) -> bool {
 pub fn compileoption_get(n: i64) -> Option<&'static str> {
     usize::try_from(n)
         .ok()
-        .and_then(|i| COMPILE_OPTIONS.get(i).copied())
+        .and_then(|i| compile_options().nth(i))
+}
+
+/// [`COMPILE_OPTIONS`] with the default page size in use
+/// (`pager::set_default_page_size`).
+pub fn compile_options() -> impl Iterator<Item = &'static str> {
+    COMPILE_OPTIONS.iter().map(|&o| {
+        if !o.starts_with("DEFAULT_PAGE_SIZE=") {
+            return o;
+        }
+        match crate::pager::default_page_size() {
+            512 => "DEFAULT_PAGE_SIZE=512",
+            1024 => "DEFAULT_PAGE_SIZE=1024",
+            2048 => "DEFAULT_PAGE_SIZE=2048",
+            8192 => "DEFAULT_PAGE_SIZE=8192",
+            _ => o,
+        }
+    })
 }
 
 /// `compileoptionusedFunc`

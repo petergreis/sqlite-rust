@@ -225,7 +225,13 @@ proc sqlite3 {args} {
 }
 
 # The handle of database command $name.
-proc ::db::h {name} { return $::db::DB($name,h) }
+proc ::db::h {name} {
+  # (A handle from sqlite3_connection_pointer names the connection too.)
+  if {![info exists ::db::DB($name,h)] && [string is integer -strict $name]} {
+    return $name
+  }
+  return $::db::DB($name,h)
+}
 
 proc ::db::errmsg {name} {
   set r [::srv::call dbinfo [h $name]]
@@ -842,6 +848,43 @@ set ::argv0 [file normalize $::H(testfile)]
 # Plain tclsh has no testfixture-specific `puts` behaviour to keep.
 source [file join [file dirname [info script]] testapi.tcl]
 source [file join [file dirname [info script]] fts5.tcl]
+# The simulated I/O errors (test2.c links these variables to the library's
+# sqlite3_io_error_* globals): each read and write goes to the server.
+# btree_from_db and btree_pager_stats (test3.c): a b-tree is named by its
+# connection and database index.
+proc btree_from_db {db {i 0}} { return [list bt [::db::h $db] $i] }
+proc btree_pager_stats {bt} {
+  lassign $bt - h i
+  set r [::srv::call pagerstats $h $i]
+  if {[lindex $r 0] ne "ok"} { error [lindex $r 2] }
+  set res {}
+  foreach n {ref page max size state err hit miss ovfl read write} v [lrange $r 1 end] {
+    lappend res $n $v
+  }
+  return $res
+}
+proc db_enter {db} {}
+proc db_leave {db} {}
+
+proc ::harness_ioerr_read {n name1 name2 op} {
+  upvar 1 $name1 v
+  set v [lindex [::srv::call ioerr get $n] 1]
+}
+proc ::harness_ioerr_write {n name1 name2 op} {
+  upvar 1 $name1 v
+  ::srv::call ioerr set $n $v
+}
+foreach {v n} {
+  ::sqlite_io_error_pending pending  ::sqlite_io_error_hit hit
+  ::sqlite_io_error_hardhit hardhit  ::sqlite_io_error_persist persist
+  ::sqlite_io_error_benign benign    ::sqlite_diskfull_pending diskfull_pending
+  ::sqlite_diskfull diskfull
+} {
+  set $v 0
+  trace add variable $v read [list ::harness_ioerr_read $n]
+  trace add variable $v write [list ::harness_ioerr_write $n]
+}
+
 # tester.tcl's start-up (skipped, as ::cmdlinearg is set): the test
 # functions go in every connection.  (A child testfixture, see
 # ::harness_child_open, has the commands only.)
@@ -850,10 +893,11 @@ if {![info exists ::H(child)]} {
   source $::testdir/tester.tcl
 }
 
-# Fault injection needs a testfixture; those tests are left out.
+# Out-of-memory injection is not compared (the port does not allocate as
+# C does); do_ioerr_test, with simulated I/O errors, is.  (malloc_common.tcl
+# defines the real do_faultsim_test where a test sources it.)
 proc do_faultsim_test {args} {}
 proc do_malloc_test {args} {}
-proc do_ioerr_test {args} {}
 
 proc save_prng_state {} { ::srv::call prng save; return {} }
 proc restore_prng_state {} { ::srv::call prng restore; return {} }

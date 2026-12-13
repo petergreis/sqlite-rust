@@ -1093,7 +1093,7 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
         typ::COMPILE_OPTIONS => {
             if zr.is_none() {
                 p.n_mem = 1;
-                for o in super::func::COMPILE_OPTIONS {
+                for o in super::func::compile_options() {
                     multi_load(p, 1, vec![Ml::S(Some(o.as_bytes().to_vec()))], false);
                 }
             }

@@ -47,6 +47,7 @@ use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::simulate;
 use sqlite3_os_sys::fs::{access, errno, Access};
 use sqlite3_os_sys::lock::{get_lock, set_lock, LockKind};
 use sqlite3_os_sys::lock_bytes::{
@@ -387,6 +388,9 @@ fn temp_file_dir() -> Option<Vec<u8>> {
 /// `unixGetTempname`: a fresh name for a temporary file.  `n_buf` is the
 /// C buffer size (`mxPathname`).
 fn get_tempname(n_buf: usize) -> Result<Vec<u8>> {
+    if simulate::io_error() {
+        return Err(ErrorCode::IOERR);
+    }
     let _g = TEMPDIR_MUTEX
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -607,6 +611,9 @@ impl Vfs for UnixVfs {
 
     /// `unixDelete`
     fn delete(&self, path: &[u8], dir_sync: bool) -> Result<()> {
+        if simulate::io_error() {
+            return Err(ErrorCode::IOERR_DELETE);
+        }
         if let Err(e) = std::fs::remove_file(bytes_to_path(path)) {
             let err = os_errno(&e);
             if err == errno::ENOENT || !access(bytes_to_path(path), Access::Exists) {
@@ -631,6 +638,9 @@ impl Vfs for UnixVfs {
 
     /// `unixAccess`
     fn access(&self, path: &[u8], check: AccessCheck) -> Result<bool> {
+        if simulate::io_error() {
+            return Err(ErrorCode::IOERR_ACCESS);
+        }
         let p = bytes_to_path(path);
         Ok(match check {
             AccessCheck::Exists => {
@@ -1315,7 +1325,12 @@ impl UnixFile {
         let f = self.fd().map_err(|e| os_errno(&e))?;
         let mut got = 0;
         while got < buf.len() {
-            match f.read_at(&mut buf[got..], offset as u64) {
+            let r = f.read_at(&mut buf[got..], offset as u64);
+            // (C's errno is then whatever it was: taken as no error.)
+            if simulate::io_error() {
+                return Err(0);
+            }
+            match r {
                 Ok(0) => break,
                 Ok(n) => {
                     got += n;
@@ -1326,6 +1341,100 @@ impl UnixFile {
             }
         }
         Ok(got)
+    }
+
+    /// The write loop of `unixWrite`.
+    fn write_all(&mut self, buf: &[u8], offset: i64) -> Result<()> {
+        // (C's loop writes nothing, successfully, for an empty buffer.)
+        if buf.is_empty() {
+            return Ok(());
+        }
+        let mut off = offset;
+        let mut rest = buf;
+        loop {
+            match self.write_some(rest, off) {
+                Ok(w) if w >= rest.len() => return Ok(()),
+                Ok(0) => {
+                    self.last_errno = 0;
+                    return Err(ErrorCode::FULL);
+                }
+                Ok(w) => {
+                    rest = &rest[w..];
+                    off += w as i64;
+                }
+                Err(e) => {
+                    self.last_errno = e;
+                    if e == errno::ENOSPC {
+                        self.last_errno = 0;
+                        return Err(ErrorCode::FULL);
+                    }
+                    return Err(ErrorCode::IOERR_WRITE);
+                }
+            }
+        }
+    }
+
+    /// `unixTruncate` after its simulated error.
+    fn truncate_file(&mut self, size: i64) -> Result<()> {
+        let mut n = size;
+        if self.sz_chunk > 0 {
+            let c = i64::from(self.sz_chunk);
+            n = ((n + c - 1) / c) * c;
+        }
+        match self.fd().and_then(|f| f.set_len(n.max(0) as u64)) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.last_errno = os_errno(&e);
+                Err(log_error(
+                    ErrorCode::IOERR_TRUNCATE,
+                    "ftruncate",
+                    self.path_bytes(),
+                    self.last_errno,
+                ))
+            }
+        }
+    }
+
+    /// `unixSync` after its simulated full disk.
+    fn sync_file(&mut self, flags: SyncFlags) -> Result<()> {
+        let mut r = self
+            .fd()
+            .and_then(|f| full_fsync(f.as_fd(), flags.is_full(), flags.is_data_only()));
+        if simulate::io_error() {
+            r = Err(io::Error::from_raw_os_error(0));
+        }
+        if let Err(e) = r {
+            self.last_errno = os_errno(&e);
+            return Err(log_error(
+                ErrorCode::IOERR_FSYNC,
+                "full_fsync",
+                self.path_bytes(),
+                self.last_errno,
+            ));
+        }
+        if self.ctrl & DIRSYNC != 0 {
+            if let Ok(d) = open_directory(self.path_bytes()) {
+                let _ = full_fsync(d.as_fd(), false, false);
+            }
+            self.ctrl &= !DIRSYNC;
+        }
+        Ok(())
+    }
+
+    /// `unixFileSize` from the `fstat`.
+    fn file_size_of(&mut self, r: io::Result<std::fs::Metadata>) -> Result<i64> {
+        match r {
+            Ok(md) => {
+                // A one-byte file is reported as empty (Mac msdos
+                // workaround in findInodeInfo, ticket #3260).
+                let n = md.len() as i64;
+                Ok(if n == 1 { 0 } else { n })
+            }
+            Err(e) => {
+                self.last_errno = os_errno(&e);
+                Err(ErrorCode::IOERR_FSTAT)
+            }
+        }
     }
 }
 
@@ -1357,93 +1466,46 @@ impl VfsFile for UnixFile {
 
     /// `unixWrite`
     fn write(&mut self, buf: &[u8], offset: i64) -> Result<()> {
-        // (C's loop writes nothing, successfully, for an empty buffer.)
-        if buf.is_empty() {
-            return Ok(());
-        }
-        let mut off = offset;
-        let mut rest = buf;
-        loop {
-            match self.write_some(rest, off) {
-                Ok(w) if w >= rest.len() => return Ok(()),
-                Ok(0) => {
-                    self.last_errno = 0;
-                    return Err(ErrorCode::FULL);
-                }
-                Ok(w) => {
-                    rest = &rest[w..];
-                    off += w as i64;
-                }
-                Err(e) => {
-                    self.last_errno = e;
-                    if e == errno::ENOSPC {
-                        self.last_errno = 0;
-                        return Err(ErrorCode::FULL);
-                    }
-                    return Err(ErrorCode::IOERR_WRITE);
-                }
+        let r = self.write_all(buf, offset);
+        // The simulated errors come after the write, which has happened.
+        if simulate::io_error() {
+            if self.last_errno == errno::ENOSPC {
+                self.last_errno = 0;
+                return Err(ErrorCode::FULL);
             }
+            return Err(ErrorCode::IOERR_WRITE);
         }
+        if simulate::diskfull_error() {
+            self.last_errno = 0;
+            return Err(ErrorCode::FULL);
+        }
+        r
     }
 
     /// `unixTruncate`
     fn truncate(&mut self, size: i64) -> Result<()> {
-        let mut n = size;
-        if self.sz_chunk > 0 {
-            let c = i64::from(self.sz_chunk);
-            n = ((n + c - 1) / c) * c;
+        if simulate::io_error() {
+            return Err(ErrorCode::IOERR_TRUNCATE);
         }
-        match self.fd().and_then(|f| f.set_len(n.max(0) as u64)) {
-            Ok(()) => Ok(()),
-            Err(e) => {
-                self.last_errno = os_errno(&e);
-                Err(log_error(
-                    ErrorCode::IOERR_TRUNCATE,
-                    "ftruncate",
-                    self.path_bytes(),
-                    self.last_errno,
-                ))
-            }
-        }
+        self.truncate_file(size)
     }
 
     /// `unixSync`
     fn sync(&mut self, flags: SyncFlags) -> Result<()> {
-        let r = self
-            .fd()
-            .and_then(|f| full_fsync(f.as_fd(), flags.is_full(), flags.is_data_only()));
-        if let Err(e) = r {
-            self.last_errno = os_errno(&e);
-            return Err(log_error(
-                ErrorCode::IOERR_FSYNC,
-                "full_fsync",
-                self.path_bytes(),
-                self.last_errno,
-            ));
+        if simulate::diskfull_error() {
+            return Err(ErrorCode::FULL);
         }
-        if self.ctrl & DIRSYNC != 0 {
-            if let Ok(d) = open_directory(self.path_bytes()) {
-                let _ = full_fsync(d.as_fd(), false, false);
-            }
-            self.ctrl &= !DIRSYNC;
-        }
-        Ok(())
+        self.sync_file(flags)
     }
 
     /// `unixFileSize`
     fn file_size(&mut self) -> Result<i64> {
-        match self.fd().and_then(File::metadata) {
-            Ok(md) => {
-                // A one-byte file is reported as empty (Mac msdos
-                // workaround in findInodeInfo, ticket #3260).
-                let n = md.len() as i64;
-                Ok(if n == 1 { 0 } else { n })
-            }
-            Err(e) => {
-                self.last_errno = os_errno(&e);
-                Err(ErrorCode::IOERR_FSTAT)
-            }
+        let r = self.fd().and_then(File::metadata);
+        if simulate::io_error() {
+            self.last_errno = 0;
+            return Err(ErrorCode::IOERR_FSTAT);
         }
+        self.file_size_of(r)
     }
 
     /// `unixLock`
@@ -1575,6 +1637,10 @@ impl VfsFile for UnixFile {
 
     /// `unixCheckReservedLock`
     fn check_reserved_lock(&mut self) -> Result<bool> {
+        // (nolockCheckReservedLock simulates nothing.)
+        if (self.dotlock.is_some() || self.inode.is_some()) && simulate::io_error() {
+            return Err(ErrorCode::IOERR_CHECKRESERVEDLOCK);
+        }
         if let Some(path) = &self.dotlock {
             // dotlockCheckReservedLock
             return Ok(self.level < LockLevel::Shared
@@ -1632,7 +1698,9 @@ impl VfsFile for UnixFile {
             FileControl::SizeHint(n) => {
                 let n = *n;
                 crate::malloc::begin_benign_malloc();
+                simulate::set_benign(true);
                 let rc = self.size_hint(n);
+                simulate::set_benign(false);
                 crate::malloc::end_benign_malloc();
                 rc
             }

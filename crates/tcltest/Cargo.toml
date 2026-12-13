@@ -12,4 +12,4 @@ publish = false
 workspace = true
 
 [dependencies]
-sqlite3 = { path = "../sqlite3" }
+sqlite3 = { path = "../sqlite3", features = ["simulate-io-errors"] }

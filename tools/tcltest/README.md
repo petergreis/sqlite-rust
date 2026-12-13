@@ -63,11 +63,16 @@ files are read by every test, so they should not be edited while one runs
 3 GB database) in `/tmp/sqlite-tcltest/<name>` with `TZ=UTC`, then cuts
 each log to its first megabyte and gzips it into `crates/tcltest/logs`.
 `<name>.out` in the log directory is the test's own output (with C, about
-699,000 test cases run, counted as each file counts them; 1,257 of the
+760,000 test cases run, counted as each file counts them; 1,281 of the
 1,373 files run to their end, the others stop at a testfixture command the
 harness does not have).  `fts5.tcl` and `fts5.c` (with its twin
 `crates/tcltest/src/fts5.rs`) give the FTS5 tests their commands
 (`sqlite3_fts5_create_function`, `sqlite3_fts5_create_tokenizer`, ...).
+`build.sh` compiles the library through `ioerr_patch.py`, which turns on
+the simulated I/O errors of `SQLITE_TEST` builds (and nothing else of
+them), and with `-DSQLITE_DEFAULT_PAGE_SIZE=1024`, as testfixture is
+built; the port's server does the same (`os::simulate`, with the
+`simulate-io-errors` feature, and `pager::set_default_page_size`).
 `testapi.tcl` has the testfixture commands of the C API (`test1.c`); the
 shared cache, which the port leaves out, is never turned on.
 

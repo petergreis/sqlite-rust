@@ -14,9 +14,11 @@ gcc -c -O1 -DSQLITE_CORE -DSQLITE_TEST -I"$1" "$2/misc/closure.c" -o "$3-closure
 # The FTS5 test modules (matchinfo, fts5tokenize).
 gcc -c -O1 -DSQLITE_CORE -DSQLITE_TEST -DSQLITE_ENABLE_FTS5 -I"$1" -I"$2/fts5" "$2/fts5/fts5_test_mi.c" -o "$3-f5mi.o" || exit 1
 gcc -c -O1 -DSQLITE_CORE -DSQLITE_TEST -DSQLITE_ENABLE_FTS5 -I"$1" -I"$2/fts5" "$2/fts5/fts5_test_tok.c" -o "$3-f5tok.o" || exit 1
-gcc -O1 -DSQLITE_CORE -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_GEOPOLY \
+# The library with the simulated I/O errors of SQLITE_TEST (ioerr_patch.py).
+python3 "$here/ioerr_patch.py" "$1/sqlite3.c" "$3-sqlite3.c" || exit 1
+gcc -O1 -DSQLITE_CORE -DTCLTEST_IOERR -DSQLITE_DEFAULT_PAGE_SIZE=1024 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_GEOPOLY \
   -DSQLITE_ENABLE_DBSTAT_VTAB -DSQLITE_ENABLE_CARRAY -DSQLITE_FTS5_DEBUG \
-  -I"$1" -I"$2/fts5" "$here/server.c" "$1/sqlite3.c" \
+  -I"$1" -I"$2/fts5" "$here/server.c" "$3-sqlite3.c" \
   "$2/misc/decimal.c" "$2/misc/eval.c" "$2/misc/ieee754.c" "$2/misc/series.c" "$2/misc/wholenumber.c" \
   "$2/misc/prefixes.c" "$2/misc/qpvtab.c" "$2/misc/randomjson.c" "$2/misc/regexp.c" "$2/misc/remember.c" "$2/misc/stmtrand.c" "$2/misc/strdup.c" "$2/misc/nextchar.c" "$2/misc/spellfix.c" "$2/misc/fuzzer.c" "$2/misc/explain.c" "$2/misc/totype.c" "$2/misc/unionvtab.c" \
-  "$3-csv.o" "$3-closure.o" "$3-f5mi.o" "$3-f5tok.o" -lm -lpthread -ldl -o "$3" && rm -f "$3-csv.o" "$3-closure.o" "$3-f5mi.o" "$3-f5tok.o"
+  "$3-csv.o" "$3-closure.o" "$3-f5mi.o" "$3-f5tok.o" -lm -lpthread -ldl -o "$3" && rm -f "$3-sqlite3.c" "$3-csv.o" "$3-closure.o" "$3-f5mi.o" "$3-f5tok.o"

@@ -1292,7 +1292,8 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                 Ok(x) => vec![s("ok"), int(0), int(i64::from(x))],
                 Err(rc) => vec![s("ok"), int(i64::from(rc.0)), int(-1)],
             })
-            .unwrap_or_else(err_unknown)
+            // (No such connection: misuse, as server.c.)
+            .unwrap_or_else(|| vec![s("ok"), int(21), int(-1)])
         }
         b"clear_bindings" => {
             let h = num(&f, 1) as usize;
@@ -1407,6 +1408,48 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             let on = num(&f, 2) != 0;
             with_db(h, lent, |db| db.extended_result_codes(on));
             ok_rc(ErrorCode::OK)
+        }
+        b"pagerstats" => {
+            // pagerstats DB I: btree_pager_stats of the b-tree of database I.
+            let (h, i) = (num(&f, 1) as usize, num(&f, 2));
+            with_db(h, lent, |db| {
+                usize::try_from(i)
+                    .ok()
+                    .and_then(|i| db.dbs.get(i))
+                    .and_then(|d| d.bt.as_ref())
+                    .map(|bt| {
+                        let mut r = vec![s("ok")];
+                        r.extend(bt.pager().stats().iter().map(|&v| int(i64::from(v))));
+                        r
+                    })
+            })
+            .flatten()
+            .unwrap_or_else(|| vec![s("err"), int(1), s("no such b-tree")])
+        }
+        b"ioerr" => {
+            // ioerr get NAME | ioerr set NAME VALUE: the simulated I/O
+            // errors (os::simulate; test2.c links them to TCL variables).
+            use sqlite3::os::simulate as sim;
+            use std::sync::atomic::Ordering;
+            let v = match text(&f, 2).as_str() {
+                "pending" => Some(&sim::IO_ERROR_PENDING),
+                "hit" => Some(&sim::IO_ERROR_HIT),
+                "hardhit" => Some(&sim::IO_ERROR_HARDHIT),
+                "persist" => Some(&sim::IO_ERROR_PERSIST),
+                "benign" => Some(&sim::IO_ERROR_BENIGN),
+                "diskfull_pending" => Some(&sim::DISKFULL_PENDING),
+                "diskfull" => Some(&sim::DISKFULL),
+                _ => None,
+            };
+            match v {
+                Some(v) => {
+                    if text(&f, 1) == "set" {
+                        v.store(text(&f, 3).parse().unwrap_or(0), Ordering::Relaxed);
+                    }
+                    vec![s("ok"), int(i64::from(v.load(Ordering::Relaxed)))]
+                }
+                None => vec![s("err"), int(1), s("no such variable")],
+            }
         }
         b"prng" => {
             match &f.get(1).cloned().unwrap_or_default()[..] {
@@ -1572,6 +1615,10 @@ pub fn serve(io: Box<dyn Io>) {
     sqlite3::os::set_alt_localtime(Some(sqlite3::os::gmtime));
     sqlite3::os::set_prng_seed(1);
     sqlite3::random::randomness(&mut []);
+    // As testfixture (and server.c): -DSQLITE_DEFAULT_PAGE_SIZE=1024.
+    sqlite3::pager::set_default_page_size(1024);
+    // (A new process each time in C.)
+    sqlite3::os::simulate::reset();
     fts5::reset();
     IO.with(|x| *x.borrow_mut() = Some(io));
     let mut lent: Lent<'_> = None;

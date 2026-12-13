@@ -408,11 +408,13 @@ pub fn vdbe_commit(db: &mut Connection, err_msg: &mut Option<Vec<u8>>) -> Result
     }
     drop(file);
     vfs.delete(&super_name, true)?;
+    crate::os::simulate::disable();
     for d in &mut db.dbs {
         if let Some(bt) = d.bt.as_mut() {
             let _ = bt.commit_phase_two(true);
         }
     }
+    crate::os::simulate::enable();
     crate::sql::vtab::commit(db);
     Ok(())
 }

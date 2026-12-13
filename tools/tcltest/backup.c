@@ -2,15 +2,20 @@
 ** the "backup" and "restore" subcommands of tclsqlite's database command.
 ** Included by server.c; the port's are in crates/tcltest/src/lib.rs.
 */
-static sqlite3_backup *aBackup[1000];
+static sqlite3_backup **aBackup = 0;   /* by ID, from 1; grows as needed */
 static int nBackup = 1;
+static int nBackupAlloc = 0;
 
 /* "bk_init DEST DESTNAME SRC SRCNAME": "ok ID", or "err". */
 static void bkInit(Frame *f, Frame *o){
   sqlite3_backup *p = sqlite3_backup_init(getdb(f,1), f->z[2], getdb(f,3), f->z[4]);
-  if( p==0 || nBackup>=1000 ){
+  if( p==0 ){
     fr_str(o, "err");
     return;
+  }
+  if( nBackup>=nBackupAlloc ){
+    nBackupAlloc = nBackupAlloc ? nBackupAlloc*2 : 1024;
+    aBackup = realloc(aBackup, nBackupAlloc*sizeof(aBackup[0]));
   }
   aBackup[nBackup] = p;
   fr_str(o, "ok"); fr_int(o, nBackup++);

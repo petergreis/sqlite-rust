@@ -258,6 +258,9 @@ pub fn column(
     let mut fresh = false;
     'restart: loop {
         if c.cache_status != a.cache_ctr {
+            // (The header size of a b-tree row, read from the page as C
+            // does, past an empty payload too.)
+            let mut hdr_varint = None;
             if c.null_row {
                 match (c.kind, pseudo_row) {
                     (CurKind::Pseudo, Some(r)) if c.seek_result > 0 => {
@@ -277,14 +280,19 @@ pub fn column(
                 }
                 c.payload_size = bt.payload_size(cur);
                 c.row = Some(bt.payload_fetch(cur).to_vec());
+                hdr_varint = Some(bt.payload_header_varint(cur));
             }
             c.cache_status = a.cache_ctr;
             let row = c.row.as_ref().expect("just set");
-            let (hdr, n) = if row.first().copied().unwrap_or(0) < 0x80 {
-                (u32::from(row.first().copied().unwrap_or(0)), 1)
-            } else {
-                let (v, n) = crate::util::varint::get_varint32(row);
-                (v, n as u32)
+            let (hdr, n) = match hdr_varint {
+                Some(v) => v,
+                None if row.first().copied().unwrap_or(0) < 0x80 => {
+                    (u32::from(row.first().copied().unwrap_or(0)), 1)
+                }
+                None => {
+                    let (v, n) = crate::util::varint::get_varint32(row);
+                    (v, n as u32)
+                }
             };
             c.a_offset[0] = hdr;
             c.i_hdr_offset = n;

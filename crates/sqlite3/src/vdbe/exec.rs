@@ -3157,6 +3157,8 @@ impl Vdbe {
                             _ => break 'run Abort::Error(ErrorCode::LOCKED),
                         };
                         let r = self.op_vupdate(db, &vt, p3 as usize, p2 as usize, p5 as u8);
+                        // (A transaction its SQL ended reaches the table now.)
+                        crate::sql::vtab::run_deferred_finalisers(db);
                         match r {
                             Ok(rowid) => {
                                 if p1 != 0 {

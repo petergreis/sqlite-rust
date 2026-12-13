@@ -146,6 +146,26 @@ fn lock_level(l: u8) -> LockLevel {
 const MAX_SECTOR_SIZE: u32 = 0x10000;
 /// `SQLITE_DEFAULT_PAGE_SIZE`
 pub const DEFAULT_PAGE_SIZE: u32 = 4096;
+
+/// The default page size in use: [`DEFAULT_PAGE_SIZE`] unless changed by
+/// [`set_default_page_size`].
+static DEFAULT_PAGE_SIZE_NOW: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(DEFAULT_PAGE_SIZE);
+
+/// Change the page size of new databases, process-wide: what C fixes when
+/// it is compiled (`-DSQLITE_DEFAULT_PAGE_SIZE`; SQLite's test program is
+/// built with 1024).  `n` must be a power of two from 512 to 8192, or it is
+/// ignored.  Meant for tests: set it before any database is opened.
+pub fn set_default_page_size(n: u32) {
+    if n.is_power_of_two() && (512..=MAX_DEFAULT_PAGE_SIZE).contains(&n) {
+        DEFAULT_PAGE_SIZE_NOW.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The page size of new databases (see [`set_default_page_size`]).
+pub fn default_page_size() -> u32 {
+    DEFAULT_PAGE_SIZE_NOW.load(std::sync::atomic::Ordering::Relaxed)
+}
 /// `SQLITE_MAX_DEFAULT_PAGE_SIZE`
 pub const MAX_DEFAULT_PAGE_SIZE: u32 = 8192;
 /// `SQLITE_MAX_PAGE_SIZE`
@@ -346,6 +366,8 @@ pub struct Pager<E: Default + Send + 'static = ()> {
     wal_name: Vec<u8>,
     busy_handler: Option<BusyHandler>,
     stat: [u32; 4],
+    /// `nRead` (C keeps it in test builds): pages read from the database.
+    n_read: i32,
     reiniter: Option<Reiniter<E>>,
     tmp_space: Vec<u8>,
     pcache: PageCache<E>,
@@ -529,7 +551,7 @@ impl<E: Default + Send + 'static> Pager<E> {
         }
         if !self.no_sync {
             let f = SyncFlags(SyncFlags::DATAONLY.0 | self.sync_flags);
-            self.jfd().sync(f)?;
+            crate::os::os_sync(self.jfd(), f)?;
         }
         if limit > 0 {
             let sz = self.jfd().file_size()?;
@@ -793,7 +815,7 @@ impl<E: Default + Send + 'static> Pager<E> {
                     rc = self.jfd().truncate(0);
                     if rc.is_ok() && self.full_sync {
                         let f = SyncFlags(self.sync_flags);
-                        rc = self.jfd().sync(f);
+                        rc = crate::os::os_sync(self.jfd(), f);
                     }
                 }
                 self.journal_off = 0;
@@ -1182,6 +1204,7 @@ impl<E: Default + Send + 'static> Pager<E> {
                     .copy_from_slice(&self.pcache.page(id).data[24..40]);
             }
         }
+        self.n_read = self.n_read.wrapping_add(1);
         rc
     }
 
@@ -1647,6 +1670,7 @@ impl<E: Default + Send + 'static> Pager<E> {
             return Ok(());
         }
         self.closed = true;
+        crate::os::simulate::disable();
         crate::malloc::begin_benign_malloc();
         self.exclusive_mode = false;
         if let Some(wal) = self.wal.take() {
@@ -1672,6 +1696,7 @@ impl<E: Default + Send + 'static> Pager<E> {
             self.unlock_and_rollback();
         }
         crate::malloc::end_benign_malloc();
+        crate::os::simulate::enable();
         self.jfd = None;
         self.fd = None;
         Ok(())
@@ -1708,7 +1733,7 @@ impl<E: Default + Send + 'static> Pager<E> {
                     }
                     if self.full_sync && !i_dc.contains(IoCap::SEQUENTIAL) {
                         let f = SyncFlags(self.sync_flags);
-                        self.jfd().sync(f)?;
+                        crate::os::os_sync(self.jfd(), f)?;
                     }
                     let jh = self.journal_hdr;
                     self.jfd().write(&header, jh)?;
@@ -1720,7 +1745,7 @@ impl<E: Default + Send + 'static> Pager<E> {
                         0
                     };
                     let f = SyncFlags(self.sync_flags | extra);
-                    self.jfd().sync(f)?;
+                    crate::os::os_sync(self.jfd(), f)?;
                 }
                 self.journal_hdr = self.journal_off;
                 if new_hdr && !i_dc.contains(IoCap::SAFE_APPEND) {
@@ -1761,7 +1786,9 @@ impl<E: Default + Send + 'static> Pager<E> {
                 }
                 let ps = self.page_size as usize;
                 let fd = self.fd.as_deref_mut().expect("open");
-                fd.write(&self.pcache.page(p).data[..ps], off)?;
+                // (After a failed write C still does the bookkeeping below,
+                // then stops.)
+                let rc = fd.write(&self.pcache.page(p).data[..ps], off);
                 if pgno == 1 {
                     self.db_file_vers
                         .copy_from_slice(&self.pcache.page(p).data[24..40]);
@@ -1774,6 +1801,7 @@ impl<E: Default + Send + 'static> Pager<E> {
                     let data = self.pcache.page(p).data[..ps].to_vec();
                     self.backup_update(pgno, &data);
                 }
+                rc?;
             }
         }
         Ok(())
@@ -1984,6 +2012,7 @@ impl<E: Default + Send + 'static> Pager<E> {
             wal_name,
             busy_handler: None,
             stat: [0; 4],
+            n_read: 0,
             reiniter: None,
             tmp_space: Vec::new(),
             pcache: PageCache::open(512, 8, true).map_err(|_| ErrorCode::NOMEM)?,
@@ -1995,7 +2024,7 @@ impl<E: Default + Send + 'static> Pager<E> {
         let mut temp_file = false;
         let mut read_only = false;
         let mut mem_jm = false;
-        let mut sz_page_dflt = DEFAULT_PAGE_SIZE;
+        let mut sz_page_dflt = default_page_size();
         let mut act_like_temp = filename.is_none();
         if let Some(_f) = filename {
             let immutable = p.filename.uri_boolean(b"immutable", false);
@@ -2631,7 +2660,7 @@ impl<E: Default + Send + 'static> Pager<E> {
         };
         if rc.is_ok() && !self.no_sync {
             let f = SyncFlags(self.sync_flags);
-            rc = self.fd().sync(f);
+            rc = crate::os::os_sync(self.fd(), f);
         }
         rc
     }
@@ -3017,6 +3046,29 @@ impl<E: Default + Send + 'static> Pager<E> {
     /// The pager state (`eState`), for tests.
     pub fn state(&self) -> u8 {
         self.e_state
+    }
+
+    /// `sqlite3PagerStats` (testing): references, pages cached, cache size,
+    /// database size (-1 in the OPEN state), state, error code, hits,
+    /// misses, 0, pages read and pages written.
+    pub fn stats(&self) -> [i32; 11] {
+        [
+            self.pcache.ref_count() as i32,
+            self.pcache.page_count() as i32,
+            self.pcache.cache_size() as i32,
+            if self.e_state == OPEN {
+                -1
+            } else {
+                self.db_size as i32
+            },
+            i32::from(self.e_state),
+            self.err_code.0,
+            (self.stat[PAGER_STAT_HIT] & 0x7fff_ffff) as i32,
+            (self.stat[PAGER_STAT_MISS] & 0x7fff_ffff) as i32,
+            0,
+            self.n_read,
+            (self.stat[PAGER_STAT_WRITE] & 0x7fff_ffff) as i32,
+        ]
     }
 
     /// `PAGER_SJ_PGNO`: the page holding the lock bytes, never used.

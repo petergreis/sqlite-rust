@@ -1958,6 +1958,25 @@ impl Btree {
         &sh.pager.data(id)[start..start + amt]
     }
 
+    /// The varint at the start of the payload (a record's header size), read
+    /// as C's `getVarint32(pC->aRow, ...)` does: from the page, even past
+    /// the local payload (a corrupt cell can have none).  Its value and size.
+    pub fn payload_header_varint(&mut self, c: CursorId) -> (u32, u32) {
+        let (sh, cur) = self.parts(c);
+        let id = cur.cur_page();
+        let d = sh.pager.data(id);
+        let start = cur.info.payload.min(d.len());
+        let mut b = [0u8; 9];
+        let k = (d.len() - start).min(9);
+        b[..k].copy_from_slice(&d[start..start + k]);
+        if b[0] < 0x80 {
+            (u32::from(b[0]), 1)
+        } else {
+            let (v, n) = crate::util::varint::get_varint32(&b);
+            (v, n as u32)
+        }
+    }
+
     /// `sqlite3VdbeMemFromBtreeZeroOffset`: the first `amt` bytes of the
     /// payload, straight from the page when they are all there (with no
     /// checks of the cell), else through `sqlite3BtreePayload`.

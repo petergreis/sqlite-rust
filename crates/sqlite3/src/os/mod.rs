@@ -31,6 +31,7 @@ use crate::error::{ErrorCode, Result};
 pub mod memdb;
 pub mod memjournal;
 pub(crate) mod shm_region;
+pub mod simulate;
 #[cfg(unix)]
 pub mod unix;
 
@@ -712,6 +713,14 @@ pub fn os_randomness(vfs: &dyn Vfs, buf: &mut [u8]) {
     } else {
         vfs.randomness(buf);
     }
+}
+
+/// `sqlite3OsSync`: no call at all when `flags` is 0 (`synchronous=OFF`).
+pub fn os_sync(file: &mut dyn VfsFile, flags: SyncFlags) -> Result<()> {
+    if flags.0 == 0 {
+        return Ok(());
+    }
+    file.sync(flags)
 }
 
 /// `sqlite3OsFileControlHint`: a file control whose failure is ignored.

@@ -8,7 +8,7 @@ ported from is in `../sqlite-src-3540100`.
 against it, is under way.**  The SQL engine, the b-tree, the pager and WAL,
 the Unix VFS, JSON, FTS5, R-Tree, Geopoly, `dbstat` and `carray()` are
 ported.  The files the port writes are byte-identical to C's, and it shares
-live databases with C SQLite processes.  About 699,000 test cases of
+live databases with C SQLite processes.  About 760,000 test cases of
 SQLite's own TCL suite (with its R-Tree and FTS5 tests) run through a C
 build and this port of the same test server, and every reply is compared.  For 21,500 statements taken from SQLite's
 tests, the port generates the same bytecode as C.

@@ -1706,7 +1706,7 @@ port (`tools/tcltest/README.md`):
   request and reply.  Both servers fix the time and seed the PRNG.
 * `crates/tcltest` is the server on the port, with the `tclsrv` binary
   (to run TCL tests on the port directly) and `tests/replay.rs`, which
-  replays every log (`crates/tcltest/logs`, cut to 1 MB each, 23 MB
+  replays every log (`crates/tcltest/logs`, cut to 1 MB each, 25 MB
   gzipped) and checks each reply against C's.  Logs listed in
   `known_differences.txt` must get at least as far as listed.
 
@@ -1809,20 +1809,77 @@ Running them found these differences in the port, now fixed:
   structure or tombstone too big to allocate is `SQLITE_NOMEM`; a sorter
   error keeps no message.
 
-That runs about 699,000 test cases (counted as each file counts them: its
+* Simulated I/O errors, as `SQLITE_TEST` builds have them (the
+  `SimulateIOError` points of `os_unix.c`, which the variables
+  `sqlite_io_error_pending`, `_hit`, `_hardhit`, `_persist`, `_benign`,
+  `sqlite_diskfull_pending` and `sqlite_diskfull` drive): the C server is
+  built from an amalgamation in which `tools/tcltest/ioerr_patch.py` turns
+  on only those (and `sqlite3PagerStats`), and the port has them in
+  `os::simulate`, behind the `simulate-io-errors` feature, which only the
+  test server turns on.  The harness links the TCL variables to the
+  server, so `do_ioerr_test` and the `ioerr` faults of `do_faultsim_test`
+  run (the out-of-memory faults are not compared: the port does not
+  allocate as C does).  Also `btree_from_db` and `btree_pager_stats`.
+* As testfixture (`main.mk`), new databases have 1024-byte pages
+  (`-DSQLITE_DEFAULT_PAGE_SIZE=1024` in C, `pager::set_default_page_size`
+  in the port): many tests count pages, and fewer of them fail on both
+  sides now.  testfixture's other build options are not reproduced yet:
+  `SQLITE_STRICT_SUBTYPE`, the `sqlite_stmt`, `sqlite_dbpage` and
+  `bytecode` tables, `percentile`, the checksum VFS and
+  `SQLITE_SERIES_CONSTRAINT_VERIFY` (the port has none of these yet), and
+  `SQLITE_NO_SYNC`.
+
+Running these found differences in the port, now fixed:
+
+* `sqlite3BtreeCopyFile` (VACUUM) did not roll back the destination
+  before clearing its cache (C does in `sqlite3_backup_finish`), so after a
+  VACUUM that failed the connection kept a page 1 of zeros and the
+  database looked like "not a database".
+* `pager_write_pagelist` after a failed page write: C still updates the
+  file version, the file size, the write counter and the backups, then
+  stops; the port stopped at once.
+* `sqlite3OsSync` makes no call when its flags are 0 (`synchronous=OFF`);
+  the port synced the WAL header anyway (`os::os_sync` now).
+* A commit through a super-journal ends each file's transaction with the
+  simulated I/O errors turned off, as C does.
+* A virtual table's `xRollback` was lost when the transaction ended inside
+  one of its own methods (a statement of its `xUpdate` failing with an I/O
+  error rolls everything back).  C calls it re-entrantly; the port calls
+  it as soon as the method returns (`Connection::v_trans_deferred`).
+* The record comparisons of a b-tree search read a corrupt record's
+  header past its end, from the page, as C does (the integer case did
+  already; now the string and general ones do too), and so does
+  `OP_Column` for the header size of a row with an empty payload:
+  `corruptC` found a search that ended elsewhere and a row C finds
+  corrupt, so corruptions C reports went unnoticed.
+* Harness: the C server's table of backups grows (it stopped at 1000),
+  `sqlite3_db_config` of a closed connection is `SQLITE_MISUSE` (it
+  crashed C), and the counters of the simulated errors start at zero for
+  each log of the replay test (C has a new process for each).
+
+That runs about 760,000 test cases (counted as each file counts them: its
 final "errors out of N tests" line, or the tests it ran before it
-stopped; the 821,000 given before were counted another way), 59,000 of
-them FTS5's; 1,257 of the 1,373 files run to their end, and the rest stop
-at a testfixture command the harness does not have: a long tail of single
-test commands (`register_tclvar_module`, `btree_from_db`,
-`test_sqlite3_log`, the memory and fault-injection commands, ...), the
-extensions that need what the port lacks (`zipfile` needs zlib, `amatch`
-FTS3) or are not ported yet (`fileio`), and tests that run another
-program.  Of the FTS5 files, `fts5fault1`, `fts5faultE` and `fts5faultF`
-stop at the I/O fault injection, `fts5unicode3` needs the scripts of
-`ext/fts3/unicode` (not in the recording's copy of `ext/`), and
-`fts5bigtok2` needs more memory than the recording machine has.  All logs but four replay to
-their end:
+stopped; the 821,000 given two versions ago were counted another way),
+60,000 of them FTS5's; 1,281 of the 1,373 files run to their end, and the
+rest stop at a testfixture command the harness does not have: a long tail
+of single test commands (`register_tclvar_module`, `test_sqlite3_log`,
+the memory commands, ...), the extensions that need what the port lacks
+(`zipfile` needs zlib, `amatch` FTS3) or are not ported yet (`fileio`),
+and tests that run another program.  Of the FTS5 files only `fts5bigtok2`
+does not finish (it needs more memory than the recording machine has;
+`fts5unicode3` reads `ext/fts3/unicode`, which the recording's copy of
+`ext/` must have).
+
+Besides the cut logs of the suite, the whole log of each of the 116 files
+that inject I/O errors was replayed: 111 match to their end.  The others
+stop where the shared cache (`pagerfault-36`, left out on purpose), the
+order of a live backup's writes (`backup_ioerr`, see "Deliberate
+differences") or memory-mapped I/O (`mmap1`, `mmapfault`) comes in, and
+`corruptC` matches 1,161,747 of its 1,575,020 frames: there, after a
+rollback on a corrupt file, C's integrity check starts its report at
+another row than the port's (and than C's own on a new connection).  Still
+open.
+All logs of the suite but six replay to their end:
 
 * `dbstatus` and `lookaside`: the port has no lookaside allocator and does
   not measure memory per connection, so `sqlite3_db_status` gives zero
@@ -1830,8 +1887,10 @@ their end:
 * `walvfs`: a VFS script runs SQL on the connection whose call it is in,
   and the port's connection is borrowed for the whole call (a `&mut`), so
   it cannot be entered again from inside it.
-* `mmap3`: memory-mapped I/O is not ported, so `PRAGMA mmap_size` changes
-  the limit even while a statement holds mapped pages, which C refuses.
+* `mmap1`, `mmap3` and `mmapfault`: memory-mapped I/O is not ported, so
+  `PRAGMA mmap_size` changes the limit even while a statement holds mapped
+  pages (which C refuses), the cache statistics differ, and a small cache
+  spills at another write.
 
 They are listed in `known_differences.txt`.  The C library is the
 reference, not the tests' expected results: where the harness differs
@@ -2022,6 +2081,15 @@ the reason, at the top of the generated file.
   `SCHEMA_USED`, `STMT_USED`).
 * **The fault injector is per thread** (C's is global), so tests that
   inject allocation failures can run in parallel.
+* **A live backup's destination gets the source's changes at its next
+  step**, not as the source writes them (`sqlite3BackupUpdate` writes into
+  the destination from inside the source's pager, which would need one
+  connection to reach into another's b-tree).  The pages end up the same;
+  only the order of file operations differs, which shows when simulated
+  I/O errors are counted (`backup_ioerr`).
+* **`xCommit`/`xRollback` of a virtual table whose method is running**
+  (its SQL ended the transaction) is called when the method returns, not
+  from inside it.
 * **Application-supplied allocators and mutexes** (`SQLITE_CONFIG_MALLOC`,
   `SQLITE_CONFIG_MUTEX`, `SQLITE_CONFIG_PCACHE2`'s allocator hooks): the
   mutex layer will accept a trait object when `sqlite3_config` is ported

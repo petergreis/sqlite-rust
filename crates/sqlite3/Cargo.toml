@@ -11,6 +11,10 @@ description.workspace = true
 name = "sqlite3"
 path = "src/lib.rs"
 
+[features]
+# Simulated I/O errors for the TCL tests (os::simulate).
+simulate-io-errors = []
+
 [lints]
 workspace = true
 

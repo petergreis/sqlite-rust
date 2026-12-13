@@ -401,17 +401,32 @@ impl UnpackedRecord {
     /// The comparison `find_compare` chose (`xRecordCompare`): negative if
     /// the record `key` is smaller than this key, positive if larger.
     pub fn compare(&mut self, key: &[u8]) -> i32 {
-        match self.fast.clone() {
+        match self.fast {
             Fast::General => self.compare_with_skip(key, false),
             Fast::Int(v) => self.compare_int(key, v),
-            Fast::Str(s) => self.compare_string(key, &s),
+            Fast::Str(_) => {
+                let f = std::mem::replace(&mut self.fast, Fast::General);
+                let Fast::Str(s) = &f else {
+                    unreachable!("matched")
+                };
+                let r = self.compare_string(key, s);
+                self.fast = f;
+                r
+            }
         }
     }
 
     /// `sqlite3VdbeRecordCompareWithSkip`.  With `skip` the first field
     /// is taken as equal.
     pub fn compare_with_skip(&mut self, a: &[u8], skip: bool) -> i32 {
-        let n_key1 = a.len() as u32;
+        self.compare_with_skip_n(a, a.len(), skip)
+    }
+
+    /// [`compare_with_skip`](Self::compare_with_skip) of the record
+    /// `a[..n_key1]`, where, as in C, header bytes are read from `a` even
+    /// past `n_key1` (a corrupt record's header can claim more).
+    fn compare_with_skip_n(&mut self, a: &[u8], n_key1: usize, skip: bool) -> i32 {
+        let n_key1 = n_key1 as u32;
         let mut i: usize;
         let mut idx1: u32;
         let sz_hdr1: u32;
@@ -580,7 +595,6 @@ impl UnpackedRecord {
     /// `vdbeRecordCompareInt` on the record `buf[..n]` (see
     /// [`compare_in`](crate::btree::UnpackedKey::compare_in)).
     fn compare_int_in(&mut self, buf: &[u8], n: usize, v: i64) -> i32 {
-        let a = &buf[..n];
         let base = (rd(buf, 0) & 0x3f) as usize;
         let t = rd(buf, 1);
         let lhs: i64 = if (1..=6).contains(&t) {
@@ -589,14 +603,14 @@ impl UnpackedRecord {
         } else if t == 8 || t == 9 {
             i64::from(t) - 8
         } else {
-            return self.compare_with_skip(a, false);
+            return self.compare_with_skip_n(buf, n, false);
         };
         if v > lhs {
             i32::from(self.r1)
         } else if v < lhs {
             i32::from(self.r2)
         } else if self.n_field > 1 {
-            self.compare_with_skip(a, true)
+            self.compare_with_skip_n(buf, n, true)
         } else {
             self.eq_seen = true;
             i32::from(self.default_rc)
@@ -605,6 +619,12 @@ impl UnpackedRecord {
 
     /// `vdbeRecordCompareString`
     fn compare_string(&mut self, a: &[u8], s: &[u8]) -> i32 {
+        self.compare_string_in(a, a.len(), s)
+    }
+
+    /// `vdbeRecordCompareString` on the record `a[..n]` (bytes read past
+    /// `n` as C does, see [`compare_with_skip_n`](Self::compare_with_skip_n)).
+    fn compare_string_in(&mut self, a: &[u8], n: usize, s: &[u8]) -> i32 {
         let mut t: i32 = i32::from(rd(a, 1) as i8);
         loop {
             if t < 12 {
@@ -623,7 +643,7 @@ impl UnpackedRecord {
         }
         let sz_hdr = rd(a, 0) as usize;
         let n_str = ((t - 12) / 2) as usize;
-        if sz_hdr + n_str > a.len() {
+        if sz_hdr + n_str > n {
             self.err_code = ErrorCode::CORRUPT;
             return 0;
         }
@@ -635,7 +655,7 @@ impl UnpackedRecord {
                 let res = n_str as i64 - s.len() as i64;
                 if res == 0 {
                     if self.n_field > 1 {
-                        self.compare_with_skip(a, true)
+                        self.compare_with_skip_n(a, n, true)
                     } else {
                         self.eq_seen = true;
                         i32::from(self.default_rc)
@@ -708,7 +728,17 @@ impl crate::btree::UnpackedKey for UnpackedRecord {
             // vdbeRecordCompareInt reads the integer where the header size
             // byte (masked to 6 bits) says, even past a corrupt record.
             Fast::Int(v) => self.compare_int_in(buf, n, v),
-            _ => UnpackedRecord::compare(self, &buf[..n]),
+            Fast::Str(_) => {
+                // (The string is taken out while it is compared: no copy.)
+                let f = std::mem::replace(&mut self.fast, Fast::General);
+                let Fast::Str(s) = &f else {
+                    unreachable!("matched")
+                };
+                let r = self.compare_string_in(buf, n, s);
+                self.fast = f;
+                r
+            }
+            Fast::General => self.compare_with_skip_n(buf, n, false),
         }
     }
     fn err_code(&self) -> ErrorCode {

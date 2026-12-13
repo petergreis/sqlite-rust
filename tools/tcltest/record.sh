@@ -8,7 +8,7 @@ server=$1; testdir=$2; logdir=$3; out=$4
 mkdir -p "$logdir" "$out"
 # Left out: bigsort (writes a 3 GB database).  EXTDIR, if set, is the
 # source tree's ext/: its R-Tree and FTS5 tests run too, with TESTDIR's
-# tester.tcl.
+# tester.tcl (fts5unicode3 also reads ext/fts3/unicode).
 export TCLTEST_TESTDIR="$testdir"
 { ls "$testdir"/*.test | grep -v '/bigsort.test$'
   [ -n "$EXTDIR" ] && ls "$EXTDIR"/rtree/*.test "$EXTDIR"/fts5/test/*.test

@@ -262,6 +262,10 @@ impl Btree {
     pub fn copy_file(&mut self, from: &mut Btree) -> Result<()> {
         let mut st = BackupState::default();
         let rc = backup_step(from, self, &mut st, 0x7FFF_FFFF, false);
+        // sqlite3_backup_finish: a transaction still open on the
+        // destination is rolled back (before the cache is cleared, which
+        // drops the page 1 the rollback fetched again).
+        let _ = self.rollback(ErrorCode::OK, false);
         match rc {
             Ok(_) => {
                 self.sh.bts_flags &= !super::bts::PAGESIZE_FIXED;

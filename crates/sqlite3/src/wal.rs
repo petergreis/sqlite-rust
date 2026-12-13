@@ -1332,7 +1332,7 @@ impl Wal {
             self.wal_fd.write(&content[..first], offset)?;
             offset += first as i64;
             content = &content[first..];
-            self.wal_fd.sync(SyncFlags(sync_flags & 0x03))?;
+            crate::os::os_sync(&mut *self.wal_fd, SyncFlags(sync_flags & 0x03))?;
             if content.is_empty() {
                 return Ok(());
             }
@@ -1432,7 +1432,7 @@ impl Wal {
             self.truncate_on_commit = true;
             self.wal_fd.write(&wal_hdr, 0)?;
             if self.sync_header {
-                self.wal_fd.sync(SyncFlags((sync_flags >> 2) & 0x03))?;
+                crate::os::os_sync(&mut *self.wal_fd, SyncFlags((sync_flags >> 2) & 0x03))?;
             }
         }
         if self.sz_page != sz_page {
@@ -1497,7 +1497,7 @@ impl Wal {
                 }
             }
             if do_sync {
-                self.wal_fd.sync(SyncFlags(sync_flags & 0x03))?;
+                crate::os::os_sync(&mut *self.wal_fd, SyncFlags(sync_flags & 0x03))?;
             }
         }
 
@@ -1702,7 +1702,7 @@ impl Wal {
                     let live = self.live_hdr();
                     if live.a_salt == self.hdr.a_salt {
                         self.ckpt_store(CKPT_NBACKFILL_ATTEMPTED, mx_safe_frame);
-                        rc = self.wal_fd.sync(ckpt_sync);
+                        rc = crate::os::os_sync(&mut *self.wal_fd, ckpt_sync);
                         if rc.is_ok() {
                             let n_req = i64::from(mx_page) * i64::from(sz_page);
                             let _ = db.file_control(&mut FileControl::Other {
@@ -1755,7 +1755,7 @@ impl Wal {
                                 let sz_db = i64::from(self.hdr.n_page) * i64::from(sz_page);
                                 rc = db.truncate(sz_db);
                                 if rc.is_ok() {
-                                    rc = db.sync(ckpt_sync);
+                                    rc = crate::os::os_sync(&mut *db, ckpt_sync);
                                 }
                             }
                             if rc.is_ok() {
