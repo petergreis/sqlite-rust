@@ -3,27 +3,25 @@
 An idiomatic Rust port of SQLite 3.54.1, in progress.  The C source it is
 ported from is in `../sqlite-src-3540100`.
 
-**Status: phases 1 to 4 of 8 complete; Phase 5 (VDBE) under way.**  Ported and checked against the C code
-so far: number parsing and formatting, varints, UTF-8/16, SQLite's
-`printf`, the symbol hash table, the bitvec, the rowset, status counters,
-memory accounting and heap limits, mutexes, worker threads, the PRNG, the
-SQL tokenizer and keyword table, `sqlite3_complete`, and the OS layer: the
-VFS interface and the Unix VFS (file locking compatible with C SQLite
-processes, the WAL-index shared memory, journals in memory or on disk),
-the page cache, the pager (rollback journals, crash recovery,
-savepoints) and the write-ahead log.  The Rust pager produces
-byte-identical database, journal and WAL files to C's and shares live
-databases with C SQLite processes.  The b-tree reads and writes database files exactly as C does: after
-every operation of 300 random scripts the pages, and after every commit
-the files, are byte-identical to C's, and C SQLite's `PRAGMA
-integrity_check` passes on SQL databases the Rust b-tree builds.  Its
-own integrity check gives C's messages word for word, on 2,800 damaged
-files.  There is no SQL engine yet.
+**Status: the library is complete for Unix (phases 1 to 8 of
+[PORTING.md](PORTING.md)); Phase 9, running SQLite's TCL test suite
+against it, is under way.**  The SQL engine, the b-tree, the pager and WAL,
+the Unix VFS, JSON, FTS5, R-Tree, Geopoly, `dbstat` and `carray()` are
+ported.  The files the port writes are byte-identical to C's, and it shares
+live databases with C SQLite processes.  About 813,000 test cases of
+SQLite's own TCL suite run through a C build and this port of the same test
+server, and every reply is compared.  For 21,500 statements taken from SQLite's
+tests, the port generates the same bytecode as C.
 
-The comparison with C turned up a bug in SQLite 3.54.1's `printf.c`; it is
-fixed here, and `upstream/` has a report and patch for the SQLite
-developers.  See
-[PORTING.md](PORTING.md) for the full plan and per-file status.
+New users: start with **[GETTING_STARTED.md](GETTING_STARTED.md)**
+(installing, and the main calls), then
+[docs/API.md](docs/API.md) (each C function and its Rust counterpart) and
+the reference (`cargo doc --no-deps -p sqlite3 --open`).
+
+Comparing with C turned up bugs in SQLite 3.54.1; they are fixed here, and
+`upstream/` has a report and patch for the SQLite developers.  See
+[PORTING.md](PORTING.md) for the plan, the status of each C file, and the
+deliberate differences from C.
 
 ## Layout
 
@@ -31,6 +29,7 @@ developers.  See
 Cargo.toml                  workspace
 crates/os-sys/              the only unsafe code: fcntl locks, mmap, fsync
 crates/sqlite3/             the library (no unsafe)
+  examples/quickstart.rs    a tour of the API (GETTING_STARTED.md)
   src/util/                 util.c: numbers, varints, strings, LogEst
   src/printf.rs             printf.c
   src/hash.rs, rowset.rs, status.rs
@@ -44,22 +43,33 @@ crates/sqlite3/             the library (no unsafe)
   src/pcache.rs             pcache.c + pcache1.c
   src/pager.rs              pager.c
   src/wal.rs                wal.c
+  src/btree/                btree.c, backup.c's page copying
+  src/vdbe/                 vdbe*.c, vdbesort.c, vdbeblob.c, the VDBE and sqlite3_stmt
+  src/sql/                  the SQL front end and built-in functions: parse.y, build.c,
+                            select.c, where*.c, expr.c, func.c, date.c, json.c, window.c, ...
+  src/ext/                  FTS5, R-Tree and Geopoly
+  src/connection.rs, open.rs, dbconfig.rs, hooks.rs   main.c and friends
+  src/vtab.rs               the virtual-table traits
   tests/golden_*.rs         compare with output from the C functions
   tests/tcl_*.rs            ports of test/*.test
   tests/os_unix.rs          Unix VFS, incl. locking against C SQLite
   tests/pager_interop.rs    pager/WAL sharing real databases with C SQLite
   tests/data/               golden data (generated)
+crates/tcltest/             the TCL suite's test server on the port, and its replay test
+tools/tcltest/              the TCL harness and the C test server (tools/tcltest/README.md)
 tools/golden/               harnesses that produce tests/data from the C code
 tools/codegen/              generates parse/token.rs, parse/keywords.rs, error.rs, vdbe/opcodes.rs
 tools/tcl2rust/             converts TCL test files into Rust test tables
 upstream/                   report and patch for the SQLite bug found
+GETTING_STARTED.md          installing and using the library
+docs/API.md                 the C API and its Rust counterparts
 PORTING.md                  roadmap and status
 ```
 
 ## Building and testing
 
 ```
-cargo test            # all tests (a few seconds)
+cargo test --release  # all tests (about 10 minutes, most of it the TCL suite)
 cargo clippy --all-targets
 cargo doc --open
 ```

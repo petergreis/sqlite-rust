@@ -201,7 +201,8 @@ integrity check, and the rest.
 | `btree.c`: integrity check, incremental blob I/O, row transfer, the rest | `btree/check.rs`, `btree/write.rs`, `btree/mod.rs` | ✅ | `sqlite3BtreeIntegrityCheck` (messages word for word), `PutData` and incremental-blob cursors (with their invalidation), `TransferRow` and `BTREE_PREFORMAT` inserts, `SQLITE_DIRECT_OVERFLOW_READ`, `SetVersion`, `NewDb`, `SecureDelete`, `Checkpoint`, `MaxPageCount`, `ClearCache` and the small accessors. |
 | `btree.c`: shared cache (`LockTable`, `SchemaLocked`, `Sharable`) | | ➖ | Not ported (proposed; see open decision 5): each connection has its own b-tree.  The connection layer (Phase 7) answers these as a C build without shared cache does. |
 | `btmutex.c` | | ➖ | Only needed for shared cache. |
-| `dbpage.c`, `dbstat.c` | | ⬜ | Virtual tables; need Phase 5. |
+| `dbpage.c` | | ⬜ | Virtual table. |
+| `dbstat.c` | 906 | `sql/dbstat.rs` | ✅ | The `dbstat` virtual table (Phase 9); registered with `sql::dbstat::register`. |
 
 How the structures map:
 
