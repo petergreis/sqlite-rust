@@ -14,14 +14,20 @@
 
 lassign $argv ::H(server) ::H(log) ::H(testfile)
 set argv {}
+set ::H(dir) [file dirname [file normalize [info script]]]
 
 # ---------------------------------------------------------------------------
 # The connection to the server
 # ---------------------------------------------------------------------------
 
 namespace eval ::srv {
-  variable chan [open [list | $::H(server) $::H(log)] r+]
-  fconfigure $chan -translation binary -buffering full
+  if {[info exists ::H(child)]} {
+    # A child "testfixture" (see ::harness_child_open) shares the pipe.
+    variable chan $::H(srvchan)
+  } else {
+    variable chan [open [list | $::H(server) $::H(log)] r+]
+    fconfigure $chan -translation binary -buffering full
+  }
 
   # Text to the UTF-8 bytes the server works with, and back.
   proc u8 {s} { encoding convertto utf-8 $s }
@@ -684,7 +690,7 @@ proc ::db::cmd {name sub args} {
 foreach {k v} [list {*}{
 8_3_names 0 allow_rowid_in_view 0 altertable 1 analyze 1 api_armor 0
 atomicwrite 0 attach 1 auth 1 autoinc 1 autoindex 1 autoreset 1 autovacuum 1
-between_opt 1 bloblit 1 builtin_test 1 carray 0 casesensitivelike 0 cast 1
+between_opt 1 bloblit 1 builtin_test 1 carray 1 casesensitivelike 0 cast 1
 check 1 columnmetadata 0 compileoption_diags 1 complete 1 compound 1
 configslower 1.0 conflict 1 crashtest 0 cte 1 curdir 1 cursorhints 0
 datetime 1 debug 0 decltype 1 default_autovacuum 0 default_ckptfullfsync 0
@@ -751,9 +757,12 @@ set ::argv0 [file normalize $::H(testfile)]
 # Plain tclsh has no testfixture-specific `puts` behaviour to keep.
 source [file join [file dirname [info script]] testapi.tcl]
 # tester.tcl's start-up (skipped, as ::cmdlinearg is set): the test
-# functions go in every connection.
-autoinstall_test_functions
-source $::testdir/tester.tcl
+# functions go in every connection.  (A child testfixture, see
+# ::harness_child_open, has the commands only.)
+if {![info exists ::H(child)]} {
+  autoinstall_test_functions
+  source $::testdir/tester.tcl
+}
 
 # Fault injection needs a testfixture; those tests are left out.
 proc do_faultsim_test {args} {}
@@ -770,11 +779,13 @@ proc sqlite3_extended_result_codes {db onoff} {
 
 # The name of each test goes to the server, so a difference found by the
 # replay can be placed.
-rename do_test ::harness_do_test
-proc do_test {name args} {
-  fix_testname name
-  ::srv::call note [::srv::u8 $name]
-  uplevel 1 [list ::harness_do_test $name {*}$args]
+if {![info exists ::H(child)]} {
+  rename do_test ::harness_do_test
+  proc do_test {name args} {
+    fix_testname name
+    ::srv::call note [::srv::u8 $name]
+    uplevel 1 [list ::harness_do_test $name {*}$args]
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -856,9 +867,19 @@ proc ::exec {args} {
   }
   return [uplevel 1 [list ::harness_exec {*}$args]]
 }
+# [cd]: the server follows, so relative paths stay the same for it.
+rename ::cd ::harness_cd
+proc ::cd {args} {
+  uplevel 1 [list ::harness_cd {*}$args]
+  ::srv::call fchdir [::srv::u8 [pwd]]
+  return {}
+}
 rename ::open ::harness_open
 rename ::close ::harness_close
 proc ::open {name {access r} args} {
+  if {[string index $name 0] eq "|" && [string match "*tf_main.tcl*" $name]} {
+    return [::harness_child_open]
+  }
   set ch [uplevel 1 [list ::harness_open $name $access {*}$args]]
   if {[string index $name 0] ne "|"
    && ([regexp {[wa+]} $access] || [regexp {WRONLY|RDWR|CREAT|APPEND|TRUNC} $access])} {
@@ -939,5 +960,78 @@ proc hexio_get_int {args} {
 proc hexio_render_int16 {v} { binary scan [binary format S $v] H* h; string toupper $h }
 proc hexio_render_int32 {v} { binary scan [binary format I $v] H* h; string toupper $h }
 
+# ---------------------------------------------------------------------------
+# Child testfixture processes (lock_common.tcl's launch_testfixture: a pipe
+# to "testfixture tf_main.tcl", which runs each script sent to it and
+# answers "[list RC RESULT]" and "OVER").  A child is an interpreter here,
+# with this harness and the same server, behind a reflected channel; its
+# connections are the server's like the parent's, and a script runs as soon
+# as its "OVER" is written.  Closing the channel closes its connections, as
+# the child's exit would release their locks.
+# ---------------------------------------------------------------------------
+proc ::harness_child_open {} {
+  set i [interp create]
+  interp share {} $::srv::chan $i
+  $i eval [list set ::argv [list $::H(server) $::H(log) $::H(testfile)]]
+  $i eval [list set ::H(child) 1]
+  $i eval [list set ::H(srvchan) $::srv::chan]
+  $i eval [list source [file join $::H(dir) harness.tcl]]
+  set c [chan create {read write} [list ::harness_child_chan $i]]
+  set ::H(childin,$c) ""
+  set ::H(childscript,$c) ""
+  set ::H(childout,$c) ""
+  set ::H(childwatch,$c) {}
+  return $c
+}
+proc ::harness_child_post {c} {
+  if {"read" in $::H(childwatch,$c) && $::H(childout,$c) ne ""} {
+    after 0 [list catch [list chan postevent $c read]]
+  }
+}
+proc ::harness_child_chan {i op c args} {
+  switch -- $op {
+    initialize { return {initialize finalize watch read write} }
+    finalize {
+      $i eval {
+        foreach k [array names ::db::DB *,h] {
+          catch {[lindex [split $k ,] 0] close}
+        }
+      }
+      interp delete $i
+      foreach k {childin childscript childout childwatch} { unset ::H($k,$c) }
+      return {}
+    }
+    watch {
+      set ::H(childwatch,$c) [lindex $args 0]
+      ::harness_child_post $c
+      return {}
+    }
+    write {
+      set data [lindex $args 0]
+      append ::H(childin,$c) [encoding convertfrom utf-8 $data]
+      while {[set n [string first "\n" $::H(childin,$c)]] >= 0} {
+        set line [string range $::H(childin,$c) 0 [expr {$n-1}]]
+        set ::H(childin,$c) [string range $::H(childin,$c) [expr {$n+1}] end]
+        if {$line eq "OVER"} {
+          set rc [catch {$i eval $::H(childscript,$c)} res]
+          set ::H(childscript,$c) ""
+          append ::H(childout,$c) [encoding convertto utf-8 "[list $rc $res]\nOVER\n"]
+        } else {
+          append ::H(childscript,$c) "$line\n"
+        }
+      }
+      ::harness_child_post $c
+      return [string length $data]
+    }
+    read {
+      set n [lindex $args 0]
+      if {$::H(childout,$c) eq ""} { error EAGAIN }
+      set r [string range $::H(childout,$c) 0 [expr {$n-1}]]
+      set ::H(childout,$c) [string range $::H(childout,$c) $n end]
+      return $r
+    }
+  }
+}
+
 # The test file itself.
-source $::H(testfile)
+if {![info exists ::H(child)]} { source $::H(testfile) }

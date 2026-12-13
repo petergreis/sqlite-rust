@@ -635,6 +635,21 @@ pub fn drop_table(p: &mut Parse, name: &SrcList, is_view: bool, no_err: bool) {
         }
         return;
     };
+    // An eponymous virtual table found for a database that does not have
+    // the name (C's pEpoTab), not main's table of the same name.
+    let epo = i_db == 0
+        && match &name.a[0].u4 {
+            SrcU4::Database(d) => find_db_name(p.db, d) != Some(0),
+            _ => false,
+        }
+        && p.db.epo_tabs.find(&tname).is_some();
+    if epo {
+        let tab = p.db.epo_tabs.find(&tname).expect("the table").clone();
+        if table_may_not_be_dropped(p.db, &tab) {
+            p.error_msg(format!("table {} may not be dropped", bstr(&tab.name)));
+        }
+        return;
+    }
     let tab = p.db.located_table(i_db, &tname).expect("the table").clone();
     if tab.is_virtual() {
         let tref = TabRef::Schema {
@@ -2749,6 +2764,9 @@ pub fn locate_table(
                 }
                 if m.is_none() && strnicmp(Some(name), Some(b"json"), 4) == 0 {
                     m = super::json::vtab_register(p.db, name);
+                }
+                if m.is_none() && str_icmp(name, b"carray") == 0 {
+                    m = super::carray::register(p.db);
                 }
                 if let Some(m) = m {
                     if super::vtab::eponymous_table_init(p, &m) {

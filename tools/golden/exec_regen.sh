@@ -4,6 +4,9 @@
 # exec_extra.sql, with the amalgamation in /home/claude/amal.
 G=/home/claude/sqlite-src-rust/tools/golden
 # (Built with the extensions the port has built in, for PRAGMA compile_options.)
+# (PRAGMA compile_options also lists ENABLE_CARRAY and ENABLE_DBSTAT_VTAB,
+# which the port has; exec.txt has those two rows added by hand, as this
+# build leaves the modules out of the other results.)
 cd /tmp/eg && gcc -O2 -w -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_GEOPOLY -I/home/claude/amal $G/exec_golden.c -o eg -lm -lpthread || exit 1
 python3 $G/code_extra.py $G/code_extra.sql > x1.txt
 python3 $G/code_extra.py $G/exec_extra.sql > x2.txt

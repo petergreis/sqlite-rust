@@ -162,6 +162,15 @@ pub trait Module: Send + Sync {
         let _ = suffix;
         None
     }
+
+    /// Whether the module's tables have `xUpdate`, if the module knows
+    /// before a table exists (C's `pModule->xUpdate!=0`, which
+    /// [`Connection::declare_vtab`] checks: a writable WITHOUT ROWID
+    /// table needs a one-column PRIMARY KEY).  `None`: the table's
+    /// [`VTab::writable`] is checked once it is made.
+    fn has_update(&self) -> Option<bool> {
+        None
+    }
 }
 
 /// A virtual table (`sqlite3_vtab` and the module methods that take one).
@@ -529,6 +538,8 @@ pub struct VtabCtx {
     pub b_all_schemas: bool,
     /// `pVTable->eVtabRisk`
     pub e_vtab_risk: u8,
+    /// [`Module::has_update`] of the module.
+    pub module_update: Option<bool>,
 }
 
 /// The values of the right-hand side of an `IN` operator, handed whole

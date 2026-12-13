@@ -25,9 +25,12 @@ plain `tclsh` instead, and the library is reached through a pipe:
   connection's hooks (`hooks.c`, `src/hooks.rs`), the MD5 checksums
   (`md5.c`, `src/md5.rs`), backups (`backup.c`), incremental blobs
   (`blob.c`; a `db incrblob` channel is a TCL reflected channel that
-  reads and writes through the server) and the extensions of `ext/misc`
-  that `load_static_extension` loads (compiled in from the SQLite sources
-  on the C side; ported in `src/ext`).  Other
+  reads and writes through the server), the "devsym" VFS (`devsym.c`,
+  `src/devsym.rs`) and the extensions of `ext/misc` that
+  `load_static_extension` loads (compiled in from the SQLite sources on
+  the C side; ported in `src/ext`).  A child testfixture that a test
+  launches (`launch_testfixture`, for `do_multiclient_test`) is another
+  interpreter of the harness on the same server.  Other
   testfixture commands for fault injection and the like are stubs, or
   missing; a test file stops at the first one it needs.
 * `server.c` is the server, built on the C library.  It logs every
@@ -59,7 +62,7 @@ a copy of this directory).
 3 GB database) in `/tmp/sqlite-tcltest/<name>` with `TZ=UTC`, then cuts
 each log to its first megabyte and gzips it into `crates/tcltest/logs`.
 `<name>.out` in the log directory is the test's own output (with C, about
-767,000 test cases run; 1,060 of the 1,225 files run to their end, the
+813,000 test cases run; 1,097 of the 1,225 files run to their end, the
 others stop at a testfixture command the harness does not have).
 `testapi.tcl` has the testfixture commands of the C API (`test1.c`); the
 shared cache, which the port leaves out, is never turned on.

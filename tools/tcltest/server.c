@@ -11,6 +11,8 @@
 #define _GNU_SOURCE
 #include "sqlite3.h"
 #include <stdio.h>
+#include <errno.h>
+#include <sys/uio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -162,22 +164,39 @@ static int rmEntry(const char *p, const struct stat *s, int t, struct FTW *w){
 #include "hooks.c"
 #include "test1func.c"
 #include "blob.c"
+#include "devsym.c"
 
 /* load_static_extension: the extensions of ext/misc compiled in (see
 ** build.sh), the ones the port has too (crates/tcltest/src/ext). */
+extern int sqlite3_csv_init(sqlite3*,char**,const sqlite3_api_routines*);
 extern int sqlite3_decimal_init(sqlite3*,char**,const sqlite3_api_routines*);
 extern int sqlite3_eval_init(sqlite3*,char**,const sqlite3_api_routines*);
 extern int sqlite3_ieee_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_prefixes_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_qpvtab_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_randomjson_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_regexp_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_remember_init(sqlite3*,char**,const sqlite3_api_routines*);
 extern int sqlite3_series_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_stmtrand_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_strdup_init(sqlite3*,char**,const sqlite3_api_routines*);
 extern int sqlite3_wholenumber_init(sqlite3*,char**,const sqlite3_api_routines*);
 static const struct {
   const char *zName;
   int (*xInit)(sqlite3*,char**,const sqlite3_api_routines*);
 } aStaticExt[] = {
+  { "csv", sqlite3_csv_init },
   { "decimal", sqlite3_decimal_init },
   { "eval", sqlite3_eval_init },
   { "ieee754", sqlite3_ieee_init },
+  { "prefixes", sqlite3_prefixes_init },
+  { "qpvtab", sqlite3_qpvtab_init },
+  { "randomjson", sqlite3_randomjson_init },
+  { "regexp", sqlite3_regexp_init },
+  { "remember", sqlite3_remember_init },
   { "series", sqlite3_series_init },
+  { "stmtrand", sqlite3_stmtrand_init },
+  { "strdup", sqlite3_strdup_init },
   { "wholenumber", sqlite3_wholenumber_init },
 };
 /* "loadext DB NAME": "ok RC MSG" (MSG "n" for none), or "err" if there
@@ -358,6 +377,41 @@ static int handle(Frame *f){
       rc = sqlite3_file_control(db, zDb, op, (void*)&x);
       fr_str(&o,"ok"); fr_int(&o,rc); fr_int(&o,x);
     }
+  }else if(!strcmp(c,"ckpt")){        /* ckpt DB MODE ZDB: sqlite3_wal_checkpoint_v2 */
+    int nLog = -555, nCkpt = -555;
+    int rc = sqlite3_wal_checkpoint_v2(getdb(f,1), f->len[3] ? f->z[3] : 0,
+                                       atoi(f->z[2]), &nLog, &nCkpt);
+    fr_str(&o,"ok"); fr_int(&o,rc); fr_int(&o,nLog); fr_int(&o,nCkpt);
+  }else if(!strcmp(c,"carrayptr")){   /* carrayptr STMT IDX INT...: bind_carray_intptr */
+    int n = f->n - 3, j; int *x = malloc((n+1)*sizeof(int));
+    for(j=0;j<n;j++) x[j] = atoi(f->z[3+j]);
+    reply_rc(sqlite3_bind_pointer(getst(f,1), atoi(f->z[2]), x, "carray", free)); return 1;
+  }else if(!strcmp(c,"carray")){      /* carray STMT IDX FLAGS TYPE V... */
+    /* sqlite3_carray_bind of the values, as TYPE (CARRAY_*); none: an
+    ** empty array.  Replies the result code and its sqlite3_errstr. */
+    sqlite3_stmt *p = getst(f,1); int idx = atoi(f->z[2]);
+    int fl = atoi(f->z[3]), ty = atoi(f->z[4]), n = f->n - 5, j, rc;
+    void *a = 0;
+    if( n<=0 ){
+      rc = sqlite3_carray_bind(p, idx, (void*)"", 0, fl, SQLITE_STATIC);
+    }else{
+      if( ty==0 ){ int *x = malloc(sizeof(int)*n); for(j=0;j<n;j++) x[j] = atoi(f->z[5+j]); a = x; }
+      else if( ty==1 ){ sqlite3_int64 *x = malloc(8*n); for(j=0;j<n;j++) x[j] = atoll(f->z[5+j]); a = x; }
+      else if( ty==2 ){ double *x = malloc(8*n); for(j=0;j<n;j++) memcpy(&x[j], f->z[5+j], 8); a = x; }
+      else if( ty==3 ){ char **x = malloc(sizeof(char*)*n);
+        for(j=0;j<n;j++) x[j] = f->z[5+j][0]=='n' ? 0 : f->z[5+j]+1;   /* 'n': NULL, 't': text */
+        a = x; }
+      else { struct iovec *x = malloc(sizeof(struct iovec)*n);
+        for(j=0;j<n;j++){ x[j].iov_base = f->z[5+j]; x[j].iov_len = f->len[5+j]; }
+        a = x; }
+      rc = sqlite3_carray_bind(p, idx, a, n, fl, SQLITE_TRANSIENT);
+      free(a);
+    }
+    fr_str(&o,"ok"); fr_int(&o,rc); fr_str(&o, sqlite3_errstr(rc));
+  }else if(!strcmp(c,"devsym")){      /* devsym DC SECTORSIZE */
+    devsymRegister(atoi(f->z[1]), atoi(f->z[2])); reply_rc(0); return 1;
+  }else if(!strcmp(c,"stmtstatus")){  /* stmtstatus STMT OP RESET */
+    fr_str(&o,"ok"); fr_int(&o, sqlite3_stmt_status(getst(f,1), atoi(f->z[2]), atoi(f->z[3])));
   }else if(!strcmp(c,"dbstatus")){    /* dbstatus DB OP RESET: sqlite3_db_status */
     int cur = 0, hi = 0;
     int rc = sqlite3_db_status(getdb(f,1), atoi(f->z[2]), &cur, &hi, atoi(f->z[3]));
@@ -449,8 +503,15 @@ static int handle(Frame *f){
     reply_rc(rename(f->z[1], f->z[2])!=0); return 1;
   }else if(!strcmp(c,"flink")){       /* flink LINK TARGET: symbolic link */
     reply_rc(symlink(f->z[2], f->z[1])!=0); return 1;
-  }else if(!strcmp(c,"fmkdir")){
-    reply_rc(mkdir(f->z[1], 0777)!=0); return 1;
+  }else if(!strcmp(c,"fmkdir")){     /* fmkdir PATH: [file mkdir], parents too */
+    char *z = f->z[1]; int rc = 0;
+    for(char *p = z+1; *p; p++){
+      if( *p=='/' ){ *p = 0; if( mkdir(z, 0777) && errno!=EEXIST ) rc = 1; *p = '/'; }
+    }
+    if( mkdir(z, 0777) && errno!=EEXIST ) rc = 1;
+    reply_rc(rc); return 1;
+  }else if(!strcmp(c,"fchdir")){     /* fchdir PATH: [cd] */
+    reply_rc(chdir(f->z[1])!=0); return 1;
   }else if(!strcmp(c,"ftruncate")){
     reply_rc(truncate(f->z[1], atol(f->z[2]))); return 1;
   }else if(!strncmp(c,"tvfs",4)){

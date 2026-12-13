@@ -286,6 +286,7 @@ fn call_constructor(
         b_constraint: false,
         b_all_schemas: false,
         e_vtab_risk: crate::vtab::risk::NORMAL,
+        module_update: m.module.has_update(),
     });
     let module = m.module.clone();
     let r = if create {
@@ -310,7 +311,7 @@ fn call_constructor(
         ));
     }
     let writable = vtab.writable();
-    if let Some(decl) = ctx.declared.as_deref() {
+    if let (None, Some(decl)) = (ctx.module_update, ctx.declared.as_deref()) {
         // WITHOUT ROWID virtual tables must be read-only or else have a
         // single-column PRIMARY KEY (sqlite3_declare_vtab's check, which
         // C makes with the module's xUpdate before the table exists).
@@ -779,9 +780,20 @@ impl Connection {
         self.init.busy = init_busy;
         if ok {
             let c = self.vtab_ctx.last_mut().expect("the constructor's context");
+            // WITHOUT ROWID virtual tables must be read-only or else have
+            // a single-column PRIMARY KEY (the table is declared anyway).
+            let bad = c.module_update == Some(true)
+                && new_table.as_deref().is_some_and(|t| {
+                    !t.has_rowid()
+                        && t.indexes
+                            .iter()
+                            .find(|x| x.is_primary_key())
+                            .map_or(0, |x| x.n_key_col)
+                            != 1
+                });
             c.declared = new_table;
             c.b_declared = true;
-            self.api_exit(ErrorCode::OK)
+            self.api_exit(if bad { ErrorCode::ERROR } else { ErrorCode::OK })
         } else {
             match err {
                 Some(m) => self.error_with_msg(ErrorCode::ERROR, m),

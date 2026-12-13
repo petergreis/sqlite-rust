@@ -400,6 +400,147 @@ proc file_control_sizehint_test {db zdb n} {
   if {$rc} { error [::harness_errname $rc] }
   return {}
 }
+# register_dbstat_vtab DB: the server's library has dbstat built in
+# (SQLITE_ENABLE_DBSTAT_VTAB), as the port does in every connection.
+proc register_dbstat_vtab {db} { return {} }
+# bind_carray_intptr STMT IPARAM INT... (test1.c)
+proc bind_carray_intptr {st idx args} {
+  set vals {}
+  foreach v $args {
+    if {![string is integer -strict $v]} { error "expected integer but got \"$v\"" }
+    lappend vals [format %d [expr {int($v)}]]
+  }
+  ::harness_errname [lindex [::srv::call carrayptr [::harness_stmt $st] $idx {*}$vals] 1]
+}
+# test_carray_bind: sqlite3_carray_bind [OPTIONS] STMT IDX VALUE ...
+# (The data is always copied: -static and -malloc only differ in who
+# frees it.)
+proc sqlite3_carray_bind {args} {
+  set ty 0
+  set fl 0
+  set st 0
+  set tr 0
+  set n [llength $args]
+  if {$n == 0} { return {} }
+  for {set i 0} {$i < $n && [string index [lindex $args $i] 0] eq "-"} {incr i} {
+    set z [lindex $args $i]
+    switch -- $z {
+      -transient { set tr 1; set st 0 }
+      -static { set st 1; set tr 0 }
+      -malloc { set st 0; set tr 0 }
+      -v2 {}
+      -int32 { set ty 0 }
+      -int64 { set ty 1 }
+      -double { set ty 2 }
+      -text { set ty 3 }
+      -blob { set ty 4 }
+      -- { break }
+      default {
+        if {$z eq "-flags" && $i < $n - 1} {
+          incr i
+          set fl [lindex $args $i]
+          if {![string is integer -strict $fl]} { error "expected integer but got \"$fl\"" }
+        } else {
+          error "unknown option: $z"
+        }
+      }
+    }
+  }
+  if {$ty == 3 && !$st && !$tr} { error "text data must be either -static or -transient" }
+  if {$ty == 4 && !$st && !$tr} { error "blob data must be either -static or -transient" }
+  if {$n - $i < 2} {
+    error {wrong # args: should be "sqlite3_carray_bind [OPTIONS] STMT IDX VALUE ..."}
+  }
+  set stmt [::harness_stmt [lindex $args $i]]
+  set idx [lindex $args $i+1]
+  if {![string is integer -strict $idx]} { error "expected integer but got \"$idx\"" }
+  set i0 [expr {$i + 2}]
+  set vals {}
+  foreach v [lrange $args $i0 end] {
+    switch -- $ty {
+      0 {
+        if {![string is integer -strict $v]} { error "expected integer but got \"$v\"" }
+        lappend vals [format %d [expr {int($v)}]]
+      }
+      1 {
+        if {![string is wide -strict $v]} { error "expected integer but got \"$v\"" }
+        lappend vals [format %ld [expr {wide($v)}]]
+      }
+      2 {
+        if {![string is double -strict $v]} { error "expected floating-point number but got \"$v\"" }
+        lappend vals [binary format q $v]
+      }
+      3 { lappend vals [expr {$v eq "NULL" ? "n" : "t[::srv::u8 $v]"}] }
+      4 {
+        # (test1.c reads objv[i+i] for every element.)
+        lappend vals [::srv::tobytes [lindex $args [expr {2*($i0+1) - 1}]]]
+      }
+    }
+  }
+  if {$fl == 0} { set fl $ty }
+  set r [::srv::call carray $stmt $idx $fl $ty {*}$vals]
+  if {[lindex $r 1] != 0} { error [lindex $r 2] }
+  return {}
+}
+# sqlite3_simulate_device ?-sectorsize N? ?-characteristics FLAGS?
+# (test6.c): the "devsym" VFS (devsym.c).
+proc sqlite3_simulate_device {args} {
+  set dc -1
+  set ss -1
+  set flags {atomic 0x1 atomic512 0x2 atomic1k 0x4 atomic2k 0x8 atomic4k 0x10
+    atomic8k 0x20 atomic16k 0x40 atomic32k 0x80 atomic64k 0x100
+    sequential 0x400 safe_append 0x200 powersafe_overwrite 0x1000
+    batch-atomic 0x4000}
+  for {set i 0} {$i < [llength $args]} {incr i 2} {
+    set opt [lindex $args $i]
+    set n [string length $opt]
+    if {($n > 11 || $n < 2 || ![string equal -length $n -sectorsize $opt])
+     && ($n > 16 || $n < 2 || ![string equal -length $n -characteristics $opt])} {
+      error "Bad option: \"$opt\" - must be \"-characteristics\" or \"-sectorsize\""
+    }
+    if {$i == [llength $args] - 1} { error "Option requires an argument: \"$opt\"" }
+    if {[string index $opt 1] eq "s"} {
+      set ss [expr {int([lindex $args $i+1])}]
+    } else {
+      set dc 0
+      foreach fl [lindex $args $i+1] {
+        set fl [string tolower $fl]
+        if {![dict exists $flags $fl]} { error "bad no such flag \"$fl\"" }
+        set dc [expr {$dc | [dict get $flags $fl]}]
+      }
+    }
+  }
+  ::srv::call devsym $dc $ss
+  return {}
+}
+# test_stmt_status STMT PARAMETER RESETFLAG
+proc sqlite3_stmt_status {st op reset} {
+  set ops {SQLITE_STMTSTATUS_FULLSCAN_STEP 1 SQLITE_STMTSTATUS_SORT 2
+    SQLITE_STMTSTATUS_AUTOINDEX 3 SQLITE_STMTSTATUS_VM_STEP 4
+    SQLITE_STMTSTATUS_REPREPARE 5 SQLITE_STMTSTATUS_RUN 6
+    SQLITE_STMTSTATUS_MEMUSED 99}
+  if {[dict exists $ops $op]} { set op [dict get $ops $op] }
+  if {![string is integer -strict $op]} { error "expected integer but got \"$op\"" }
+  lindex [::srv::call stmtstatus [::harness_stmt $st] $op [expr {$reset ? 1 : 0}]] 1
+}
+# test_wal_checkpoint and test_wal_checkpoint_v2
+proc sqlite3_wal_checkpoint {db {zdb ""}} {
+  ::harness_errname [lindex [::srv::call ckpt [::harness_db $db] 0 [::srv::u8 $zdb]] 1]
+}
+proc sqlite3_wal_checkpoint_v2 {db mode {zdb ""}} {
+  if {![string is integer -strict $mode]} {
+    set i [lsearch -exact {noop passive full restart truncate} $mode]
+    if {$i < 0} {
+      error "bad mode \"$mode\": must be noop, passive, full, restart, or truncate"
+    }
+    set mode [expr {$i - 1}]
+  }
+  lassign [::srv::call ckpt [::harness_db $db] $mode [::srv::u8 $zdb]] - rc nlog nckpt
+  if {$rc != 0 && $rc != 5} {
+    error "[::harness_errname $rc] - [sqlite3_errmsg $db]"
+  }
+  list [expr {$rc == 5}] $nlog $nckpt
+}
 # test_db_status DB PARAMETER RESETFLAG: {rc current highwater}
 proc sqlite3_db_status {db op reset} {
   set ops {LOOKASIDE_USED CACHE_USED SCHEMA_USED STMT_USED LOOKASIDE_HIT

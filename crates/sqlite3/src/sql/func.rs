@@ -777,7 +777,7 @@ fn errlog_func(_ctx: &mut FuncContext<'_>, argv: &mut [Mem]) {
 }
 
 /// `azCompileOpt`: the options C's build reports, with the extensions the
-/// port has built in (FTS5, R-Tree, Geopoly).
+/// port has built in (FTS5, R-Tree, Geopoly, `carray()`, `dbstat`).
 pub const COMPILE_OPTIONS: &[&str] = &[
     "ATOMIC_INTRINSICS=1",
     "COMPILER=gcc-13.3.0",
@@ -795,6 +795,8 @@ pub const COMPILE_OPTIONS: &[&str] = &[
     "DEFAULT_WAL_SYNCHRONOUS=2",
     "DEFAULT_WORKER_THREADS=0",
     "DIRECT_OVERFLOW_READ",
+    "ENABLE_CARRAY",
+    "ENABLE_DBSTAT_VTAB",
     "ENABLE_FTS5",
     "ENABLE_GEOPOLY",
     "ENABLE_RTREE",

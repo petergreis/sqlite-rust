@@ -1752,17 +1752,29 @@ over the pipe:
   server (`blob.c`).
 * `sqlite3_shutdown`, `sqlite3_initialize` and the `sqlite3_config`
   commands the port has (`uri`, `pmasz`, the threading modes),
-  `sqlite3_db_status`, the `file_control_*` commands,
-  `sqlite3_next_stmt`, `sqlite3_open_v2` and the `sorter_test_*` helpers.
+  `sqlite3_db_status`, `sqlite3_stmt_status`, the `file_control_*`
+  commands, `sqlite3_wal_checkpoint(_v2)`, `sqlite3_next_stmt`,
+  `sqlite3_open_v2`, `sqlite3_carray_bind` and the `sorter_test_*`
+  helpers.
+* The "devsym" VFS of `sqlite3_simulate_device` (`devsym.c`,
+  `devsym.rs`).
+* Child testfixture processes (`launch_testfixture` of
+  `lock_common.tcl`, used by `do_multiclient_test`): a child is a TCL
+  interpreter of the harness, on the same server, behind a reflected
+  channel that speaks the child's protocol.  Its connections are in the
+  same process as the parent's, where SQLite's locks between them behave
+  as between processes.
+* More extensions of `ext/misc`: `csv`, `prefixes`, `qpvtab`,
+  `randomjson`, `regexp`, `remember`, `stmtrand`, `strdup`.
 
-That runs about 767,000 test cases (432,000 before these modules, counted
-the same way); 1,060 files run to their end (954 before), and the rest stop
+That runs about 813,000 test cases (432,000 before these modules, counted
+the same way); 1,097 files run to their end (954 before), and the rest stop
 at a testfixture command the harness does not have: a long tail of single
-test commands (`sqlite3_simulate_device`, `register_tclvar_module`,
-`btree_from_db`, the memory and fault-injection commands, ...), the other extensions of
-`ext/misc` (`fuzzer`, `spellfix`, `unionvtab`, `zipfile`, `regexp`,
-...), `dbstat`, tests that start a second process (`do_multiclient_test`),
-and the FTS5 test commands (`sqlite3_fts5_*`, so the files of
+test commands (`register_tclvar_module`, `btree_from_db`,
+`test_sqlite3_log`, the memory and fault-injection commands, ...), the
+other extensions of `ext/misc` (`fuzzer`, `spellfix`, `unionvtab`,
+`zipfile`, `closure`, `amatch`, `fileio`, ...), tests that run another
+program, and the FTS5 test commands (`sqlite3_fts5_*`, so the files of
 `ext/fts5/test` are not recorded yet).  All logs but four replay to their
 end:
 
@@ -1907,6 +1919,18 @@ Fixed on the way:
 * The WAL gives `xShmMap` its write-lock state (1, or 2 while recovering
   with a lock just taken) as C does, not a flag, so a VFS sees the same
   value.
+* `dbstat` (`dbstat.c`) and `carray()` (`carray.c`, with
+  `sql::carray::carray_bind` for `sqlite3_carray_bind`), as a build with
+  `SQLITE_ENABLE_DBSTAT_VTAB` and `SQLITE_ENABLE_CARRAY` has them.  The
+  array of `carray()` is a `CarrayData` the statement holds, never a raw
+  pointer.
+* DROP TABLE of an eponymous virtual table named with a database that
+  does not have the name (`DROP TABLE nosuchdb.json_each`) dropped a
+  table of `main` with that name instead of failing ("may not be
+  dropped").
+* A module can say whether its tables have `xUpdate` before one exists
+  (`Module::has_update`), so `sqlite3_declare_vtab` refuses a writable
+  WITHOUT ROWID table without a one-column PRIMARY KEY as C does.
 * New: `Connection::db_status` (`sqlite3_db_status`; the lookaside and
   memory measures are zero, see below), `Connection::file_control`
   (`sqlite3_file_control`, with `DATA_VERSION`, `RESERVE_BYTES` and

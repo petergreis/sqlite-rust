@@ -17,6 +17,7 @@
 
 #![allow(clippy::missing_panics_doc)]
 
+mod devsym;
 mod echo;
 mod ext;
 mod hooks;
@@ -421,6 +422,7 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                     let _ = sqlite3::ext::fts5::init(&mut db);
                     sqlite3::ext::rtree::init(&mut db);
                     sqlite3::ext::rtree::geopoly::init(&mut db);
+                    sqlite3::sql::dbstat::register(&mut db);
                     // The auto-extension (autoinstall_test_functions).
                     if st.borrow().autoinstall {
                         testfunc::register(&mut db);
@@ -1160,6 +1162,74 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             };
             vec![s("ok"), int(i64::from(rc.0)), out]
         }
+        b"ckpt" => {
+            let (h, mode, zdb) = (num(&f, 1) as usize, num(&f, 2) as i32, text(&f, 3));
+            let r = with_db(h, lent, |db| {
+                db.wal_checkpoint_v2((!zdb.is_empty()).then_some(zdb.as_str()), mode)
+            });
+            let (rc, l, c) = r.unwrap_or((ErrorCode::MISUSE, -555, -555));
+            vec![
+                s("ok"),
+                int(i64::from(rc.0)),
+                int(i64::from(l)),
+                int(i64::from(c)),
+            ]
+        }
+        b"carrayptr" => {
+            // bind_carray_intptr: an int32 array as a "carray" pointer.
+            let (h, idx) = (num(&f, 1) as usize, num(&f, 2) as i32);
+            let a: Vec<i32> = (3..f.len()).map(|i| num(&f, i) as i32).collect();
+            let data = std::sync::Arc::new(sqlite3::sql::carray::CarrayData::Int32(a));
+            ok_rc(
+                with_stmt(h, lent, |st, db| st.bind_pointer(db, idx, data, "carray"))
+                    .unwrap_or(ErrorCode::MISUSE),
+            )
+        }
+        b"carray" => {
+            use sqlite3::sql::carray::{carray_bind, CarrayData};
+            let dec = |v: &Vec<u8>| String::from_utf8_lossy(v).parse::<i64>().unwrap_or(0);
+            let (h, idx, fl, ty) = (
+                num(&f, 1) as usize,
+                num(&f, 2) as i32,
+                num(&f, 3) as i32,
+                num(&f, 4),
+            );
+            let vals = f.get(5..).unwrap_or(&[]);
+            let data = match ty {
+                // (Decimal integers, and doubles as their 8 bytes.)
+                0 => CarrayData::Int32(vals.iter().map(|v| dec(v) as i32).collect()),
+                1 => CarrayData::Int64(vals.iter().map(dec).collect()),
+                2 => CarrayData::Double(
+                    vals.iter()
+                        .map(|v| {
+                            f64::from_le_bytes(
+                                v.get(..8).and_then(|b| b.try_into().ok()).unwrap_or([0; 8]),
+                            )
+                        })
+                        .collect(),
+                ),
+                3 => CarrayData::Text(
+                    vals.iter()
+                        .map(|v| {
+                            (v.first() != Some(&b'n')).then(|| v.get(1..).unwrap_or(&[]).to_vec())
+                        })
+                        .collect(),
+                ),
+                _ => CarrayData::Blob(vals.to_vec()),
+            };
+            let rc = with_stmt(h, lent, |st, db| carray_bind(st, db, idx, data, fl))
+                .unwrap_or(ErrorCode::MISUSE);
+            vec![s("ok"), int(i64::from(rc.0)), s(rc.errstr())]
+        }
+        b"devsym" => {
+            devsym::register(num(&f, 1) as i32, num(&f, 2) as i32);
+            ok_rc(ErrorCode::OK)
+        }
+        b"stmtstatus" => {
+            let (h, op, reset) = (num(&f, 1) as usize, num(&f, 2) as i32, num(&f, 3) != 0);
+            let v = with_stmt(h, lent, |st, _db| st.status(op, reset)).unwrap_or(0);
+            vec![s("ok"), int(i64::from(v))]
+        }
         b"dbstatus" => {
             let (h, op, reset) = (num(&f, 1) as usize, num(&f, 2) as i32, num(&f, 3) != 0);
             match with_db(h, lent, |db| db.db_status(op, reset)) {
@@ -1374,7 +1444,11 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
         ],
         b"fmkdir" => vec![
             s("ok"),
-            int(i64::from(std::fs::create_dir(text(&f, 1)).is_err())),
+            int(i64::from(std::fs::create_dir_all(text(&f, 1)).is_err())),
+        ],
+        b"fchdir" => vec![
+            s("ok"),
+            int(i64::from(std::env::set_current_dir(text(&f, 1)).is_err())),
         ],
         b"fread" => {
             use std::io::{Read, Seek, SeekFrom};
@@ -1751,6 +1825,7 @@ pub fn replay(log: &[u8], paths: Vec<(Vec<u8>, Vec<u8>)>) -> ReplayResult {
     drop_test_vfses();
     tclvt::reset();
     test1func::reset();
+    devsym::reset();
     // (A new server process: sqlite3_temp_directory is not set, nor the
     // global configuration.)
     sqlite3::os::unix::set_temp_directory(None);
