@@ -495,3 +495,327 @@ proc ::srv::callback_vfs {r} {
   }
   send [list ret "t[u8 $res]"]
 }
+
+# register_tcl_module (test_bestindex.c): virtual tables whose methods are
+# a TCL command.  The module lives in the server (tclvt.c, and the port's
+# in crates/tcltest); it calls back with "vt MODE CMD METHOD WORD...",
+# each WORD a text ("t...") or a list ("lN" and N words).  MODE says how
+# the reply is shaped: s (the result, or its error), b (xBestIndex's
+# key/value pairs), f (xFilter's), i (an integer), n (xFindFunction's
+# integer, 0 on failure), r (the result, an error message included).
+proc register_tcl_module {args} {
+  if {[llength $args] != 1 && [llength $args] != 2} {
+    error {wrong # args: should be "register_tcl_module DB ?DEFAULT-CMD?"}
+  }
+  set h [::harness_db [lindex $args 0]]
+  if {[llength $args] == 2} {
+    ::srv::call tclmod $h [::srv::u8 [lindex $args 1]]
+  } else {
+    ::srv::call tclmod $h
+  }
+  return
+}
+proc ::srv::vt_words {r ivar} {
+  upvar $ivar i
+  set w [lindex $r $i]
+  incr i
+  if {[string index $w 0] eq "l"} {
+    set out {}
+    set n [string range $w 1 end]
+    for {set k 0} {$k < $n} {incr k} { lappend out [vt_words $r i] }
+    return $out
+  }
+  return [fromu8 [string range $w 1 end]]
+}
+proc ::srv::vt_int {v what} {
+  if {![string is $what -strict $v]} {
+    error "expected [expr {$what eq "double" ? "floating-point number" : "integer"}] but got \"$v\""
+  }
+  if {$what eq "double"} { return [expr {double($v)}] }
+  return [expr {wide($v)}]
+}
+proc ::srv::callback_vt {r} {
+  set mode [lindex $r 1]
+  set cmd [fromu8 [lindex $r 2]]
+  lappend cmd [fromu8 [lindex $r 3]]
+  set i 4
+  while {$i < [llength $r]} { lappend cmd [vt_words $r i] }
+  # Testfixture passes xFilter's idxNum and xFindFunction's nArg as
+  # integers (which a script may bind to SQL).
+  set m [lindex $r 3]
+  if {$m in {xFilter xFindFunction}} {
+    set k [expr {[llength $cmd] - ($m eq "xFilter" ? 3 : 2)}]
+    lset cmd $k [expr {int([lindex $cmd $k])}]
+  }
+  set hdl ""
+  if {[lindex $cmd end-1] eq "xBestIndex"} {
+    set hdl [lindex $cmd end]
+    interp alias {} $hdl {} ::srv::vt_hdl $hdl
+  }
+  set rc [catch {uplevel #0 $cmd} res]
+  if {$hdl ne ""} { interp alias {} $hdl {} }
+  switch -- $mode {
+    r { send [list ret "t[u8 $res]"]; return }
+    n {
+      if {$rc || ![string is integer -strict $res]} { set res 0 }
+      send [list ret "i[expr {int($res)}]"]
+      return
+    }
+  }
+  if {$rc} { send [list reterr [u8 $res]]; return }
+  switch -- $mode {
+    s { send [list ret "t[u8 $res]"] }
+    i {
+      if {[catch {vt_int $res wideinteger} v]} { send [list reterr [u8 $v]]; return }
+      send [list ret "i$v"]
+    }
+    b - f {
+      if {[catch {llength $res} e]} { send [list reterr [u8 $e]]; return }
+      set out [list ret]
+      foreach {k v} $res {
+        set lk [string tolower $k]
+        if {$mode eq "b"} {
+          if {[catch {dict get {cost double orderby integer idxnum integer
+            rows wideinteger use integer omit integer} $lk} what] == 0} {
+            if {[catch {vt_int $v $what} v]} {
+              lappend out error [u8 $v]
+              break
+            }
+          }
+        }
+        if {$lk ni {cost orderby idxnum idxstr rows use omit constraint sql}} {
+          set lk $k
+        }
+        lappend out [u8 $lk] [u8 $v]
+      }
+      send $out
+    }
+  }
+}
+# The handle xBestIndex's script gets ("bestindexN").
+proc ::srv::vt_hdl {hdl args} {
+  set subs {constraints orderby mask distinct in rhs_value collation}
+  if {[llength $args] < 1} {
+    error "wrong # args: should be \"$hdl SUB-COMMAND\""
+  }
+  set sub [::harness_prefix [lindex $args 0] $subs sub-command]
+  set n [llength $args]
+  if {[lsearch {constraints orderby mask distinct} $sub] >= 0 && $n != 1} {
+    error "wrong # args: should be \"$hdl $sub\""
+  }
+  if {$sub eq "in" && $n != 3} {
+    error "wrong # args: should be \"$hdl $sub INDEX BOOLEAN\""
+  }
+  if {$sub eq "rhs_value" && $n != 2 && $n != 3} {
+    error "wrong # args: should be \"$hdl $sub INDEX ?DEFAULT?\""
+  }
+  if {$sub in {in rhs_value collation}} {
+    set idx [lindex $args 1]
+    if {![string is integer -strict $idx]} { error "expected integer but got \"$idx\"" }
+  }
+  switch -- $sub {
+    constraints {
+      set out {}
+      foreach {op col usable} [lrange [::srv::call bestindex constraints] 1 end] {
+        if {[string is integer -strict $op]} { set op [expr {int($op)}] }
+        lappend out [list op $op column [expr {int($col)}] usable [expr {int($usable)}]]
+      }
+      return $out
+    }
+    orderby {
+      set out {}
+      foreach {col desc} [lrange [::srv::call bestindex orderby] 1 end] {
+        lappend out [list column [expr {int($col)}] desc [expr {int($desc)}]]
+      }
+      return $out
+    }
+    mask - distinct { return [expr {wide([lindex [::srv::call bestindex $sub] 1])}] }
+    in {
+      set b [lindex $args 2]
+      if {![string is boolean -strict $b]} { error "expected boolean value but got \"$b\"" }
+      return [expr {int([lindex [::srv::call bestindex in $idx [expr {$b ? 1 : 0}]] 1])}]
+    }
+    rhs_value {
+      set r [::srv::call bestindex rhs_value $idx]
+      if {[lindex $r 0] eq "err"} { error [::harness_errname [lindex $r 1]] }
+      set v [lindex $r 1]
+      if {$v eq "n"} {
+        return [expr {$n == 3 ? [lindex $args 2] : ""}]
+      }
+      return [fromu8 [string range $v 1 end]]
+    }
+    collation { return [fromu8 [lindex [::srv::call bestindex collation $idx] 1]] }
+  }
+}
+
+# register_echo_module (test8.c): the module lives in the server (echo.c,
+# and the port's in crates/tcltest); it reaches the interpreter with
+# "tcl getvar NAME", "tcl lappend NAME VALUE", "tcl cmdexists NAME" and
+# "tcl call CMD ARG...".
+proc register_echo_module {args} {
+  if {[llength $args] != 1} { error {wrong # args: should be "register_echo_module DB"} }
+  ::harness_errname [lindex [::srv::call echomod [::harness_db [lindex $args 0]]] 1]
+}
+proc sqlite3_declare_vtab {args} {
+  if {[llength $args] != 2} { error {wrong # args: should be "sqlite3_declare_vtab DB SQL"} }
+  lassign $args db sql
+  set r [::srv::call declarevtab [::harness_db $db] [::srv::u8 $sql]]
+  if {[lindex $r 1] != 0} { error [::srv::fromu8 [lindex $r 2]] }
+  return
+}
+proc ::srv::callback_tcl {r} {
+  set op [lindex $r 1]
+  if {$op eq "list"} { tcl_list $r; return }
+  set args {}
+  foreach a [lrange $r 2 end] { lappend args [fromu8 $a] }
+  switch -- $op {
+    getvar {
+      set name ::[lindex $args 0]
+      if {[catch {set $name} v]} { send [list ret n]; return }
+      send [list ret "t[u8 $v]"]
+    }
+    lappend {
+      lappend ::[lindex $args 0] [lindex $args 1]
+      send [list ret n]
+    }
+    cmdexists {
+      send [list ret "i[expr {[llength [info commands [lindex $args 0]]] > 0}]"]
+    }
+    call {
+      if {[catch {uplevel #0 $args} res]} {
+        send [list reterr [u8 $res]]
+      } else {
+        send [list ret "t[u8 $res]"]
+      }
+    }
+  }
+}
+
+# load_static_extension (test1.c): the extensions of ext/misc that both
+# servers have (server.c's list and crates/tcltest/src/ext).
+proc load_static_extension {args} {
+  if {[llength $args] < 2} {
+    error {wrong # args: should be "load_static_extension DB NAME ..."}
+  }
+  set h [::harness_db [lindex $args 0]]
+  foreach name [lrange $args 1 end] {
+    set r [::srv::call loadext $h $name]
+    if {[lindex $r 0] ne "ok"} { error "no such extension: $name" }
+    set msg [lindex $r 2]
+    if {([lindex $r 1] != 0 && [lindex $r 1] != 256) || $msg ne "n"} {
+      error "initialization of $name failed: [::srv::fromu8 [string range $msg 1 end]]"
+    }
+  }
+  return
+}
+
+# autoinstall_test_functions (test_func.c): the test functions are put in
+# every connection opened afterwards (sqlite3_auto_extension), by the
+# server (testfunc.c, and the port's crates/tcltest/src/testfunc.rs).
+proc autoinstall_test_functions {} { ::srv::call autoinstall; return }
+proc sqlite3_reset_auto_extension {} { ::srv::call resetautoext; return }
+# test_decode's list, made as Tcl_ListObjAppendElement makes it.
+proc ::srv::tcl_list {r} {
+  set out {}
+  foreach w [lrange $r 2 end] {
+    lassign [value $w] t v
+    switch -- $t {
+      null { lappend out NULL }
+      blob { binary scan $v H* h; lappend out "x'$h'" }
+      default { lappend out $v }
+    }
+  }
+  send [list ret "t[u8 $out]"]
+}
+
+# md5, md5-10x8, md5file, md5file-10x8 (test_md5.c), in the server.
+proc ::harness_md5 {kind name text} {
+  lindex [::srv::call md5 $kind [::srv::u8 $text]] 1
+}
+proc ::harness_md5file {kind name args} {
+  if {[llength $args] != 1 && [llength $args] != 3} {
+    error "wrong # args: should be \"$name FILENAME \[OFFSET AMT\]\""
+  }
+  set ofst 0; set amt 2147483647
+  if {[llength $args] == 3} { lassign $args f ofst amt } else { set f [lindex $args 0] }
+  set r [::srv::call md5file $kind $f $ofst $amt]
+  if {[lindex $r 0] ne "ok"} { error "unable to open file \"$f\" for reading" }
+  lindex $r 1
+}
+proc md5 {args} {
+  if {[llength $args] != 1} { error "wrong # args: should be \"md5 TEXT\"" }
+  ::harness_md5 0 md5 [lindex $args 0]
+}
+proc md5-10x8 {args} {
+  if {[llength $args] != 1} { error "wrong # args: should be \"md5-10x8 TEXT\"" }
+  ::harness_md5 1 md5-10x8 [lindex $args 0]
+}
+proc md5file {args} { ::harness_md5file 0 md5file {*}$args }
+proc md5file-10x8 {args} { ::harness_md5file 1 md5file-10x8 {*}$args }
+
+# sqlite3_backup (test_backup.c): CMDNAME is a command with the
+# subcommands step, finish, remaining and pagecount.
+proc sqlite3_backup {args} {
+  if {[llength $args] != 5} {
+    error {wrong # args: should be "sqlite3_backup CMDNAME DESTHANDLE DESTNAME SRCHANDLE SRCNAME"}
+  }
+  lassign $args cmd dest destname src srcname
+  set r [::srv::call bk_init [::harness_db $dest] [::srv::u8 $destname] \
+      [::harness_db $src] [::srv::u8 $srcname]]
+  if {[lindex $r 0] ne "ok"} { error "sqlite3_backup_init() failed" }
+  interp alias {} ::$cmd {} ::harness_backup_cmd $cmd [lindex $r 1]
+  return $cmd
+}
+proc ::harness_backup_cmd {cmd id args} {
+  set subs {step finish remaining pagecount}
+  set sub [::harness_prefix [lindex $args 0] $subs option]
+  set want [expr {$sub eq "step" ? 2 : 1}]
+  if {[llength $args] != $want} {
+    error "wrong # args: should be \"$cmd $sub[expr {$sub eq "step" ? " npage" : ""}]\""
+  }
+  switch -- $sub {
+    step {
+      set n [lindex $args 1]
+      if {![string is integer -strict $n]} { error "expected integer but got \"$n\"" }
+      return [::harness_errname [lindex [::srv::call bk $id step $n] 1]]
+    }
+    finish {
+      interp alias {} ::$cmd {}
+      return [::harness_errname [lindex [::srv::call bk $id finish] 1]]
+    }
+    default { return [lindex [::srv::call bk $id $sub] 1] }
+  }
+}
+
+# decode_hexdb (test1.c): the bytes of a database written as dbtotxt
+# writes it.  Pure TCL: the library is not involved.
+proc decode_hexdb {args} {
+  if {[llength $args] != 1} { error {wrong # args: should be "decode_hexdb HEXDB"} }
+  set have 0; set n 0; set off 0
+  foreach line [split [lindex $args 0] \n] {
+    set line [string trimleft $line " \t"]
+    if {!$have} {
+      if {[scan $line "| size %d pagesize %d" n pgsz] != 2} continue
+      if {$pgsz < 512 || $pgsz > 65536 || ($pgsz & ($pgsz - 1)) != 0} {
+        error "bad 'pagesize' field"
+      }
+      set n [expr {($n + $pgsz - 1) & ~($pgsz - 1)}]
+      if {$n < 512} { error "bad 'size' field" }
+      set a [lrepeat $n 0]
+      set have 1
+      continue
+    }
+    if {[scan $line "| page %d offset %d" j k] == 2} { set off $k; continue }
+    set x [scan $line "| %d: %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x %x"]
+    if {[llength $x] == 17 && [lindex $x 16] ne ""} {
+      set k [expr {$off + [lindex $x 0]}]
+      if {$k + 16 <= $n} {
+        for {set ii 0} {$ii < 16} {incr ii} {
+          lset a [expr {$k + $ii}] [expr {[lindex $x [expr {$ii + 1}]] & 0xff}]
+        }
+      }
+    }
+  }
+  if {!$have} { return "" }
+  binary format c* $a
+}

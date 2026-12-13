@@ -17,7 +17,12 @@
 
 #![allow(clippy::missing_panics_doc)]
 
+mod echo;
+mod ext;
 pub mod inflate;
+mod md5;
+mod tclvt;
+mod testfunc;
 mod tvfs;
 
 use std::cell::RefCell;
@@ -95,6 +100,11 @@ struct State {
     /// Handles of opens that failed but were kept (`sqlite3_open` gives a
     /// connection even then): the error code and message.
     failed: std::collections::HashMap<usize, (ErrorCode, Vec<u8>)>,
+    /// autoinstall_test_functions was called (sqlite3_auto_extension).
+    autoinstall: bool,
+    /// Backups (sqlite3_backup) by id: the destination and source
+    /// connections' handles and the backup.
+    backups: Vec<Option<(usize, usize, sqlite3::backup::Backup)>>,
 }
 
 /// The first handle of a zombie connection.
@@ -229,6 +239,39 @@ fn with_db<R>(h: usize, lent: &mut Lent<'_>, f: impl FnOnce(&mut Connection) -> 
     let r = f(&mut db);
     STATE.with(|st| st.borrow_mut().dbs[h] = Some(db));
     Some(r)
+}
+
+/// Run `f` on connections `h1` and `h2` (distinct).
+fn with_two_dbs<R>(
+    h1: usize,
+    h2: usize,
+    lent: &mut Lent<'_>,
+    f: impl FnOnce(&mut Connection, &mut Connection) -> R,
+) -> Option<R> {
+    if let Some((lh, ldb)) = lent {
+        let lh = *lh;
+        if lh == h1 {
+            return with_db(h2, &mut None, |d2| f(ldb, d2));
+        }
+        if lh == h2 {
+            return with_db(h1, &mut None, |d1| f(d1, ldb));
+        }
+    }
+    with_db(h1, &mut None, |d1| with_db(h2, &mut None, |d2| f(d1, d2))).flatten()
+}
+
+/// Open a connection the way the C library does for the harness itself
+/// (tclsqlite's backup and restore), with the auto-extensions.
+fn open_aux(file: &str, flags: u32) -> Result<Connection, (ErrorCode, String)> {
+    let mut db = Connection::open_v2(file, OpenFlags(flags), None)?;
+    let _ = sqlite3::ext::fts5::init(&mut db);
+    sqlite3::ext::rtree::init(&mut db);
+    sqlite3::ext::rtree::geopoly::init(&mut db);
+    if STATE.with(|st| st.borrow().autoinstall) {
+        testfunc::register(&mut db);
+        md5::register(&mut db);
+    }
+    Ok(db)
 }
 
 /// Take statement `h` out of the state: its connection's handle and the
@@ -366,6 +409,11 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                     let _ = sqlite3::ext::fts5::init(&mut db);
                     sqlite3::ext::rtree::init(&mut db);
                     sqlite3::ext::rtree::geopoly::init(&mut db);
+                    // The auto-extension (autoinstall_test_functions).
+                    if st.borrow().autoinstall {
+                        testfunc::register(&mut db);
+                        md5::register(&mut db);
+                    }
                     let mut st = st.borrow_mut();
                     let h = new_handle(&mut st);
                     st.dbs[h] = Some(db);
@@ -691,6 +739,213 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             TVFS.with(|m| m.borrow_mut().insert(name, (t, v)));
             vec![s("ok"), Vec::new()]
         }
+        b"tclmod" => {
+            let h = num(&f, 1) as usize;
+            let default = f.get(2).cloned();
+            let m = Arc::new(tclvt::TclModule { h, default });
+            match with_db(h, lent, |db| db.create_module("tcl", Some(m))) {
+                Some(rc) => ok_rc(rc),
+                None => ok_rc(ErrorCode::MISUSE),
+            }
+        }
+        b"bestindex" => vec![s("err"), int(1), s("harness: no xBestIndex running")],
+        b"autoinstall" => {
+            STATE.with(|st| st.borrow_mut().autoinstall = true);
+            ok_rc(ErrorCode::OK)
+        }
+        b"resetautoext" => {
+            STATE.with(|st| st.borrow_mut().autoinstall = false);
+            ok_rc(ErrorCode::OK)
+        }
+        b"bk_init" => {
+            let (hd, hs) = (num(&f, 1) as usize, num(&f, 3) as usize);
+            let (dn, sn) = (text(&f, 2), text(&f, 4));
+            let b = if hd == hs {
+                with_db(hd, lent, |db| {
+                    db.error_with_msg(ErrorCode::ERROR, b"source and destination must be distinct");
+                });
+                None
+            } else {
+                with_two_dbs(hd, hs, lent, |d, sdb| {
+                    sqlite3::backup::Backup::init(d, &dn, sdb, &sn)
+                })
+                .flatten()
+            };
+            match b {
+                Some(b) => STATE.with(|st| {
+                    let mut st = st.borrow_mut();
+                    if st.backups.is_empty() {
+                        st.backups.push(None);
+                    }
+                    st.backups.push(Some((hd, hs, b)));
+                    vec![s("ok"), int(st.backups.len() as i64 - 1)]
+                }),
+                None => vec![s("err")],
+            }
+        }
+        b"bk" => {
+            let id = num(&f, 1) as usize;
+            let sub = f.get(2).cloned().unwrap_or_default();
+            let Some((hd, hs, mut b)) =
+                STATE.with(|st| st.borrow_mut().backups.get_mut(id).and_then(Option::take))
+            else {
+                send(vec![s("err")]);
+                return Ok(());
+            };
+            let r = match &sub[..] {
+                b"step" => {
+                    let n = num(&f, 3) as i32;
+                    with_two_dbs(hd, hs, lent, |d, sdb| b.step(d, sdb, n).0).unwrap_or(21)
+                }
+                b"finish" => {
+                    let r = with_two_dbs(hd, hs, lent, |d, sdb| b.finish(d, sdb).0).unwrap_or(21);
+                    send(vec![s("ok"), int(i64::from(r))]);
+                    return Ok(());
+                }
+                b"remaining" => b.remaining(),
+                _ => b.pagecount(),
+            };
+            STATE.with(|st| st.borrow_mut().backups[id] = Some((hd, hs, b)));
+            vec![s("ok"), int(i64::from(r))]
+        }
+        b"serialize" => {
+            let h = num(&f, 1) as usize;
+            let schema = text(&f, 2);
+            let (data, _) =
+                with_db(h, lent, |db| db.serialize(Some(&schema), 0)).unwrap_or((None, -1));
+            vec![s("ok"), data.unwrap_or_default()]
+        }
+        b"deserialize" => {
+            let h = num(&f, 1) as usize;
+            let schema = text(&f, 2);
+            let data = f.get(3).cloned().unwrap_or_default();
+            let mx = num(&f, 4);
+            let ro = num(&f, 5) != 0;
+            // SQLITE_DESERIALIZE_FREEONCLOSE | READONLY or RESIZEABLE
+            let flags = if ro { 1 | 4 } else { 1 | 2 };
+            let rc = with_db(h, lent, |db| {
+                let z = (!schema.is_empty()).then_some(schema.as_str());
+                let len = data.len() as i64;
+                let rc = db.deserialize(z, data, len, flags);
+                if mx > 0 {
+                    let i = sqlite3::sql::build::find_db_name(db, z.unwrap_or("main").as_bytes());
+                    if let Some(bt) = i.and_then(|i| db.dbs[i].bt.as_mut()) {
+                        let mut fc = sqlite3::os::FileControl::Other { op: 36, arg: mx };
+                        let _ = bt.pager_mut().file_control(&mut fc);
+                    }
+                }
+                rc
+            });
+            ok_rc(rc.unwrap_or(ErrorCode::MISUSE))
+        }
+        b"dbbackup" | b"dbrestore" => {
+            let h = num(&f, 1) as usize;
+            let (dbname, file) = (text(&f, 2), text(&f, 3));
+            let uri = num(&f, 4) as u32;
+            let restore = cmd == b"dbrestore";
+            let flags = if restore { 1 | uri } else { 2 | 4 | uri };
+            let msg = with_db(h, lent, |db| match open_aux(&file, flags) {
+                Err((_, m)) => Some(format!(
+                    "cannot open {} database: {m}",
+                    if restore { "source" } else { "target" }
+                )),
+                Ok(mut other) => {
+                    let (d, sdb, dn, sn): (&mut Connection, &mut Connection, &str, &str) =
+                        if restore {
+                            (db, &mut other, &dbname, "main")
+                        } else {
+                            (&mut other, db, "main", &dbname)
+                        };
+                    let what = if restore { "restore" } else { "backup" };
+                    match sqlite3::backup::Backup::init(d, dn, sdb, sn) {
+                        None => Some(format!(
+                            "{what} failed: {}",
+                            String::from_utf8_lossy(&d.errmsg())
+                        )),
+                        Some(mut b) => {
+                            let mut n_timeout = 0;
+                            let rc = loop {
+                                let rc = b.step(d, sdb, 100);
+                                if rc == ErrorCode::OK {
+                                    continue;
+                                }
+                                if restore && rc == ErrorCode::BUSY {
+                                    n_timeout += 1;
+                                    if n_timeout > 3 {
+                                        break rc;
+                                    }
+                                    std::thread::sleep(std::time::Duration::from_millis(100));
+                                    continue;
+                                }
+                                break rc;
+                            };
+                            b.finish(d, sdb);
+                            if rc == ErrorCode::DONE {
+                                None
+                            } else if restore && (rc == ErrorCode::BUSY || rc == ErrorCode::LOCKED)
+                            {
+                                Some("restore failed: source database busy".to_string())
+                            } else {
+                                Some(format!(
+                                    "{what} failed: {}",
+                                    String::from_utf8_lossy(&d.errmsg())
+                                ))
+                            }
+                        }
+                    }
+                }
+            });
+            match msg {
+                Some(None) => vec![s("ok")],
+                Some(Some(m)) => vec![s("err"), m.into_bytes()],
+                None => vec![s("err"), s("no such database")],
+            }
+        }
+        b"md5" => vec![
+            s("ok"),
+            md5::md5(f.get(2).map_or(&[][..], |x| &x[..]), num(&f, 1) != 0).into_bytes(),
+        ],
+        b"md5file" => match md5::md5file(&text(&f, 2), num(&f, 3), num(&f, 4), num(&f, 1) != 0) {
+            Some(d) => vec![s("ok"), d.into_bytes()],
+            None => vec![s("err")],
+        },
+        b"loadext" => {
+            let h = num(&f, 1) as usize;
+            let name = text(&f, 2);
+            match with_db(h, lent, |db| ext::init(db, &name)) {
+                Some(Some((rc, msg))) => vec![s("ok"), int(i64::from(rc.0)), tagged(b't', msg)],
+                Some(None) => vec![s("err"), int(1), s("no such extension")],
+                None => vec![s("err"), int(1), s("no such extension")],
+            }
+        }
+        b"echomod" => {
+            let h = num(&f, 1) as usize;
+            let r = with_db(h, lent, |db| {
+                let m: Arc<dyn sqlite3::vtab::Module> = Arc::new(echo::EchoModule { h });
+                let rc = db.create_module("echo", Some(m.clone()));
+                if rc == ErrorCode::OK {
+                    db.create_module("echo_v2", Some(m))
+                } else {
+                    rc
+                }
+            });
+            ok_rc(r.unwrap_or(ErrorCode::MISUSE))
+        }
+        b"declarevtab" => {
+            let h = num(&f, 1) as usize;
+            let sql = text(&f, 2);
+            let r = with_db(h, lent, |db| {
+                let rc = db.declare_vtab(&sql);
+                let m = if rc == ErrorCode::OK {
+                    Vec::new()
+                } else {
+                    db.errmsg()
+                };
+                (rc, m)
+            });
+            let (rc, m) = r.unwrap_or((ErrorCode::MISUSE, Vec::new()));
+            vec![s("ok"), int(i64::from(rc.0)), m]
+        }
         b"tvfs" => {
             let name = text(&f, 1);
             let Some((t, v)) = TVFS.with(|m| m.borrow().get(&name).cloned()) else {
@@ -997,6 +1252,33 @@ pub(crate) fn call_back(f: Frame) -> Option<Frame> {
     serve_until_ret(&mut lent)
 }
 
+/// Send a call back and serve requests until its reply comes, lending
+/// connection `lent` (the one whose method is running) and answering
+/// "bestindex" requests with `hook` (the handle of a running xBestIndex).
+pub(crate) fn call_back_lent(
+    f: Frame,
+    lent: Option<(usize, &mut Connection)>,
+    mut hook: Option<&mut dyn FnMut(&Frame) -> Frame>,
+) -> Option<Frame> {
+    send(f);
+    let mut lent: Lent<'_> = lent;
+    while let Some(f) = recv() {
+        if f.is_empty() {
+            continue;
+        }
+        if let Some(h) = hook.as_mut() {
+            if f.first().map(Vec::as_slice) == Some(b"bestindex") {
+                send(h(&f));
+                continue;
+            }
+        }
+        if let Err(r) = handle(f, &mut lent) {
+            return Some(r);
+        }
+    }
+    None
+}
+
 /// Unregister the test VFSes (as a new server process starts without them).
 fn drop_test_vfses() {
     let all: Vec<_> = TVFS.with(|t| t.borrow_mut().drain().collect());
@@ -1201,6 +1483,9 @@ pub fn replay(log: &[u8], paths: Vec<(Vec<u8>, Vec<u8>)>) -> ReplayResult {
     // dropped).
     STATE.with(|st| *st.borrow_mut() = State::default());
     drop_test_vfses();
+    tclvt::reset();
+    // (A new server process: sqlite3_temp_directory is not set.)
+    sqlite3::os::unix::set_temp_directory(None);
     let mut entries = parse_log(log);
     let truncated = entries.last().is_some_and(|e| e.0 == b'!');
     if truncated {

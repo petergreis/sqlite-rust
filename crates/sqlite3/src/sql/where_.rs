@@ -2095,7 +2095,7 @@ impl<'w> Planner<'_, '_, 'w> {
             let mut ok = if ctx.tabs[i_tab].is_virtual() {
                 let mut m_unusable: Bitmask = 0;
                 for p2 in ctx.src.a.iter().take(ctx.n_level).skip(i_tab + 1) {
-                    if m_unusable != 0 || p2.fg.jointype & (jt::OUTER | jt::CROSS) != 0 {
+                    if p2.fg.jointype & (jt::OUTER | jt::CROSS) != 0 {
                         m_unusable |= ctx.mask.get_mask(p2.i_cursor);
                     }
                 }
@@ -2220,6 +2220,7 @@ impl Planner<'_, '_, '_> {
     fn path_satisfies_order_by(
         &mut self,
         ob: &ExprList,
+        is_wi_ob: bool,
         path: &[usize],
         wctrl: u16,
         n_loop: usize,
@@ -2261,8 +2262,9 @@ impl Planner<'_, '_, '_> {
             prev = Some(li);
             let l = self.loops[li].clone();
             if l.flags() & ws::VIRTUALTABLE != 0 {
-                // (The result set is the list only for DISTINCT.)
-                let is_ob = wctrl & wf::DISTINCTBY == 0;
+                // (pWInfo->pOrderBy==pOrderBy: not the result set checked
+                // for DISTINCT.)
+                let is_ob = is_wi_ob;
                 if l.vtab.as_ref().is_some_and(|v| v.is_ordered != 0) && is_ob {
                     ob_sat = ob_done;
                 } else {
@@ -2693,6 +2695,7 @@ impl Planner<'_, '_, '_> {
                         let mut rm = 0;
                         is_ordered = self.path_satisfies_order_by(
                             ob.as_deref().expect("an ORDER BY"),
+                            true,
                             &from.a_loop,
                             ctx.wctrl,
                             i_loop,
@@ -2789,6 +2792,7 @@ impl Planner<'_, '_, '_> {
             let rs = ctx.result_set.clone().expect("a result set");
             let rc = self.path_satisfies_order_by(
                 &rs,
+                false,
                 &from.a_loop,
                 wf::DISTINCTBY,
                 n_loop - 1,
@@ -2818,6 +2822,7 @@ impl Planner<'_, '_, '_> {
                             let mut m = 0;
                             let rc = self.path_satisfies_order_by(
                                 ob,
+                                true,
                                 &from.a_loop,
                                 wf2::ORDERBY_LIMIT,
                                 n_loop - 1,
@@ -2845,6 +2850,7 @@ impl Planner<'_, '_, '_> {
                 let mut rm = 0;
                 let n = self.path_satisfies_order_by(
                     ob,
+                    true,
                     &from.a_loop,
                     0,
                     n_loop - 1,
@@ -3421,7 +3427,7 @@ pub fn where_begin(
         ctx.wc = wc;
     }
     if let Some(s) = select.filter(|s| s.limit.is_some()) {
-        add_limit(p, &mut wi.ctx, s);
+        add_limit(p, &mut wi.ctx, s, s.order_by.as_deref().or(select_order_by));
     }
     if p.n_err > 0 {
         return Err(std::mem::take(&mut wi.ctx.src));
@@ -4123,7 +4129,12 @@ fn tab_func_args(p: &mut Parse, ctx: &mut WhereCtx, ii: usize) {
 
 /// `sqlite3WhereAddLimit`: LIMIT and OFFSET as constraints a lone virtual
 /// table can use.
-fn add_limit(p: &mut Parse, ctx: &mut WhereCtx, s: &super::ast::Select) {
+fn add_limit(
+    p: &mut Parse,
+    ctx: &mut WhereCtx,
+    s: &super::ast::Select,
+    order_by: Option<&ExprList>,
+) {
     use super::ast::sf;
     if s.group_by.is_some()
         || s.sel_flags & (sf::DISTINCT | sf::AGGREGATE) != 0
@@ -4149,7 +4160,8 @@ fn add_limit(p: &mut Parse, ctx: &mut WhereCtx, s: &super::ast::Select) {
         }
         return;
     }
-    if let Some(ob) = &s.order_by {
+    // (p->pOrderBy: the caller may have taken it out of the Select.)
+    if let Some(ob) = order_by {
         for it in &ob.a {
             let Some(e) = it.expr.as_deref() else {
                 return;

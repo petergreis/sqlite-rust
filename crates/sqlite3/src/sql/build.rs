@@ -1299,7 +1299,7 @@ pub fn add_primary_key(
 /// `sqlite3AddCheckConstraint`: `e`, between the parentheses at `start`
 /// and `end`.
 pub fn add_check_constraint(p: &mut Parse, e: PExpr, start: usize, end: usize) {
-    if p.new_table.is_none() {
+    if p.new_table.is_none() || p.e_parse_mode == super::parse::parse_mode::DECLARE_VTAB {
         return;
     }
     // (A read-only database keeps no CHECK constraints: C asks the b-tree;
@@ -1377,6 +1377,10 @@ pub fn add_generated(p: &mut Parse, e: PExpr, ty: Option<&Token>) {
     let Some(t) = p.new_table.as_deref() else {
         return;
     };
+    if p.e_parse_mode == super::parse::parse_mode::DECLARE_VTAB {
+        p.error_msg("virtual tables cannot use computed columns");
+        return;
+    }
     let i = t.n_col() - 1;
     let mut e_type = colflag::VIRTUAL;
     let mut error = t.cols[i].i_dflt > 0;
@@ -1430,6 +1434,9 @@ pub fn create_foreign_key(
     let Some(t) = p.new_table.as_deref() else {
         return;
     };
+    if p.e_parse_mode == super::parse::parse_mode::DECLARE_VTAB {
+        return;
+    }
     let n_col = match &from {
         None => {
             if let Some(tc) = &to_cols {
@@ -2235,7 +2242,9 @@ fn create_index_inner(
     if p.n_err > 0 {
         return;
     }
-    // (IN_DECLARE_VTAB: virtual tables come with Phase 8.)
+    if p.e_parse_mode == super::parse::parse_mode::DECLARE_VTAB && idx_type != idxtype::PRIMARYKEY {
+        return;
+    }
     if super::prepare::read_schema(p) != ErrorCode::OK {
         return;
     }

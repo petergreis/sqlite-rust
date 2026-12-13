@@ -235,7 +235,7 @@ pub(crate) struct Rtree {
     z_read_aux_sql: Option<Vec<u8>>,
     deleted: Option<usize>,
     node_blob: Option<Blob>,
-    stmts: [Option<Statement>; 8],
+    stmts: [Stmt; 8],
     pub(crate) write_aux: Option<Statement>,
     nodes: Vec<Option<Node>>,
     free: Vec<usize>,
@@ -263,6 +263,49 @@ fn step(s: &mut Statement, db: &mut Connection) -> ErrorCode {
         Ok(Step::Row) => ErrorCode::ROW,
         Ok(Step::Done) => ErrorCode::DONE,
         Err(e) => e,
+    }
+}
+
+/// One of the tree's statements, which may be missing: C goes on when a
+/// statement of `rtreeSqlInit` fails to prepare but a later one succeeds
+/// (the auxiliary-column UPDATE overwrites the error), and then calls the
+/// API with a NULL statement, which does nothing (`SQLITE_MISUSE` from a
+/// bind or step, `SQLITE_OK` from a reset, 0 from a column).
+#[derive(Default)]
+struct Stmt(Option<Statement>);
+
+impl Stmt {
+    fn bind_int64(&mut self, db: &mut Connection, i: i32, v: i64) {
+        if let Some(s) = self.0.as_mut() {
+            s.bind_int64(db, i, v);
+        }
+    }
+
+    fn bind_null(&mut self, db: &mut Connection, i: i32) {
+        if let Some(s) = self.0.as_mut() {
+            s.bind_null(db, i);
+        }
+    }
+
+    fn bind_blob(&mut self, db: &mut Connection, i: i32, z: &[u8]) {
+        if let Some(s) = self.0.as_mut() {
+            s.bind_blob(db, i, z);
+        }
+    }
+
+    fn step(&mut self, db: &mut Connection) -> ErrorCode {
+        match self.0.as_mut() {
+            Some(s) => step(s, db),
+            None => ErrorCode::MISUSE,
+        }
+    }
+
+    fn reset(&mut self, db: &mut Connection) -> ErrorCode {
+        self.0.as_mut().map_or(ErrorCode::OK, |s| s.reset(db))
+    }
+
+    fn column_int64(&mut self, db: &mut Connection, i: i32) -> i64 {
+        self.0.as_mut().map_or(0, |s| s.column_int64(db, i))
     }
 }
 
@@ -525,16 +568,16 @@ impl Rtree {
         if self.node(n).is_dirty {
             let i_node = self.node(n).i_node;
             let data = self.node(n).data.clone();
-            let p = self.stmts[st::WRITE_NODE].as_mut().expect("prepared");
+            let p = &mut self.stmts[st::WRITE_NODE];
             if i_node != 0 {
                 p.bind_int64(db, 1, i_node);
             } else {
                 p.bind_null(db, 1);
             }
             p.bind_blob(db, 2, &data);
-            step(p, db);
+            p.step(db);
             self.node_mut(n).is_dirty = false;
-            let p = self.stmts[st::WRITE_NODE].as_mut().expect("prepared");
+            let p = &mut self.stmts[st::WRITE_NODE];
             rc = p.reset(db);
             p.bind_null(db, 2);
             if i_node == 0 && rc == ErrorCode::OK {
@@ -709,8 +752,8 @@ impl Rtree {
 
     // ---- statements ----
 
-    fn stmt(&mut self, i: usize) -> &mut Statement {
-        self.stmts[i].as_mut().expect("prepared")
+    fn stmt(&mut self, i: usize) -> &mut Stmt {
+        &mut self.stmts[i]
     }
 
     /// `rowidWrite` and `parentWrite`
@@ -718,7 +761,7 @@ impl Rtree {
         let p = self.stmt(which);
         p.bind_int64(db, 1, a);
         p.bind_int64(db, 2, b);
-        step(p, db);
+        p.step(db);
         p.reset(db)
     }
 
@@ -730,7 +773,7 @@ impl Rtree {
     ) -> Result<Option<(usize, i64)>, ErrorCode> {
         let p = self.stmt(st::READ_ROWID);
         p.bind_int64(db, 1, i_rowid);
-        if step(p, db) == ErrorCode::ROW {
+        if p.step(db) == ErrorCode::ROW {
             let i_node = p.column_int64(db, 0);
             let r = self.node_acquire(db, i_node, None);
             self.stmt(st::READ_ROWID).reset(db);
@@ -1734,7 +1777,7 @@ impl Rtree {
             let i_child = self.node(c).i_node;
             let p = self.stmt(st::READ_PARENT);
             p.bind_int64(db, 1, i_child);
-            let mut rc = step(p, db);
+            let mut rc = p.step(db);
             let mut rc2 = ErrorCode::OK;
             if rc == ErrorCode::ROW {
                 let i_node = self.stmt(st::READ_PARENT).column_int64(db, 0);
@@ -1795,11 +1838,11 @@ impl Rtree {
         let i_node = self.node(n).i_node;
         let p = self.stmt(st::DELETE_NODE);
         p.bind_int64(db, 1, i_node);
-        step(p, db);
+        p.step(db);
         ok(p.reset(db))?;
         let p = self.stmt(st::DELETE_PARENT);
         p.bind_int64(db, 1, i_node);
-        step(p, db);
+        p.step(db);
         ok(p.reset(db))?;
         self.node_hash_delete(n);
         let d = self.deleted;
@@ -1898,7 +1941,7 @@ impl Rtree {
         let p = self.stmt(st::WRITE_ROWID);
         p.bind_null(db, 1);
         p.bind_null(db, 2);
-        step(p, db);
+        p.step(db);
         let rc = p.reset(db);
         let r = db.last_rowid;
         ok(rc).map(|()| r)
@@ -1937,7 +1980,7 @@ impl Rtree {
         if rc == ErrorCode::OK {
             let p = self.stmt(st::DELETE_ROWID);
             p.bind_int64(db, 1, i_delete);
-            step(p, db);
+            p.step(db);
             rc = p.reset(db);
         }
         if let (ErrorCode::OK, Some(rt)) = (rc, root) {
@@ -2156,7 +2199,7 @@ impl RtreeVtab {
                 if a[0].value_type() == datatype::NULL || a[0].int_value() != cell.i_rowid {
                     let p = t.stmt(st::READ_ROWID);
                     p.bind_int64(db, 1, cell.i_rowid);
-                    let steprc = step(p, db);
+                    let steprc = p.step(db);
                     let rc = p.reset(db);
                     if steprc == ErrorCode::ROW {
                         if db.vtab_on_conflict() == 5 {
@@ -2367,7 +2410,7 @@ impl Rtree {
     pub(crate) fn finalize(&mut self, db: &mut Connection) {
         self.node_blob_reset(db);
         for s in self.stmts.iter_mut() {
-            if let Some(s) = s.take() {
+            if let Some(s) = s.0.take() {
                 s.finalize(db);
             }
         }
@@ -2514,7 +2557,7 @@ fn sql_init(
         };
         let sql = pf(fmt, &[Arg::from(z_db), Arg::from(z_prefix)]);
         match db.prepare_v3(&sql, f) {
-            Ok((s, _)) => t.stmts[i] = s,
+            Ok((s, _)) => t.stmts[i] = Stmt(s),
             Err(e) => rc = e,
         }
         i += 1;

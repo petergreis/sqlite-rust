@@ -169,6 +169,14 @@ pub trait VTab: Send {
     /// `xBestIndex`
     fn best_index(&mut self, info: &mut IndexInfo) -> VtabResult<()>;
 
+    /// `xBestIndex`, for a table that needs the connection there (to run
+    /// SQL while the statement is being planned); by default
+    /// [`VTab::best_index`].
+    fn best_index_db(&mut self, db: &mut Connection, info: &mut IndexInfo) -> VtabResult<()> {
+        let _ = db;
+        self.best_index(info)
+    }
+
     /// `xOpen`
     fn open(&mut self) -> VtabResult<Box<dyn VTabCursor>>;
 
@@ -385,16 +393,20 @@ impl IndexInfo {
     }
 
     /// `sqlite3_vtab_in`: whether constraint `i` is an `IN` operator.
-    ///
-    /// C lets `xBestIndex` ask, with `handle` 1, for the whole list of
-    /// values in one call of `xFilter` (read with `sqlite3_vtab_in_first`
-    /// and `_next`).  The port does not offer that yet: `handle` is
-    /// ignored and `xFilter` gets the values one at a time, as C does when
-    /// the table does not ask.
+    /// With `handle` 1, `xFilter` is to get the whole list of values in
+    /// one call (read with [`in_values`]); with 0, one value per call (the
+    /// default); with a negative `handle`, the choice is left as it is.
     pub fn in_(&mut self, i: usize, handle: i32) -> bool {
-        let _ = handle;
         let m = if i < 32 { 1u32 << i } else { 0 };
-        m & self.m_in != 0
+        if m & self.m_in != 0 {
+            if handle == 0 {
+                self.m_handle_in &= !m;
+            } else if handle > 0 {
+                self.m_handle_in |= m;
+            }
+            return true;
+        }
+        false
     }
 
     /// `sqlite3_vtab_rhs_value`: the right-hand side of constraint `i`,
@@ -446,6 +458,9 @@ pub struct VTable {
     pub n_cursor: std::sync::atomic::AtomicI32,
     /// `iSavepoint`
     pub i_savepoint: std::sync::atomic::AtomicI32,
+    /// `pVtab==0`: the table was destroyed (it may still be in the
+    /// transaction's list, where it is passed over).
+    pub(crate) destroyed: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for VTable {
@@ -464,6 +479,7 @@ impl VTable {
         VTable {
             module,
             vtab: Mutex::new(vtab),
+            destroyed: std::sync::atomic::AtomicBool::new(false),
             b_constraint: ctx.b_constraint,
             b_all_schemas: ctx.b_all_schemas,
             e_vtab_risk: ctx.e_vtab_risk,
@@ -513,4 +529,28 @@ pub struct VtabCtx {
     pub b_all_schemas: bool,
     /// `pVTable->eVtabRisk`
     pub e_vtab_risk: u8,
+}
+
+/// The values of the right-hand side of an `IN` operator, handed whole
+/// to `xFilter` (`ValueList`, made by `OP_VInitIn`): the records of the
+/// ephemeral index that holds them, and the text encoding.
+pub(crate) struct ValueList {
+    pub(crate) records: Vec<Vec<u8>>,
+    pub(crate) enc: crate::utf::Encoding,
+}
+
+/// `sqlite3_vtab_in_first` and `sqlite3_vtab_in_next`: the values of the
+/// list `v` that `xFilter` got for an `IN` constraint it asked to take
+/// whole (with [`IndexInfo::in_`]).  `SQLITE_ERROR` if `v` is not such a
+/// list.
+pub fn in_values(v: &Mem) -> Result<Vec<Mem>, ErrorCode> {
+    let p = v.value_pointer("ValueList").ok_or(ErrorCode::ERROR)?;
+    let l = p.downcast_ref::<ValueList>().ok_or(ErrorCode::ERROR)?;
+    Ok(l.records
+        .iter()
+        .map(|z| {
+            let (serial, n) = crate::util::varint::get_varint32(z.get(1..).unwrap_or_default());
+            crate::vdbe::record::serial_get(z, 1 + n, serial, l.enc)
+        })
+        .collect())
 }

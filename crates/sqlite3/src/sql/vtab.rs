@@ -474,6 +474,7 @@ pub fn call_destroy(db: &mut Connection, i_db: usize, name: &[u8]) -> VtabResult
     }
     let r = vt.lock()?.destroy(db);
     if r.is_ok() {
+        vt.destroyed.store(true, Ordering::Relaxed);
         db.dbs[i_db].schema.vtabs.remove(name);
     }
     r
@@ -486,6 +487,9 @@ pub fn sync(db: &mut Connection) -> VtabResult<()> {
     };
     let mut r = Ok(());
     for vt in &list {
+        if vt.destroyed.load(Ordering::Relaxed) {
+            continue;
+        }
         r = vt.lock().and_then(|mut v| v.sync(db));
         if r.is_err() {
             break;
@@ -503,6 +507,9 @@ fn call_finaliser(db: &mut Connection, commit: bool) {
         None => return,
     };
     for vt in &list {
+        if vt.destroyed.load(Ordering::Relaxed) {
+            continue;
+        }
         if let Ok(mut v) = vt.lock() {
             let _ = if commit { v.commit(db) } else { v.rollback(db) };
         }
@@ -564,6 +571,9 @@ pub fn savepoint(db: &mut Connection, op_: i32, i_savepoint: i32) -> VtabResult<
         return Ok(());
     };
     for vt in &list {
+        if vt.destroyed.load(Ordering::Relaxed) {
+            continue;
+        }
         if op_ == SAVEPOINT_BEGIN {
             vt.i_savepoint.store(i_savepoint + 1, Ordering::Relaxed);
         }
@@ -662,7 +672,10 @@ pub fn eponymous_table_init(p: &mut Parse, m: &Arc<ModuleEntry>) -> bool {
     };
     let name = m.name.clone();
     p.db.epo_tabs.insert(&name, t);
-    if let Err((rc, msg)) = call_constructor(p.db, 0, &name, true, m, false) {
+    p.db.n_schema_lock += 1;
+    let r = call_constructor(p.db, 0, &name, true, m, false);
+    p.db.n_schema_lock -= 1;
+    if let Err((rc, msg)) = r {
         p.error_msg_bytes(msg);
         p.rc = rc;
         eponymous_table_clear(p.db, &name);

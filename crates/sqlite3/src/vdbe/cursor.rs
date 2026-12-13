@@ -414,6 +414,13 @@ pub fn column(
             }
             let bt = bt.expect("a b-tree cursor");
             let (_, cur) = c.bt_cursor().expect("a b-tree cursor");
+            // (sqlite3VdbeMemFromBtree, used where C does not cache the
+            // value: on an index, or for a value of 4000 bytes or less.)
+            if (len <= 4000 || c.key_info.is_some())
+                && u64::from(len) + start as u64 > bt.max_record_size() as u64
+            {
+                return Err(ErrorCode::CORRUPT.into());
+            }
             let mut buf = vec![0u8; len as usize];
             bt.payload(cur, start as u32, &mut buf)?;
             let mut m = serial_get(&buf, 0, t, a.enc);

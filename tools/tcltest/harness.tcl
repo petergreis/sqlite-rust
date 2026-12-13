@@ -26,6 +26,8 @@ namespace eval ::srv {
   # Text to the UTF-8 bytes the server works with, and back.
   proc u8 {s} { encoding convertto utf-8 $s }
   proc fromu8 {b} { encoding convertfrom utf-8 $b }
+  # Tcl_GetByteArrayFromObj
+  proc tobytes {v} { binary format a* $v }
 
   proc send {fields} {
     variable chan
@@ -56,6 +58,8 @@ namespace eval ::srv {
         cmp     { callback_cmp $r }
         auth    { callback_auth $r }
         vfs     { callback_vfs $r }
+        vt      { callback_vt $r }
+        tcl     { callback_tcl $r }
         default { return $r }
       }
     }
@@ -201,6 +205,7 @@ proc sqlite3 {args} {
   }
   set ::db::DB($name,h) [lindex $r 1]
   set ::db::DB($name,null) {}
+  set ::db::DB($name,uri) [expr {$flags & 0x40}]
   proc ::$name {args} "::db::cmd [list $name] {*}\$args"
   return {}
 }
@@ -388,6 +393,54 @@ proc ::db::cmd {name sub args} {
       rename ::$name {}
       return {}
     }
+    serialize {
+      if {[llength $args] > 1} { error "wrong # args: should be \"$name serialize ?DATABASE?\"" }
+      set schema [expr {[llength $args] ? [lindex $args 0] : "main"}]
+      return [lindex [::srv::call serialize $h [::srv::u8 $schema]] 1]
+    }
+    deserialize {
+      if {[llength $args] < 1} {
+        error "wrong # args: should be \"$name deserialize ?DATABASE? VALUE\""
+      }
+      set schema ""; set mx 0; set ro 0
+      set n [llength $args]
+      for {set i 0} {$i < $n - 1} {incr i} {
+        set z [lindex $args $i]
+        if {$z eq "-maxsize" && $i < $n - 2} {
+          set mx [lindex $args [incr i]]
+          if {![string is wideinteger -strict $mx]} { error "expected integer but got \"$mx\"" }
+          continue
+        }
+        if {$z eq "-readonly" && $i < $n - 2} {
+          set ro [lindex $args [incr i]]
+          if {![string is boolean -strict $ro]} { error "expected boolean value but got \"$ro\"" }
+          set ro [expr {$ro ? 1 : 0}]
+          continue
+        }
+        if {$schema eq "" && $i == $n - 2 && [string index $z 0] ne "-"} {
+          set schema $z
+          continue
+        }
+        error "unknown option: $z"
+      }
+      set data [lindex $args end]
+      set r [::srv::call deserialize $h [::srv::u8 $schema] [::srv::tobytes $data] $mx $ro]
+      if {[lindex $r 1] != 0} { error "unable to set MEMDB content" }
+      return {}
+    }
+    backup - restore {
+      if {[llength $args] == 1} {
+        set dbname main; set file [lindex $args 0]
+      } elseif {[llength $args] == 2} {
+        lassign $args dbname file
+      } else {
+        error "wrong # args: should be \"$name $sub ?DATABASE? FILENAME\""
+      }
+      set r [::srv::call db$sub $h [::srv::u8 $dbname] [::srv::u8 $file] \
+          $::db::DB($name,uri)]
+      if {[lindex $r 0] ne "ok"} { error [::srv::fromu8 [lindex $r 1]] }
+      return {}
+    }
     nullvalue {
       if {[llength $args]} { set ::db::DB($name,null) [lindex $args 0] }
       return $::db::DB($name,null)
@@ -518,10 +571,10 @@ windowfunc 1 worker_threads 8 wsd 1 yytrackmaxstackdepth 0
 
 foreach c {
   sqlite3_test_control_pending_byte sqlite3_shutdown install_malloc_faultsim
-  sqlite3_initialize autoinstall_test_functions sqlite3_soft_heap_limit64
+  sqlite3_initialize sqlite3_soft_heap_limit64
   sqlite3_hard_heap_limit64 sqlite3_config_memstatus database_never_corrupt
   extra_schema_checks sqlite3_memdebug_settitle vfs_unlink_test
-  sqlite3_reset_auto_extension sqlite3_memdebug_backtrace
+  sqlite3_memdebug_backtrace
   sqlite3_memdebug_log show_memstats unregister_devsim unregister_jt_vfs
   unregister_demovfs sqlite3_soft_heap_limit sqlite3_db_release_memory
   optimization_control database_may_be_corrupt sqlite3_db_config_lookaside
@@ -558,6 +611,9 @@ set ::argv0 [file normalize $::H(testfile)]
 
 # Plain tclsh has no testfixture-specific `puts` behaviour to keep.
 source [file join [file dirname [info script]] testapi.tcl]
+# tester.tcl's start-up (skipped, as ::cmdlinearg is set): the test
+# functions go in every connection.
+autoinstall_test_functions
 source $::testdir/tester.tcl
 
 # Fault injection needs a testfixture; those tests are left out.
@@ -683,11 +739,33 @@ proc ::close {ch args} {
   return $r
 }
 
+# [flush] of a file opened for writing: the server writes the same bytes
+# (tests write a database and read it through the library while the
+# channel stays open).
+rename ::flush ::harness_flush
+proc ::flush {ch} {
+  set r [uplevel 1 [list ::harness_flush $ch]]
+  if {[info exists ::H(open,$ch)]} {
+    set f [::harness_open $::H(open,$ch) rb]
+    set data [read $f]
+    ::harness_close $f
+    ::srv::call fput [::srv::u8 $::H(open,$ch)] $data
+  }
+  return $r
+}
+
 # [chan truncate] of a file opened for writing: the server truncates it
 # too, so the replay sees the file shrink at the same moment.
 rename ::chan ::harness_chan
 proc ::chan {sub args} {
   set r [uplevel 1 [list ::harness_chan $sub {*}$args]]
+  if {$sub eq "flush" && [info exists ::H(open,[lindex $args 0])]} {
+    set path $::H(open,[lindex $args 0])
+    set f [::harness_open $path rb]
+    set data [read $f]
+    ::harness_close $f
+    ::srv::call fput [::srv::u8 $path] $data
+  }
   if {$sub eq "truncate" && [info exists ::H(open,[lindex $args 0])]} {
     set ch [lindex $args 0]
     set n [expr {[llength $args] > 1 ? [lindex $args 1] : [tell $ch]}]

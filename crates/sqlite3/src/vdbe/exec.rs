@@ -3091,6 +3091,27 @@ impl Vdbe {
                             break 'run self.vtab_abort(e);
                         }
                     }
+                    op::V_INIT_IN => {
+                        // The values are read here, all at once (C reads
+                        // them as xFilter asks; the index is not changed
+                        // meanwhile).
+                        let c = self.cursors[p1 as usize].as_mut().expect("cursor");
+                        let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
+                        let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
+                        let mut records = Vec::new();
+                        let mut empty = tri!('run, bt.first(bc));
+                        while !empty {
+                            let sz = bt.payload_size(bc);
+                            records.push(tri!('run, bt.payload_zero_offset(bc, sz)));
+                            empty = match bt.next(bc) {
+                                Ok(()) => false,
+                                Err(ErrorCode::DONE) => true,
+                                Err(e) => break 'run Abort::Error(e),
+                            };
+                        }
+                        let l = crate::vtab::ValueList { records, enc };
+                        self.mem[p2 as usize].set_pointer(std::sync::Arc::new(l), "ValueList");
+                    }
                     op::V_OPEN => {
                         let vt = match &self.ops[pc].p4 {
                             P4::Vtab(v) => v.clone(),

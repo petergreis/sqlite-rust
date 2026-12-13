@@ -1705,42 +1705,101 @@ port (`tools/tcltest/README.md`):
   request and reply.  Both servers fix the time and seed the PRNG.
 * `crates/tcltest` is the server on the port, with the `tclsrv` binary
   (to run TCL tests on the port directly) and `tests/replay.rs`, which
-  replays every log (`crates/tcltest/logs`, cut to 1 MB each, 15 MB
+  replays every log (`crates/tcltest/logs`, cut to 1 MB each, 17 MB
   gzipped) and checks each reply against C's.  Logs listed in
   `known_differences.txt` must get at least as far as listed.
 
 The recording covers the 1,198 files of `test/` (all but `bigsort.test`)
 and the 27 R-Tree and Geopoly files of `ext/rtree`, with the C library
 built with FTS5, R-Tree and Geopoly as the port has them.  The harness has
-the database commands of `tclsqlite.c` (with the authorizer) and, from
-`test1.c`, the statement API (`sqlite3_prepare*`, `sqlite3_step`,
-`sqlite3_column_*`, `sqlite3_bind_*`, ...), `sqlite3_open`/`close_v2`,
-`sqlite3_exec`, `sqlite3_db_config`, `sqlite3_limit`, a few test
-controls and `testvfs` (`test_vfs.c`: a VFS whose methods call a TCL
-script, which can fail them with I/O errors, full disks or open errors,
-filter them and change the device characteristics).  `testvfs` is
-`tools/tcltest/tvfs.c` on the C side and `crates/tcltest/src/tvfs.rs` on
-the port; its script is called back over the pipe like a function.  With
-`TVFS_TRACE` set, both sides write each faultable method call and test
-name (C to the file it names, the port to stderr), to find where the two
-first part.  That runs about 458,000 test cases; 954 files run to their
-end, and the rest stop at a testfixture command the harness does not
-have: the TCL virtual tables (`register_echo_module`,
-`register_tcl_module`), `load_static_extension` (the extensions of
-`ext/misc`, not ported), tests that start a second process
-(`do_multiclient_test`), a long tail of single test commands
-(`sqlite3_blob_open`, `sqlite3_config`, `md5`, ...), and the FTS5 test
-commands (`sqlite3_fts5_*`, so the files of `ext/fts5/test` are not
-recorded yet).  All logs but one replay to their end: in `walvfs` a VFS
-script runs SQL on the connection whose call it is in, and the port's
-connection is borrowed for the whole call (a `&mut`), so it cannot be
-entered again from inside it.  The log is listed in
-`known_differences.txt`.  The C library is the reference, not the tests'
-expected results: where the harness differs from testfixture a test may
-fail on both sides alike.
+the database commands of `tclsqlite.c` (with the authorizer, backup,
+restore, serialize and deserialize) and, from `test1.c`, the statement API
+(`sqlite3_prepare*`, `sqlite3_step`, `sqlite3_column_*`,
+`sqlite3_bind_*`, ...), `sqlite3_open`/`close_v2`, `sqlite3_exec`,
+`sqlite3_db_config`, `sqlite3_limit`, `sqlite3_backup`, a few test
+controls and `decode_hexdb`.  Testfixture's test modules that reach into
+the library are in both servers, C's in `tools/tcltest`, the port's in
+`crates/tcltest/src`, and what they need of the interpreter is called back
+over the pipe:
+
+* `testvfs` (`test_vfs.c`): a VFS whose methods call a TCL script, which
+  can fail them with I/O errors, full disks or open errors, filter them
+  and change the device characteristics (`tvfs.c`, `tvfs.rs`).  With
+  `TVFS_TRACE` set, both sides write each faultable method call and test
+  name (C to the file it names, the port to stderr), to find where the two
+  first part.
+* `register_tcl_module` (`test_bestindex.c`): virtual tables whose
+  methods are a TCL command, the `xBestIndex` script asking about the
+  constraints through a handle (`tclvt.c`, `tclvt.rs`).
+* `register_echo_module` (`test8.c`): the echo table, which passes
+  everything to a real table with SQL and logs its calls in
+  `::echo_module` (`echo.c`, the code of `test8.c`; `echo.rs`).
+* The functions `autoinstall_test_functions` puts in every connection
+  (`test_func.c`: `randstr()`, `test_auxdata()`, `test_eval()`, ...;
+  `testfunc.c`, `testfunc.rs`) and the MD5 checksums (`md5`, `md5file`,
+  `md5sum()`; `md5.c`, `md5.rs`).
+* `load_static_extension` with the extensions of `ext/misc` ported so far
+  (`eval`, `wholenumber`, `ieee754`, `series`, `decimal`;
+  `crates/tcltest/src/ext`); the C server compiles the same files in.
+
+That runs about 444,000 test cases (432,000 before these modules, counted
+the same way); 1,019 files run to their end (954 before), and the rest stop
+at a testfixture command the harness does not have: a long tail of single
+test commands (`sqlite3_create_function`, `sqlite3_simulate_device`,
+`sqlite3_blob_open`, `sqlite3_config`, ...), the other extensions of
+`ext/misc` (`fuzzer`, `spellfix`, `unionvtab`, `zipfile`, `regexp`,
+...), `dbstat`, tests that start a second process (`do_multiclient_test`),
+and the FTS5 test commands (`sqlite3_fts5_*`, so the files of
+`ext/fts5/test` are not recorded yet).  All logs but two replay to their
+end:
+
+* `walvfs`: a VFS script runs SQL on the connection whose call it is in,
+  and the port's connection is borrowed for the whole call (a `&mut`), so
+  it cannot be entered again from inside it.
+* `mmap3`: memory-mapped I/O is not ported, so `PRAGMA mmap_size` changes
+  the limit even while a statement holds mapped pages, which C refuses.
+
+Both are listed in `known_differences.txt`.  The C library is the
+reference, not the tests' expected results: where the harness differs
+from testfixture a test may fail on both sides alike.
 
 Fixed on the way:
 
+* Virtual tables:
+  * `xBestIndex` may run SQL (`VTab::best_index_db` gives it the
+    connection), and `nSchemaLock` is ported: while a constructor or
+    `xBestIndex` runs, a reset of the schema is deferred, and a statement
+    that fails with `SQLITE_SCHEMA` during it is not prepared again with a
+    fresh schema.  The retry in `sqlite3LockAndPrepare` resets only the
+    deferred schemas, as C does, not all of them.
+  * `sqlite3_vtab_in()` with a handle: `xFilter` gets the whole list of an
+    `IN` (`OP_VInitIn`, read with `vtab::in_values`).
+  * A constraint without a right-hand side (`x IS NULL`) panicked when
+    coded; it is a NULL argument.
+  * Tables to the right of a virtual table are unusable for its constraints
+    only when they are an outer or cross join (3.54's rule; the port had
+    the older one, which made every later table unusable).
+  * A virtual table that consumes the ORDER BY of a DISTINCT query (its
+    result set) gives an ordered DISTINCT, with no ephemeral table.
+  * LIMIT and OFFSET were offered to `xBestIndex` when the ORDER BY could
+    not be (the check looked at the SELECT after its ORDER BY was taken out
+    for the sorter).
+  * The declaration of a virtual table ignores UNIQUE, CHECK and FOREIGN
+    KEY constraints, and refuses generated columns (`IN_DECLARE_VTAB`).
+  * The declared type of a column left empty by `HIDDEN` is `""`, not NULL.
+  * `x IN (SELECT rowid FROM vtab)` used the virtual table as if it were a
+    b-tree (`isCandidateForInOpt` refuses virtual tables).
+  * The message of a failing `xSync` is kept for the statement.
+  * A table dropped during a transaction is passed over by `xSync`,
+    `xCommit`, `xRollback` and the savepoint methods, and opening a cursor on
+    it, or writing it, from a statement prepared before fails with
+    `SQLITE_LOCKED`.
+  * R-Tree: a statement of the tree that failed to prepare (a corrupt
+    shadow table) is a NULL statement, as in C, not a panic.
+* A record or column read from overflow pages: a size of 2 GiB or more is
+  `SQLITE_NOMEM` and one beyond the database's size `SQLITE_CORRUPT`, as
+  `sqlite3VdbeMemFromBtree` checks (the port allocated whatever the cell
+  claimed).
 * Rolling back a journal: when writing a page to the database file
   failed, `playback_one_page` returned at once and kept the reference it
   had taken on the cached page, so the pager never went back to the

@@ -798,10 +798,12 @@ fn column_type_impl(p: &Parse, chain: &[&SrcList], e: &Expr) -> Option<Vec<u8>> 
             } else {
                 let i = e.i_column as usize;
                 with_tab(p.db, tab, |t| {
-                    t.cols
-                        .get(i)
-                        .map(|c| column_type(c, b"").to_vec())
-                        .filter(|z| !z.is_empty())
+                    // (sqlite3ColumnType(pCol, 0): no type is NULL, an
+                    // empty one, as HIDDEN can leave, is "".)
+                    t.cols.get(i).and_then(|c| {
+                        (c.col_flags & colflag::HASTYPE != 0 || c.e_ctype != 0)
+                            .then(|| column_type(c, b"").to_vec())
+                    })
                 })
                 .flatten()
             }
@@ -964,7 +966,10 @@ fn view_get_column_names_inner(p: &mut Parse, tref: &TabRef) -> bool {
         else {
             return false;
         };
-        return super::vtab::call_connect(p, i_db, &name, epo) != crate::error::ErrorCode::OK;
+        p.db.n_schema_lock += 1;
+        let rc = super::vtab::call_connect(p, i_db, &name, epo);
+        p.db.n_schema_lock -= 1;
+        return rc != crate::error::ErrorCode::OK;
     }
     if !busy && n_col > 0 {
         return false;

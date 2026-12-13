@@ -14,11 +14,18 @@ plain `tclsh` instead, and the library is reached through a pipe:
   (deleting and copying databases and directories, writing corrupt bytes
   into them, truncating them, making symbolic links with `file link` or
   `exec ln -s`) go through the server too, so the replay does them at the
-  same moment.  `testvfs` (a VFS whose methods call a TCL script) is
-  there: `tvfs.c` in the C server, `src/tvfs.rs` in the port's, and the
-  script is called back over the pipe.  Other testfixture commands for
-  fault injection and the like are stubs, or missing; a test file stops at
-  the first one it needs.
+  same moment; so does a file a test writes itself, when it is flushed
+  or closed.  Testfixture's test modules that reach into the library are
+  in both servers, with the TCL they need called back over the pipe:
+  `testvfs` (`tvfs.c`, `src/tvfs.rs`), the virtual tables of
+  `register_tcl_module` (`tclvt.c`, `src/tclvt.rs`) and
+  `register_echo_module` (`echo.c`, `src/echo.rs`), the test functions
+  every connection gets (`testfunc.c`, `src/testfunc.rs`), the MD5
+  checksums (`md5.c`, `src/md5.rs`), backups (`backup.c`) and the
+  extensions of `ext/misc` that `load_static_extension` loads (compiled
+  in from the SQLite sources on the C side; ported in `src/ext`).  Other
+  testfixture commands for fault injection and the like are stubs, or
+  missing; a test file stops at the first one it needs.
 * `server.c` is the server, built on the C library.  It logs every
   request and reply.
 * `crates/tcltest` has the same server on the port.  Its test,
@@ -33,16 +40,22 @@ random number generator, so a recording is the same every time.
 ## Recording
 
 ```sh
-gcc -O1 -DSQLITE_ENABLE_FTS5 -DSQLITE_ENABLE_RTREE -DSQLITE_ENABLE_GEOPOLY \
-  -I<amalgamation> server.c <amalgamation>/sqlite3.c -lm -o /tmp/tclsrv_c
+./build.sh <amalgamation> <sqlite>/ext /tmp/tclsrv_c
 EXTDIR=<sqlite>/ext ./record.sh /tmp/tclsrv_c <sqlite>/test /tmp/clogs ../../crates/tcltest/logs
 ```
+
+`build.sh` compiles the server with the amalgamation (which must have
+this version's `sqlite3ext.h`: the extensions include it) and the
+extensions of `ext/misc` that `load_static_extension` offers.  A
+recording takes about a quarter of an hour; the harness files are read
+by every test, so they should not be edited while one runs (record from
+a copy of this directory).
 
 `record.sh` runs every test file (except `bigsort.test`, which writes a
 3 GB database) in `/tmp/sqlite-tcltest/<name>` with `TZ=UTC`, then cuts
 each log to its first megabyte and gzips it into `crates/tcltest/logs`.
 `<name>.out` in the log directory is the test's own output (with C, about
-458,000 test cases run; 954 of the 1,225 files run to their end, the
+444,000 test cases run; 1,019 of the 1,225 files run to their end, the
 others stop at a testfixture command the harness does not have).
 `testapi.tcl` has the testfixture commands of the C API (`test1.c`); the
 shared cache, which the port leaves out, is never turned on.

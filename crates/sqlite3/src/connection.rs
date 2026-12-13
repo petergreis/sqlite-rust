@@ -106,6 +106,9 @@ pub struct Db {
     pub cache_size: i32,
     /// `DB_SchemaLoaded`: the schema has been read.
     pub schema_loaded: bool,
+    /// `DB_ResetWanted`: the schema is to be forgotten once nothing holds
+    /// it (`nSchemaLock` is 0).
+    pub reset_wanted: bool,
     /// Whether `cache_size` has been set (C's `pSchema->cache_size` is 0
     /// until the schema is first read or `PRAGMA cache_size` runs; the
     /// port keeps the default in `cache_size` meanwhile, for the sorter).
@@ -134,6 +137,7 @@ impl Db {
             file_format: 0,
             cache_size: DEFAULT_CACHE_SIZE,
             schema_loaded: false,
+            reset_wanted: false,
             cache_size_set: false,
             // (sqlite3SchemaGet: a new schema is UTF-8.)
             schema: crate::sql::schema::Schema {
@@ -151,6 +155,7 @@ impl Db {
             self.generation = self.generation.wrapping_add(1);
         }
         self.schema_loaded = false;
+        self.reset_wanted = false;
     }
 }
 
@@ -315,6 +320,10 @@ pub struct Connection {
     pub next_pagesize: i32,
     /// `nVdbeRead`: running statements that read.
     pub n_vdbe_read: i32,
+    /// `nSchemaLock`: calls of a virtual table's constructor or
+    /// `xBestIndex` running, during which the schema is not forgotten (a
+    /// reset is deferred).
+    pub n_schema_lock: u32,
     /// `nVdbeWrite`: running statements that write.
     pub n_vdbe_write: i32,
     /// `init`
@@ -499,6 +508,7 @@ impl Connection {
             next_autovac: -1,
             next_pagesize: 0,
             n_vdbe_read: 0,
+            n_schema_lock: 0,
             n_vdbe_write: 0,
             n_v_destroy: 0,
             init: InitState::default(),
@@ -628,21 +638,39 @@ impl Connection {
     }
 
     /// `sqlite3ResetAllSchemasOfConnection`: forget every schema, so the
-    /// next statement prepared reads it again.
+    /// next statement prepared reads it again (later, if `nSchemaLock`).
     pub fn reset_all_schemas(&mut self) {
+        let locked = self.n_schema_lock != 0;
         for d in &mut self.dbs {
-            d.schema_clear();
+            if locked {
+                d.reset_wanted = true;
+            } else {
+                d.schema_clear();
+            }
         }
         self.m_db_flags &= !(DBFLAG_SCHEMA_CHANGE | DBFLAG_SCHEMA_KNOWN_OK);
     }
 
     /// `sqlite3ResetOneSchema`: forget the schema of database `i_db` and
-    /// of TEMP (whose triggers may refer to it).
+    /// of TEMP (whose triggers may refer to it); later, if `nSchemaLock`.
     pub fn reset_one_schema(&mut self, i_db: usize) {
+        self.dbs[i_db].reset_wanted = true;
+        if self.dbs.len() > 1 {
+            self.dbs[1].reset_wanted = true;
+        }
         self.m_db_flags &= !DBFLAG_SCHEMA_KNOWN_OK;
-        self.dbs[i_db].schema_clear();
-        if i_db != 1 && self.dbs.len() > 1 {
-            self.dbs[1].schema_clear();
+        self.reset_wanted_schemas();
+    }
+
+    /// `sqlite3ResetOneSchema(db, -1)`: do the resets that were deferred.
+    pub fn reset_wanted_schemas(&mut self) {
+        if self.n_schema_lock == 0 {
+            for d in &mut self.dbs {
+                if d.reset_wanted {
+                    d.schema_clear();
+                    self.m_db_flags &= !DBFLAG_SCHEMA_KNOWN_OK;
+                }
+            }
         }
     }
 

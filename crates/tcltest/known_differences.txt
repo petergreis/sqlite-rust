@@ -1,3 +1,4 @@
 # Logs that do not replay to their end yet: the name, then the number of
 # frames the port matches.  tests/replay.rs fails if a log gets less far.
-walvfs 339
+mmap3 151
+walvfs 341

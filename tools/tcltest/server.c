@@ -153,6 +153,45 @@ static int rmEntry(const char *p, const struct stat *s, int t, struct FTW *w){
   (void)s; (void)t; (void)w; remove(p); return 0;
 }
 #include "tvfs.c"
+#include "tclvt.c"
+#include "echo.c"
+#include "testfunc.c"
+#include "md5.c"
+#include "backup.c"
+
+/* load_static_extension: the extensions of ext/misc compiled in (see
+** build.sh), the ones the port has too (crates/tcltest/src/ext). */
+extern int sqlite3_decimal_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_eval_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_ieee_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_series_init(sqlite3*,char**,const sqlite3_api_routines*);
+extern int sqlite3_wholenumber_init(sqlite3*,char**,const sqlite3_api_routines*);
+static const struct {
+  const char *zName;
+  int (*xInit)(sqlite3*,char**,const sqlite3_api_routines*);
+} aStaticExt[] = {
+  { "decimal", sqlite3_decimal_init },
+  { "eval", sqlite3_eval_init },
+  { "ieee754", sqlite3_ieee_init },
+  { "series", sqlite3_series_init },
+  { "wholenumber", sqlite3_wholenumber_init },
+};
+/* "loadext DB NAME": "ok RC MSG" (MSG "n" for none), or "err" if there
+** is no such extension. */
+static void loadExtRequest(Frame *f, Frame *o){
+  sqlite3 *db = getdb(f, 1);
+  for(unsigned i=0; i<sizeof(aStaticExt)/sizeof(aStaticExt[0]); i++){
+    if( strcmp(f->z[2], aStaticExt[i].zName)==0 ){
+      char *zErr = 0;
+      int rc = aStaticExt[i].xInit(db, &zErr, 0);
+      fr_str(o, "ok"); fr_int(o, rc);
+      fr_tagged(o, 't', zErr, zErr ? (int)strlen(zErr) : 0);
+      sqlite3_free(zErr);
+      return;
+    }
+  }
+  fr_str(o, "err"); fr_int(o, 1); fr_str(o, "no such extension");
+}
 
 static void reply_rc(int rc){ Frame o={0}; fr_str(&o,"ok"); fr_int(&o,rc); send(&o); fr_free(&o); }
 
@@ -374,6 +413,38 @@ static int handle(Frame *f){
     reply_rc(truncate(f->z[1], atol(f->z[2]))); return 1;
   }else if(!strncmp(c,"tvfs",4)){
     tvfsRequest(f, &o);
+  }else if(!strcmp(c,"tclmod")){
+    tvtRegister(f, &o);
+  }else if(!strcmp(c,"autoinstall")){
+    int rc = sqlite3_auto_extension((void(*)(void))registerTestFunctions);
+    if( rc==SQLITE_OK ) rc = sqlite3_auto_extension((void(*)(void))Md5_Register);
+    reply_rc(rc); return 1;
+  }else if(!strcmp(c,"resetautoext")){
+    sqlite3_reset_auto_extension(); reply_rc(0); return 1;
+  }else if(!strcmp(c,"bk_init")){
+    bkInit(f, &o);
+  }else if(!strcmp(c,"bk")){
+    bkCmd(f, &o);
+  }else if(!strcmp(c,"serialize")){
+    dbSerialize(f, &o);
+  }else if(!strcmp(c,"deserialize")){
+    dbDeserialize(f, &o);
+  }else if(!strcmp(c,"dbbackup")){
+    dbBackup(f, &o);
+  }else if(!strcmp(c,"dbrestore")){
+    dbRestore(f, &o);
+  }else if(!strcmp(c,"md5")){
+    md5Request(f, &o);
+  }else if(!strcmp(c,"md5file")){
+    md5fileRequest(f, &o);
+  }else if(!strcmp(c,"loadext")){
+    loadExtRequest(f, &o);
+  }else if(!strcmp(c,"echomod")){
+    echoRegister(f, &o);
+  }else if(!strcmp(c,"declarevtab")){
+    echoDeclareRequest(f, &o);
+  }else if(!strcmp(c,"bestindex")){
+    tvtBestIndexRequest(f, &o);
   }else{
     fr_str(&o,"err"); fr_int(&o,1); fr_str(&o,"harness: unknown request");
   }

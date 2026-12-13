@@ -1175,7 +1175,7 @@ impl RtreeVtab {
             if new_valid && (!old_valid || old_rowid != new_rowid) {
                 let p = t.stmt(super::st::READ_ROWID);
                 p.bind_int64(db, 1, cell.i_rowid);
-                let steprc = super::step(p, db);
+                let steprc = p.step(db);
                 let rc = p.reset(db);
                 if steprc == ErrorCode::ROW {
                     if db.vtab_on_conflict() == 5 {

@@ -58,6 +58,10 @@ impl Vdbe {
 
     /// `OP_VOpen`: open cursor `i` on `vt`.
     pub(crate) fn op_vopen(&mut self, i: usize, vt: &Arc<VTable>) -> VtabResult<()> {
+        // A table dropped since the statement was prepared (pVtab==0).
+        if vt.destroyed.load(Ordering::Relaxed) {
+            return Err(VtabError::code(ErrorCode::LOCKED));
+        }
         if let Some(c) = self.vcursor(i) {
             if Arc::ptr_eq(&c.vt, vt) {
                 return Ok(());
@@ -202,6 +206,9 @@ impl Vdbe {
         n: usize,
         on_conflict: u8,
     ) -> VtabResult<i64> {
+        if vt.destroyed.load(Ordering::Relaxed) {
+            return Err(VtabError::code(ErrorCode::LOCKED));
+        }
         let saved = db.vtab_on_conflict;
         db.vtab_on_conflict = on_conflict;
         let r = vt

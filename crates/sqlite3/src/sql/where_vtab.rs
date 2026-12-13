@@ -272,7 +272,10 @@ impl Planner<'_, '_, '_> {
             ));
             return Err(false);
         };
-        let r = vt.lock().and_then(|mut v| v.best_index(info));
+        let db = &mut *self.p.db;
+        db.n_schema_lock += 1;
+        let r = vt.lock().and_then(|mut v| v.best_index_db(db, info));
+        db.n_schema_lock -= 1;
         if vt.b_all_schemas {
             uses_all_schemas(self.p);
         }

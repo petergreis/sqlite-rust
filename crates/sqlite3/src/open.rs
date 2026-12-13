@@ -342,7 +342,7 @@ impl Connection {
                         continue;
                     }
                     if rc == ErrorCode::SCHEMA && cnt == 1 {
-                        self.reset_all_schemas();
+                        self.reset_wanted_schemas();
                         continue;
                     }
                     break Err(self.api_exit(rc));

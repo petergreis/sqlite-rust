@@ -198,7 +198,7 @@ impl Vdbe {
                         rc = ErrorCode::CORRUPT;
                         db.flags &= !flags::CORRUPT_RD_ONLY;
                     } else {
-                        rc = match vdbe_commit(db) {
+                        rc = match vdbe_commit(db, &mut self.err_msg) {
                             Ok(()) => ErrorCode::OK,
                             Err(e) => e,
                         };
@@ -274,8 +274,10 @@ impl Vdbe {
 }
 
 /// `vdbeCommit`: commit every database with a transaction, through a
-/// super-journal when more than one file is written.
-pub fn vdbe_commit(db: &mut Connection) -> Result<()> {
+/// super-journal when more than one file is written.  A virtual table's
+/// `xSync` that fails leaves its message in `err_msg` (the statement's,
+/// as `sqlite3VtabImportErrmsg` does).
+pub fn vdbe_commit(db: &mut Connection, err_msg: &mut Option<Vec<u8>>) -> Result<()> {
     // (The b-trees read `db->nVdbeRead` when their transactions end.)
     for i in 0..db.dbs.len() {
         db.sync_btree_config(i);
@@ -283,6 +285,9 @@ pub fn vdbe_commit(db: &mut Connection) -> Result<()> {
     // The xSync of the virtual tables written, first (it may add a
     // database to the transaction).
     if let Err(e) = crate::sql::vtab::sync(db) {
+        if e.msg.is_some() {
+            *err_msg = e.msg;
+        }
         return Err(e.code);
     }
     // aMJNeeded: which journal modes need a super-journal.

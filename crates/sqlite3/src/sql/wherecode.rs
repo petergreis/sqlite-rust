@@ -2101,13 +2101,28 @@ fn code_vtab_loop(p: &mut Parse, wi: &mut WhereInfo, i_level: usize, i_cur: i32,
         let i_target = i_reg + j as i32 + 2;
         let t = lterm(wi, i_level, j);
         if wi.ctx.wc.a[t].e_operator & wo::IN != 0 {
-            // (Handing xFilter the whole list, sqlite3_vtab_in(), is not
-            // offered: the values come one by one.)
-            code_equality_term(p, wi, i_level, t, j, b_rev, i_target);
-            addr_not_found = wi.levels[i_level].addr_nxt;
+            if j < 32 && (1u32 << j) & vl.m_handle_in != 0 {
+                // The table takes the whole list (sqlite3_vtab_in()).
+                let i_tab = p.n_tab;
+                p.n_tab += 1;
+                p.n_mem += 1;
+                let i_cache = p.n_mem;
+                with_term_expr(wi, t, |e| {
+                    super::exprcode::code_rhs_of_in(p, e, i_tab, false);
+                });
+                p.vdbe().add_op3(op::V_INIT_IN, i_tab, i_target, i_cache);
+            } else {
+                code_equality_term(p, wi, i_level, t, j, b_rev, i_target);
+                addr_not_found = wi.levels[i_level].addr_nxt;
+            }
         } else {
-            with_term_expr(wi, t, |e| {
-                code_expr_or_vector(p, e.right.as_deref_mut().expect("an operand"), i_target, 1);
+            // A term without a right-hand side (IS NULL, IS NOT NULL)
+            // codes a NULL, as sqlite3ExprCode does with no expression.
+            with_term_expr(wi, t, |e| match e.right.as_deref_mut() {
+                Some(r) => code_expr_or_vector(p, r, i_target, 1),
+                None => {
+                    p.vdbe().add_op2(op::NULL, 0, i_target);
+                }
             });
             if wi.ctx.wc.a[t].e_match_op == cop::OFFSET && vl.b_omit_offset {
                 p.vdbe().add_op2(op::INTEGER, 0, wi.i_offset);

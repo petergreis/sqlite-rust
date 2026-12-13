@@ -1914,7 +1914,14 @@ pub fn find_in_index(
     let mut e_type = 0;
     let mut r_has_null = 0;
     let cand = if p.n_err == 0 {
-        is_candidate_for_in_opt(e).cloned()
+        // (Not a virtual table: isCandidateForInOpt.)
+        is_candidate_for_in_opt(e)
+            .filter(|s| {
+                let t = s.src.as_deref().and_then(|l| l.a[0].tab.as_ref());
+                t.and_then(|t| super::exprinfo::with_tab(p.db, t, |t| !t.is_virtual()))
+                    .unwrap_or(false)
+            })
+            .cloned()
     } else {
         None
     };
@@ -2122,7 +2129,7 @@ fn find_compatible_in_rhs_subrtn(p: &mut Parse, e: &mut Expr, sig: &SubrtnSig) -
 
 /// `sqlite3CodeRhsOfIN`
 #[allow(clippy::too_many_lines)]
-fn code_rhs_of_in(p: &mut Parse, e: &mut Expr, i_tab: i32, allow_bloom: bool) {
+pub(crate) fn code_rhs_of_in(p: &mut Parse, e: &mut Expr, i_tab: i32, allow_bloom: bool) {
     let mut allow_bloom = allow_bloom;
     let mut addr_once = 0;
     let mut sig: Option<SubrtnSig> = None;

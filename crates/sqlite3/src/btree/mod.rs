@@ -1966,6 +1966,13 @@ impl Btree {
         if amt as usize <= local.len() {
             return Ok(local[..amt as usize].to_vec());
         }
+        // sqlite3VdbeMemFromBtree
+        if u64::from(amt) >= crate::malloc::MAX_ALLOCATION_SIZE {
+            return Err(ErrorCode::NOMEM);
+        }
+        if u64::from(amt) > self.max_record_size() as u64 {
+            return Err(ErrorCode::CORRUPT);
+        }
         let mut buf = vec![0u8; amt as usize];
         self.payload(c, 0, &mut buf)?;
         Ok(buf)
