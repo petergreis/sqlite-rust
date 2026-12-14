@@ -16,10 +16,27 @@ fn lib_dir() -> PathBuf {
     exe.parent().and_then(Path::parent).unwrap().to_path_buf()
 }
 
+/// Build the C library (`cargo test` builds only the Rust library of this
+/// crate, not its static and shared libraries), with the test's profile,
+/// into the same target directory.
+fn build_c_library(libs: &Path) {
+    let mut cmd = Command::new(env!("CARGO"));
+    cmd.args(["build", "--quiet", "-p", "sqlite3-capi"]);
+    if libs.file_name().is_some_and(|n| n == "release") {
+        cmd.arg("--release");
+    }
+    if let Some(target) = libs.parent() {
+        cmd.env("CARGO_TARGET_DIR", target);
+    }
+    let st = cmd.status().expect("running cargo");
+    assert!(st.success(), "cargo build -p sqlite3-capi failed");
+}
+
 #[test]
 fn c_program_matches_c_sqlite() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let libs = lib_dir();
+    build_c_library(&libs);
     let tmp = std::env::temp_dir().join(format!("capi-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(tmp.join("d")).unwrap();
