@@ -158,6 +158,7 @@ Conventions:
 
 | C | Rust |
 |---|---|
+| FTS3 and FTS4 (`SQLITE_ENABLE_FTS3`, `SQLITE_ENABLE_FTS4`) | `ext::fts3::init(&mut db)` |
 | FTS5 (`SQLITE_ENABLE_FTS5`) | `ext::fts5::init(&mut db)` |
 | R-Tree (`SQLITE_ENABLE_RTREE`) | `ext::rtree::init(&mut db)`; `Connection::rtree_geometry_callback`, `Connection::rtree_query_callback` |
 | Geopoly (`SQLITE_ENABLE_GEOPOLY`) | `ext::rtree::geopoly::init(&mut db)` |

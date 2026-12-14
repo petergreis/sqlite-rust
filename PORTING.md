@@ -1690,6 +1690,69 @@ GLOB with `trigram`, locales, tokendata, `fts5vocab`, `highlight()`,
 function of the extension API and a tokenizer with synonyms, in each
 detail mode.
 
+#### 8e: FTS3 and FTS4 ✅
+
+Opt-in like FTS5: `sqlite3::ext::fts3::init(&mut db)` (`sqlite3Fts3Init`)
+registers the `fts3`, `fts4`, `fts4aux` and `fts3tokenize` modules, the
+tokenizers `simple`, `porter` and `unicode61`, the `fts3_tokenizer()`
+function, and overloads `snippet()`, `offsets()`, `matchinfo()` and
+`optimize()`.  It returns the connection's `Fts3Global`, which holds the
+tokenizer modules by name (C's hash table of module pointers).  A
+tokenizer is a `TokenizerModule`/`Tokenizer`/`TokenCursor` trait object.
+
+| C | Rust | Status | Notes |
+|---|---|---|---|
+| `fts3_tokenizer.c` | `src/ext/fts3/mod.rs` | ✅ | `fts3_tokenizer()`, the parsing of `tokenize=` arguments. |
+| `fts3_tokenizer1.c`, `fts3_porter.c`, `fts3_unicode.c` | `src/ext/fts3/tokenizer.rs` | ✅ | `simple`, `porter` (its stemmer word for word) and `unicode61` with its options. |
+| `fts3_unicode2.c` | `src/ext/fts3/unicode.rs` | ✅ | The alphanumeric and diacritic tables; case folding is FTS5's (the same table). |
+| `fts3_expr.c` | `src/ext/fts3/expr.rs` | ✅ | The parser and the rebalancing of the tree, in an arena. |
+| `fts3.c` | `src/ext/fts3/main.rs`, `eval.rs`, `doclist.rs` | ✅ | The module and cursors; the evaluation of queries (incremental doclists, deferred tokens, NEAR, the statistics and position lists of the auxiliary functions); varints, position lists and doclist merges. |
+| `fts3_write.c` | `src/ext/fts3/write.rs`, `table.rs` | ✅ | Pending terms, segment readers and writers, merges, incremental merge (`merge=`, `automerge=`), `optimize`, `rebuild`, `integrity-check`, `xUpdate`. |
+| `fts3_snippet.c` | `src/ext/fts3/snippet.rs` | ✅ | `snippet()`, `offsets()`, `matchinfo()` with every format character. |
+| `fts3_aux.c` | `src/ext/fts3/aux.rs` | ✅ | |
+| `fts3_tokenize_vtab.c` | `src/ext/fts3/tokenize_vtab.rs` | ✅ | Tokenizes the input when the cursor is filtered. |
+| `fts3_term.c`, `fts3_test.c` | `src/ext/fts3/term.rs`, `tokenizer.rs` | ✅ | Test builds only: `fts4term`, the test tokenizer, `fts3_exprtest()`, `fts3_tokenizer_test()`; on with `set_test_interface(true)`, as the TCL harness does. |
+
+A table's state (`Fts3Table`) is an `Arc<Mutex<..>>` shared by the table
+and its cursors, and a cursor's by the cursor and the auxiliary
+functions, which find it through the hidden column (C's `fts3cursor`
+pointer).  A method holds the table's lock while it works; SQL it runs
+that comes back to the same table (a content table that is a view of
+it) finds the lock held and fails, which is C's `bLock`.  Where C works
+on lists in place the port keeps the effect: `fts3EvalNearTrim` trims a
+phrase's position list in the doclist it lies in, or in the node of the
+segment reader it came from, which a restarted phrase reads again (the
+`offsets()` of a NEAR query show only the near positions because of
+that).
+
+Differences: `fts3_tokenizer()` hands out and takes back C pointers to
+tokenizer modules as 8-byte blobs; here a module is a handle, the number
+of the order in which the process first saw it, in 8 little-endian bytes
+(the C server of the harness does the same).  C's `xSavepoint` flushes
+the pending terms by running `INSERT INTO t(t) VALUES('flush')`, which
+would reach the table's own methods while they are locked; the port
+calls the flush and copies the statement's effects on the connection
+(the change count, a last rowid of 0).  The incremental loading of
+large segment nodes (`fts3SegReaderIncrRead`) is left out: no caller
+asks for it in C.
+
+`PRAGMA compile_options` now lists `ENABLE_FTS3` and `ENABLE_FTS4`.
+
+Tested by `tests/api_fts3.rs` against `tools/golden/api_fts3.c` (built
+with `SQLITE_ENABLE_FTS4`): four SQL scripts in `tests/data/fts3` that
+compare the shadow tables (`%_segdir` roots, `%_segments` blocks, `%_stat`,
+`%_docsize`) byte for byte through inserts, deletes, updates, merges,
+`automerge=`, `merge=`, `optimize`, `rebuild` and `integrity-check`;
+queries of every kind with their errors; `snippet()`, `offsets()` and
+`matchinfo()` in each format; `fts4aux`; contentless, external-content,
+`languageid` and `notindexed` tables; the bad options; and
+`fts3tokenize` with each tokenizer.  The 115 FTS3 and FTS4 test files of
+the TCL suite (below) replay to their end, their full logs too
+(`fts3rnd` alone is 11 million frames).  Parts of a few of them fail
+alike on both sides, as the harness lacks testfixture commands they use
+(the malloc fault simulation of `fts3cov`, `register_fs_module`,
+`register_schema_module`, the `amatch` extension, `sqlite3_prepare16`).
+
 ### Phase 9: the TCL test suite (in progress)
 
 There are 1,199 `.test` files in `test/`, plus those in `ext/`.  Many use
@@ -1711,8 +1774,10 @@ port (`tools/tcltest/README.md`):
   `known_differences.txt` must get at least as far as listed.
 
 The recording covers the 1,198 files of `test/` (all but `bigsort.test`)
-and the 27 R-Tree and Geopoly files of `ext/rtree`, with the C library
-built with FTS5, R-Tree and Geopoly as the port has them.  The harness has
+the 27 R-Tree and Geopoly files of `ext/rtree` and the 148 FTS5 files of
+`ext/fts5/test` (1,373 logs), with the C library built with FTS3, FTS4,
+FTS5, R-Tree and Geopoly as the port has them (the FTS3 and FTS4 tests are
+in `test/`).  The harness has
 the database commands of `tclsqlite.c` (with the authorizer, backup,
 restore, serialize and deserialize) and, from `test1.c`, the statement API
 (`sqlite3_prepare*`, `sqlite3_step`, `sqlite3_column_*`,

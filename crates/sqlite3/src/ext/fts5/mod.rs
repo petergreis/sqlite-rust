@@ -25,7 +25,7 @@ mod index;
 mod main;
 mod storage;
 mod tokenize;
-mod unicode;
+pub(crate) mod unicode;
 mod unicode_tables;
 mod vocab;
 

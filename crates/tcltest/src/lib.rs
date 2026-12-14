@@ -277,6 +277,7 @@ fn with_two_dbs<R>(
 /// (tclsqlite's backup and restore), with the auto-extensions.
 pub(crate) fn open_aux(file: &str, flags: u32) -> Result<Connection, (ErrorCode, String)> {
     let mut db = Connection::open_v2(file, OpenFlags(flags), None)?;
+    let _ = sqlite3::ext::fts3::init(&mut db);
     if let Ok(g) = sqlite3::ext::fts5::init(&mut db) {
         sqlite3::ext::fts5::register_debug_functions(&mut db, &g);
     }
@@ -421,8 +422,10 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                 (!vfs.is_empty()).then_some(vfs.as_str()),
             ) {
                 Ok(mut db) => STATE.with(|st| {
-                    // The extensions C has built in (sqlite3BuiltinExtensions),
-                    // FTS5 with its debugging functions (SQLITE_FTS5_DEBUG).
+                    // The extensions C has built in (sqlite3BuiltinExtensions):
+                    // FTS3 (with the interfaces of a test build), and FTS5
+                    // with its debugging functions (SQLITE_FTS5_DEBUG).
+                    let _ = sqlite3::ext::fts3::init(&mut db);
                     let g = sqlite3::ext::fts5::init(&mut db).ok();
                     if let Some(g) = &g {
                         sqlite3::ext::fts5::register_debug_functions(&mut db, g);
@@ -1544,6 +1547,64 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                 .is_err();
             vec![s("ok"), int(i64::from(rc))]
         }
+        b"fts3paren" => {
+            // sqlite3_fts3_enable_parentheses (a variable in a test build).
+            if f.get(1).map(|x| &x[..]) == Some(b"set") {
+                sqlite3::ext::fts3::set_enable_parentheses(num(&f, 2) != 0);
+            }
+            vec![
+                s("ok"),
+                int(i64::from(sqlite3::ext::fts3::enable_parentheses())),
+            ]
+        }
+        b"fts3incr" => {
+            // fts3_configure_incr_load: C never loads incrementally, so
+            // the values only need keeping.
+            let old = FTS3_INCR.with(|x| x.get());
+            if f.len() >= 3 {
+                FTS3_INCR.with(|x| x.set((num(&f, 1) as i32, num(&f, 2) as i32)));
+            }
+            vec![s("ok"), int(i64::from(old.0)), int(i64::from(old.1))]
+        }
+        b"f3rank" => {
+            // install_fts3_rank_function
+            let h = num(&f, 1) as usize;
+            with_db(h, lent, |db| {
+                let imp =
+                    sqlite3::vdbe::func::FuncImpl::Scalar(std::sync::Arc::new(testfunc::rank_func));
+                let _ = db.create_function("rank", -1, 1, imp, false);
+                vec![s("ok")]
+            })
+            .unwrap_or_else(err_unknown)
+        }
+        b"dropmods" => {
+            // sqlite3_drop_modules
+            let h = num(&f, 1) as usize;
+            let names: Vec<String> = (2..f.len())
+                .map(|i| String::from_utf8_lossy(&f[i]).into_owned())
+                .collect();
+            with_db(h, lent, |db| {
+                let keep: Vec<&str> = names.iter().map(String::as_str).collect();
+                db.drop_modules(if f.len() > 2 { Some(&keep[..]) } else { None });
+                vec![s("ok")]
+            })
+            .unwrap_or_else(err_unknown)
+        }
+        b"stmtjournal" => {
+            // uses_stmt_journal
+            let h = num(&f, 1) as usize;
+            with_stmt(h, lent, |st, _db| {
+                vec![s("ok"), int(i64::from(st.vdbe().uses_stmt_journal))]
+            })
+            .unwrap_or_else(err_unknown)
+        }
+        b"fts3testtok" => {
+            // fts3_test_tokenizer: the handle of the test tokenizer.
+            let m: std::sync::Arc<dyn sqlite3::ext::fts3::tokenizer::TokenizerModule> =
+                FTS3_TEST_TOK.with(|x| x.clone());
+            let h = sqlite3::ext::fts3::module_handle(Some(&m));
+            vec![s("ok"), tagged(b'b', Some(h.to_le_bytes().to_vec()))]
+        }
         c if c.starts_with(b"f5t") => fts5::request(c, &f, lent).unwrap_or_else(err_unknown),
         _ => err_unknown(),
     };
@@ -1608,6 +1669,15 @@ fn serve_until_ret(lent: &mut Lent<'_>) -> Option<Frame> {
     None
 }
 
+thread_local! {
+    /// The chunk size and threshold `fts3_configure_incr_load` sets.
+    static FTS3_INCR: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((4 * 1024, 4 * 1024 * 4)) };
+    /// The module of `fts3_test_tokenizer` (one object, as C's static
+    /// module, so its handle stays the same).
+    static FTS3_TEST_TOK: std::sync::Arc<dyn sqlite3::ext::fts3::tokenizer::TokenizerModule> =
+        std::sync::Arc::new(sqlite3::ext::fts3::tokenizer::TestModule);
+}
+
 /// Serve all the requests of `io`.
 pub fn serve(io: Box<dyn Io>) {
     // As server.c: "now" is 2026-12-12 12:00:00 UTC, in the UTC time zone.
@@ -1620,6 +1690,10 @@ pub fn serve(io: Box<dyn Io>) {
     // (A new process each time in C.)
     sqlite3::os::simulate::reset();
     fts5::reset();
+    sqlite3::ext::fts3::set_test_interface(true);
+    sqlite3::ext::fts3::set_enable_parentheses(false);
+    sqlite3::ext::fts3::reset_handles();
+    FTS3_INCR.with(|x| x.set((4 * 1024, 4 * 1024 * 4)));
     IO.with(|x| *x.borrow_mut() = Some(io));
     let mut lent: Lent<'_> = None;
     serve_until_ret(&mut lent);

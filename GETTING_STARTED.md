@@ -209,6 +209,7 @@ JSON (`json_*`, `->`, `->>`, `jsonb_*`, `json_each`, `json_tree`) and
 the same as an `SQLITE_ENABLE_*` build does at open:
 
 ```rust
+sqlite3::ext::fts3::init(&mut db).expect("fts3"); // FTS3 and FTS4 full-text search
 sqlite3::ext::fts5::init(&mut db).expect("fts5"); // FTS5 full-text search
 sqlite3::ext::rtree::init(&mut db);           // R-Tree
 sqlite3::ext::rtree::geopoly::init(&mut db);  // Geopoly

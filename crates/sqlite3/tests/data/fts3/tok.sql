@@ -1,0 +1,15 @@
+CREATE VIRTUAL TABLE tk USING fts3tokenize(simple);
+SELECT token, start, end, position FROM tk WHERE input = 'Hello, World! 123 abc-def';
+CREATE VIRTUAL TABLE tp USING fts3tokenize(porter);
+SELECT token FROM tp WHERE input = 'running jumped happily generalization relational conditional';
+CREATE VIRTUAL TABLE tu USING fts3tokenize(unicode61, "remove_diacritics=1");
+SELECT token, start, end FROM tu WHERE input = 'Él está aquí Ünïcödé ÆØÅ';
+CREATE VIRTUAL TABLE tu2 USING fts3tokenize(unicode61, "tokenchars=-", "separators=x");
+SELECT token FROM tu2 WHERE input = 'abc-def gxh';
+CREATE VIRTUAL TABLE tn USING fts3tokenize(nosuch);
+CREATE VIRTUAL TABLE u USING fts4(x, tokenize=unicode61 "remove_diacritics=2");
+INSERT INTO u VALUES('Ça va très bien, Ångström');
+SELECT count(*) FROM u WHERE u MATCH 'tres';
+SELECT count(*) FROM u WHERE u MATCH 'angstrom';
+SELECT * FROM tk WHERE input = '';
+SELECT * FROM tk;

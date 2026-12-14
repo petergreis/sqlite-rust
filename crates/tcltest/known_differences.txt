@@ -1,13 +1,13 @@
 # Logs that do not replay to their end yet: the name, then the number of
 # frames the port matches.  tests/replay.rs fails if a log gets less far.
-mmap3 151
+mmap3 153
 # Memory-mapped I/O is not ported: mmap1 reads its pages through the pager
 # cache (other cache statistics), and in mmapfault the cache of 5 pages
 # spills at another write, where the injected "disk full" error lands.
-mmap1 559
-mmapfault 2117
-walvfs 341
+mmap1 561
+mmapfault 2119
+walvfs 343
 # The port has no lookaside allocator and does not measure memory per
 # connection: sqlite3_db_status gives 0 for those (PORTING.md).
-dbstatus 29
-lookaside 59
+dbstatus 31
+lookaside 61

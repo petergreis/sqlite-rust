@@ -44,7 +44,7 @@ pub(super) fn is_diacritic(c: i32) -> bool {
 
 /// `sqlite3Fts5UnicodeFold`: the folded (lower case) form of `c`, without
 /// diacritics if `remove_diacritic` is 1 (simple) or 2 (complex too).
-pub(super) fn fold(c: i32, e_remove: i32) -> i32 {
+pub(crate) fn fold(c: i32, e_remove: i32) -> i32 {
     let mut ret = c;
     if c < 128 {
         if (b'A' as i32..=b'Z' as i32).contains(&c) {

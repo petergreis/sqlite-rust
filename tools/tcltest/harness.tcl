@@ -707,7 +707,7 @@ check 1 columnmetadata 0 compileoption_diags 1 complete 1 compound 1
 configslower 1.0 conflict 1 crashtest 0 cte 1 curdir 1 cursorhints 0
 datetime 1 debug 0 decltype 1 default_autovacuum 0 default_ckptfullfsync 0
 deprecated 1 deserialize 1 direct_read 1 dirsync 1 diskio 1 explain 1
-fast_secure_delete 0 floatingpoint 1 foreignkey 1 fts3 0 fts3_unicode 0
+fast_secure_delete 0 floatingpoint 1 foreignkey 1 fts3 1 fts3_unicode 1
 fts4_deferred 1 fts5 1 geopoly 1 gettable 1 has_codec 0 hiddencolumns 0
 icu 0 icu_collations 0 incrblob 1 integrityck 1 json1 1 legacyformat 0
 lfs 1 like_match_blobs 1 like_opt 1 load_ext 0 localtime 1
@@ -848,6 +848,7 @@ set ::argv0 [file normalize $::H(testfile)]
 # Plain tclsh has no testfixture-specific `puts` behaviour to keep.
 source [file join [file dirname [info script]] testapi.tcl]
 source [file join [file dirname [info script]] fts5.tcl]
+source [file join [file dirname [info script]] fts3.tcl]
 # The simulated I/O errors (test2.c links these variables to the library's
 # sqlite3_io_error_* globals): each read and write goes to the server.
 # btree_from_db and btree_pager_stats (test3.c): a b-tree is named by its

@@ -302,3 +302,45 @@ pub(crate) fn register(db: &mut Connection) {
         }
     }
 }
+
+/// `rankfunc` of test_func.c (`install_fts3_rank_function`): a score from
+/// the matchinfo() blob and a weight for each column.
+pub(crate) fn rank_func(ctx: &mut FuncContext<'_>, argv: &mut [Mem]) {
+    let n_val = argv.len();
+    if n_val < 1 {
+        ctx.result_error(b"wrong number of arguments to function rank()");
+        return;
+    }
+    let blob = argv[0].value_blob().map(<[u8]>::to_vec).unwrap_or_default();
+    let mi: Vec<i32> = blob
+        .chunks_exact(4)
+        .map(|c| i32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+        .collect();
+    let n_mi = mi.len() as i64;
+    let (mut n_phrase, mut n_col) = (0i64, 0i64);
+    if n_mi >= 2 {
+        n_phrase = i64::from(mi[0]);
+        n_col = i64::from(mi[1]);
+    }
+    if n_mi != 2 + 3 * n_col * n_phrase {
+        ctx.result_error(b"invalid matchinfo blob passed to function rank()");
+        return;
+    }
+    if n_val as i64 != 1 + n_col {
+        ctx.result_error(b"wrong number of arguments to function rank()");
+        return;
+    }
+    let mut score = 0.0f64;
+    for ip in 0..n_phrase {
+        let base = (2 + ip * n_col * 3) as usize;
+        for ic in 0..n_col as usize {
+            let hits = mi[base + 3 * ic];
+            let global = mi[base + 3 * ic + 1];
+            let weight = argv[ic + 1].real_value();
+            if hits > 0 {
+                score += (f64::from(hits) / f64::from(global)) * weight;
+            }
+        }
+    }
+    ctx.result_double(score);
+}

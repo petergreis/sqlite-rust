@@ -15,6 +15,11 @@ extern int sqlite3_io_error_pending, sqlite3_io_error_hit, sqlite3_io_error_hard
   sqlite3_io_error_persist, sqlite3_io_error_benign, sqlite3_diskfull_pending,
   sqlite3_diskfull;
 int tcltest_pager_stats(sqlite3*, int, int*);
+int tcltest_uses_stmt_journal(sqlite3_stmt*);
+/* FTS3 test hooks (ioerr_patch.py, -DTCLTEST_FTS3). */
+extern int sqlite3_fts3_enable_parentheses, test_fts3_node_chunksize,
+  test_fts3_node_chunk_threshold;
+sqlite3_int64 tcltest_fts3_test_tokenizer(void);
 #include <stdio.h>
 #include <errno.h>
 #include <sys/uio.h>
@@ -497,6 +502,32 @@ static int handle(Frame *f){
     }else{
       fr_str(&o,"ok"); for(i=0; i<11; i++) fr_int(&o, a[i]);
     }
+  }else if(!strcmp(c,"fts3paren")){   /* fts3paren get | fts3paren set V */
+    /* sqlite_fts3_enable_parentheses (a variable test1.c links). */
+    if( !strcmp(f->z[1],"set") ) sqlite3_fts3_enable_parentheses = atoi(f->z[2]);
+    fr_str(&o,"ok"); fr_int(&o, sqlite3_fts3_enable_parentheses);
+  }else if(!strcmp(c,"fts3incr")){    /* fts3incr ?CHUNKSIZE THRESHOLD? */
+    /* fts3_configure_incr_load (fts3_test.c): the old values. */
+    fr_str(&o,"ok"); fr_int(&o, test_fts3_node_chunksize);
+    fr_int(&o, test_fts3_node_chunk_threshold);
+    if( f->n>=3 ){
+      test_fts3_node_chunksize = atoi(f->z[1]);
+      test_fts3_node_chunk_threshold = atoi(f->z[2]);
+    }
+  }else if(!strcmp(c,"f3rank")){      /* install_fts3_rank_function DB */
+    sqlite3_create_function(getdb(f,1), "rank", -1, SQLITE_UTF8, 0, tfRankFunc, 0, 0);
+    fr_str(&o,"ok");
+  }else if(!strcmp(c,"dropmods")){    /* sqlite3_drop_modules DB ?NAME...? */
+    const char *az[64]; int i, n = 0;
+    for(i=2; i<f->n && n<63; i++) az[n++] = f->z[i];
+    az[n] = 0;
+    sqlite3_drop_modules(getdb(f,1), f->n>2 ? az : 0);
+    fr_str(&o,"ok");
+  }else if(!strcmp(c,"stmtjournal")){ /* uses_stmt_journal STMT */
+    fr_str(&o,"ok"); fr_int(&o, tcltest_uses_stmt_journal(getst(f,1)));
+  }else if(!strcmp(c,"fts3testtok")){ /* fts3_test_tokenizer: its handle */
+    sqlite3_int64 h = tcltest_fts3_test_tokenizer();
+    fr_str(&o,"ok"); fr_tagged(&o, 'b', (const char*)&h, 8);
   }else if(!strcmp(c,"ioerr")){       /* ioerr get NAME | ioerr set NAME VALUE */
     /* The simulated I/O errors (test2.c links these to TCL variables). */
     static const char *azName[] = { "pending", "hit", "hardhit", "persist",

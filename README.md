@@ -6,10 +6,10 @@ ported from is in `../sqlite-src-3540100`.
 **Status: the library is complete for Unix (phases 1 to 8 of
 [PORTING.md](PORTING.md)); Phase 9, running SQLite's TCL test suite
 against it, is under way.**  The SQL engine, the b-tree, the pager and WAL,
-the Unix VFS, JSON, FTS5, R-Tree, Geopoly, `dbstat` and `carray()` are
+the Unix VFS, JSON, FTS3/FTS4, FTS5, R-Tree, Geopoly, `dbstat` and `carray()` are
 ported.  The files the port writes are byte-identical to C's, and it shares
 live databases with C SQLite processes.  About 760,000 test cases of
-SQLite's own TCL suite (with its R-Tree and FTS5 tests) run through a C
+SQLite's own TCL suite (with its FTS3, R-Tree and FTS5 tests) run through a C
 build and this port of the same test server, and every reply is compared.  For 21,500 statements taken from SQLite's
 tests, the port generates the same bytecode as C.
 
@@ -47,7 +47,7 @@ crates/sqlite3/             the library (no unsafe)
   src/vdbe/                 vdbe*.c, vdbesort.c, vdbeblob.c, the VDBE and sqlite3_stmt
   src/sql/                  the SQL front end and built-in functions: parse.y, build.c,
                             select.c, where*.c, expr.c, func.c, date.c, json.c, window.c, ...
-  src/ext/                  FTS5, R-Tree and Geopoly
+  src/ext/                  FTS3/FTS4, FTS5, R-Tree and Geopoly
   src/connection.rs, open.rs, dbconfig.rs, hooks.rs   main.c and friends
   src/vtab.rs               the virtual-table traits
   tests/golden_*.rs         compare with output from the C functions
