@@ -84,7 +84,12 @@ fn connection_api_as_c() {
     ] {
         op_line(o, uri, uri, flags);
     }
-    let real = format!("file://localhost{}/u2.db?p=%41%42", dir.display());
+    // (A URI path is absolute, with '/' separators: "/C:/..." on Windows.)
+    let mut d = dir.display().to_string().replace('\\', "/");
+    if !d.starts_with('/') {
+        d.insert(0, '/');
+    }
+    let real = format!("file://localhost{d}/u2.db?p=%41%42");
     op_line(o, "file://localhost/tmp/ap/u2.db?p=%41%42", &real, 0x46);
     for (uri, flags) in [
         ("file:u%31.db?p&q=2", 0x46),

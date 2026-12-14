@@ -321,9 +321,12 @@ pub fn vdbe_commit(db: &mut Connection, err_msg: &mut Option<Vec<u8>>) -> Result
     if need_xcommit && db.call_commit_hook() {
         return Err(ErrorCode::CONSTRAINT_COMMITHOOK);
     }
+    // (`sqlite3BtreeGetFilename`: empty for an in-memory database, which
+    // so never gets a super-journal.)
     let main_file = db.dbs[0]
         .bt
         .as_ref()
+        .filter(|bt| !bt.pager().is_mem_db())
         .map(|bt| bt.pager().filename().path.clone())
         .unwrap_or_default();
     if main_file.is_empty() || n_trans <= 1 {

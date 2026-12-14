@@ -2018,6 +2018,10 @@ Running these found differences in the port, now fixed:
 * `pager_write_pagelist` after a failed page write: C still updates the
   file version, the file size, the write counter and the backups, then
   stops; the port stopped at once.
+* A transaction over several attached files with an in-memory main
+  database named its super-journal ":memory:-mj..." (an invalid name on
+  Windows); as in C (`sqlite3BtreeGetFilename`), an in-memory main
+  database has no file name, and each file commits on its own.
 * `sqlite3OsSync` makes no call when its flags are 0 (`synchronous=OFF`);
   the port synced the WAL header anyway (`os::os_sync` now).
 * A commit through a super-journal ends each file's transaction with the

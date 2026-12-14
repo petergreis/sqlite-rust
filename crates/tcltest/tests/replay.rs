@@ -3,6 +3,10 @@
 //! in `known_differences.txt`, which must get at least as far as the
 //! number of frames listed there (so a fix shows up as progress, and a
 //! regression as a failure).
+//!
+//! A few logs read the recording machine itself (the root directory, a
+//! file created at `/` as root).  With `TCLTEST_OTHER_MACHINE` set (CI
+//! does), `machine_dependent.txt` adds them to the known differences.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -10,16 +14,28 @@ use std::path::Path;
 #[test]
 fn tcl_suite() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let known: BTreeMap<String, usize> =
-        std::fs::read_to_string(root.join("known_differences.txt"))
-            .unwrap_or_default()
-            .lines()
-            .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
-            .filter_map(|l| {
-                let mut w = l.split_whitespace();
-                Some((w.next()?.to_string(), w.next()?.parse().ok()?))
-            })
-            .collect();
+    let machine: Vec<String> = std::fs::read_to_string(root.join("machine_dependent.txt"))
+        .unwrap_or_default()
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .filter_map(|l| l.split_whitespace().next().map(str::to_string))
+        .collect();
+    let mut lists = vec!["known_differences.txt"];
+    if std::env::var_os("TCLTEST_OTHER_MACHINE").is_some() {
+        lists.push("machine_dependent.txt");
+    }
+    let known: BTreeMap<String, usize> = lists
+        .iter()
+        .map(|f| std::fs::read_to_string(root.join(f)).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut w = l.split_whitespace();
+            Some((w.next()?.to_string(), w.next()?.parse().ok()?))
+        })
+        .collect();
     let mut logs: Vec<_> = std::fs::read_dir(root.join("logs"))
         .expect("the logs directory")
         .filter_map(Result::ok)
@@ -48,6 +64,7 @@ fn tcl_suite() {
         let r = tcltest::replay_in_dir(&name, &data);
         match (r.mismatch, known.get(&name)) {
             (None, None) => n_ok += 1,
+            (None, Some(_)) if machine.contains(&name) => n_ok += 1,
             (None, Some(_)) => {
                 n_ok += 1;
                 progress.push(format!(

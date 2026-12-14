@@ -1,0 +1,9 @@
+# Logs that read the machine they were recorded on, so on another machine
+# they stop early: the name, then the frames that match elsewhere.  Used
+# only with TCLTEST_OTHER_MACHINE set (CI); on the recording machine they
+# replay to their end.
+#
+# e_uri-4.2 creates /test.db, which needs root as the recording had.
+e_uri 259
+# vtabH-3 lists the root directory with the fstree virtual table.
+vtabH 431
