@@ -2393,14 +2393,13 @@ fn expr_code_in(p: &mut Parse, e: &mut Expr, dest_if_false: i32, dest_if_null: i
             p.vdbe().add_op3(op::COPY, orig + i as i32, r_lhs + m, 0);
         }
     }
-    let dest_step2;
     let mut dest_step6 = 0;
-    if dest_if_null == dest_if_false {
-        dest_step2 = dest_if_false;
+    let dest_step2 = if dest_if_null == dest_if_false {
+        dest_if_false
     } else {
         dest_step6 = p.make_label();
-        dest_step2 = dest_step6;
-    }
+        dest_step6
+    };
     for (i, &m) in ai_map.iter().enumerate() {
         if p.n_err > 0 {
             return;

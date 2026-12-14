@@ -148,10 +148,9 @@ impl Bitvec {
             Repr::Hash { n_set, table } => {
                 let mut h = bitvec_hash(i);
                 let v = i + 1;
-                let need_rehash;
-                if table[h as usize] == 0 {
+                let need_rehash = if table[h as usize] == 0 {
                     // No collision: add it unless that would fill the table.
-                    need_rehash = *n_set >= BITVEC_NINT - 1;
+                    *n_set >= BITVEC_NINT - 1
                 } else {
                     // Collision: is it already present?  Find a free slot.
                     loop {
@@ -166,8 +165,8 @@ impl Bitvec {
                             break;
                         }
                     }
-                    need_rehash = true;
-                }
+                    true
+                };
                 if need_rehash && *n_set >= BITVEC_MXHASH {
                     // Too full: turn this node into a tree and re-insert.
                     let old: Vec<u32> = table.iter().copied().filter(|&x| x != 0).collect();

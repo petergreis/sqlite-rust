@@ -1723,9 +1723,7 @@ impl Rtree {
     ) -> Result<(), ErrorCode> {
         let _ = n;
         for x in [left, right] {
-            for b in &mut self.node_mut(x).data {
-                *b = 0;
-            }
+            self.node_mut(x).data.fill(0);
         }
         let (mut lb, mut rb) = self.split_node_startree(cells, left, right);
         ok(self.node_write(db, right))?;

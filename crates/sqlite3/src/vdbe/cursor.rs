@@ -315,8 +315,7 @@ pub fn column(
         break;
     }
 
-    let t;
-    if c.n_hdr_parsed as usize <= p2 {
+    let t = if c.n_hdr_parsed as usize <= p2 {
         if c.i_hdr_offset < c.a_offset[0] || fresh {
             // Read more of the header.
             let owned;
@@ -370,10 +369,10 @@ pub fn column(
                 None => Mem::null(),
             });
         }
-        t = c.a_type[p2];
+        c.a_type[p2]
     } else {
-        t = c.a_type[p2];
-    }
+        c.a_type[p2]
+    };
 
     let start = c.a_offset[p2] as usize;
     let end = c.a_offset[p2 + 1] as usize;

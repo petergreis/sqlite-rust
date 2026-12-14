@@ -1200,11 +1200,10 @@ impl Fts5Iter {
         let p1 = &self.seg[i1];
         let p2 = &self.seg[i2];
         let mut res_eq = false;
-        let i_res;
-        if p1.leaf.is_none() {
-            i_res = i2;
+        let i_res = if p1.leaf.is_none() {
+            i2
         } else if p2.leaf.is_none() {
-            i_res = i1;
+            i1
         } else {
             let mut res = match p1.term.cmp(&p2.term) {
                 std::cmp::Ordering::Less => -1,
@@ -1223,8 +1222,12 @@ impl Fts5Iter {
                     1
                 };
             }
-            i_res = if res < 0 { i1 } else { i2 };
-        }
+            if res < 0 {
+                i1
+            } else {
+                i2
+            }
+        };
         self.first[i_out].b_term_eq = res_eq;
         self.first[i_out].i_first = i_res as u16;
         0

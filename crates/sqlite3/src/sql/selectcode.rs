@@ -1403,13 +1403,12 @@ fn merge_key_info(p: &mut Parse, s: &mut Select, n_extra: usize) -> crate::vdbe:
                 usize::from(it.i_order_by_col),
             )
         };
-        let c;
-        if has_collate {
+        let c = if has_collate {
             let e = s.order_by.as_ref().expect("an ORDER BY").a[i]
                 .expr
                 .clone()
                 .expect("a term");
-            c = super::codegen::expr_coll(p, &e);
+            super::codegen::expr_coll(p, &e)
         } else {
             let enc = p.db.enc;
             let cc = multi_select_coll(p, s, col.wrapping_sub(1))
@@ -1418,8 +1417,8 @@ fn merge_key_info(p: &mut Parse, s: &mut Select, n_extra: usize) -> crate::vdbe:
             let ob = s.order_by.as_deref_mut().expect("an ORDER BY");
             let t = ob.a[i].expr.take().expect("a term");
             ob.a[i].expr = Some(super::resolve::add_collate_string(p, t, name.as_bytes()));
-            c = Some(cc);
-        }
+            Some(cc)
+        };
         k.coll[i] = c;
         k.sort_flags[i] = s.order_by.as_ref().expect("an ORDER BY").a[i].sort_flags;
     }

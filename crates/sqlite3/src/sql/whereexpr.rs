@@ -783,8 +783,7 @@ pub fn expr_analyze(a: &mut Analysis, wc: &mut WhereClause, idx_term: usize) {
         }
         if let (Some((c, col)), false) = (right_ix, right_fixed) {
             let mut e_extra_op = 0;
-            let target;
-            if wc.a[idx_term].left_cursor >= 0 {
+            let target = if wc.a[idx_term].left_cursor >= 0 {
                 let dup = super::expr::expr_dup(&wc.a[idx_term].expr);
                 let i_new = clause_insert(wc, dup, term::VIRTUAL | term::DYNAMIC, None);
                 mark_term_as_child(wc, i_new, idx_term);
@@ -796,10 +795,10 @@ pub fn expr_analyze(a: &mut Analysis, wc: &mut WhereClause, idx_term: usize) {
                     wc.a[idx_term].e_operator |= wo::EQUIV;
                     e_extra_op = wo::EQUIV;
                 }
-                target = i_new;
+                i_new
             } else {
-                target = idx_term;
-            }
+                idx_term
+            };
             let mut ex = std::mem::replace(&mut wc.a[target].expr, Box::new(Expr::new(0)));
             expr_commute(a.p, &mut ex);
             let new_op = ex.op;

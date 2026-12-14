@@ -2561,9 +2561,8 @@ fn extract_func(ctx: &mut FuncContext<'_>, argv: &mut [Mem], flags: u32) {
             return;
         };
         let zp = cstr(&path);
-        let j;
-        if zp.first() == Some(&b'$') {
-            j = p.lookup_step(0, &path, 1, 0);
+        let j = if zp.first() == Some(&b'$') {
+            p.lookup_step(0, &path, 1, 0)
         } else if flags & JSON_ABPATH != 0 {
             // The -> and ->> operators accept abbreviated paths: "x"
             // means "$.x" and an integer N means "$[N]".
@@ -2586,11 +2585,11 @@ fn extract_func(ctx: &mut FuncContext<'_>, argv: &mut [Mem], flags: u32) {
                 ab.push(b'"');
             }
             ab.push(0);
-            j = p.lookup_step(0, &ab, 0, 0);
+            p.lookup_step(0, &ab, 0, 0)
         } else {
             bad_path_error(ctx, &path, 0);
             return;
-        }
+        };
         if j < p.n_blob() {
             if argc == 2 {
                 if flags & JSON_JSON != 0 {
@@ -2883,20 +2882,19 @@ fn insert_into_blob(ctx: &mut FuncContext<'_>, argv: &mut [Mem], e_edit: u8, fla
         let Some(ax) = function_arg_to_blob(ctx, &mut argv[i + 1]) else {
             return;
         };
-        let rc;
-        if path[1] == 0 {
+        let rc = if path[1] == 0 {
             if e_edit == JEDIT_REPL || e_edit == JEDIT_SET {
                 let n = p.n_blob();
                 p.blob_edit(0, n, Some(&ax.blob), ax.n_blob());
             }
-            rc = 0;
+            0
         } else {
             p.e_edit = e_edit;
             p.ins = ax.blob;
             p.delta = 0;
             p.i_depth = 0;
-            rc = p.lookup_step(0, &path, 1, 0);
-        }
+            p.lookup_step(0, &path, 1, 0)
+        };
         i += 2;
         if rc == JSON_LOOKUP_NOTFOUND {
             continue;

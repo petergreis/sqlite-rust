@@ -1936,7 +1936,6 @@ pub fn insert(
     let mut i_reg_store = reg_data;
     #[allow(clippy::needless_range_loop)]
     for i in 0..n_col {
-        let k: usize;
         if i as i32 == i32::from(tab.i_pkey) {
             p.vdbe().add_op1(op::SOFT_NULL, i_reg_store);
             i_reg_store += 1;
@@ -1959,21 +1958,21 @@ pub fn insert(
                 continue;
             }
         }
-        if columns.is_some() {
+        let k: usize = if columns.is_some() {
             let j = tab_col_map[i];
             if j == 0 {
                 code_column_default(p, &tab, i, i_reg_store);
                 i_reg_store += 1;
                 continue;
             }
-            k = j - 1;
+            j - 1
         } else if n_column == 0 {
             code_column_default(p, &tab, i, i_reg_store);
             i_reg_store += 1;
             continue;
         } else {
-            k = i - n_hidden;
-        }
+            i - n_hidden
+        };
         if use_temp_table {
             p.vdbe().add_op3(op::COLUMN, src_tab, k as i32, i_reg_store);
         } else if select.is_some() {

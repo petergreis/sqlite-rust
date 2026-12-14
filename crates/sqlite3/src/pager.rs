@@ -2854,11 +2854,10 @@ impl<E: Default + Send + 'static> Pager<E> {
         if self.e_state <= READER {
             return Ok(());
         }
-        let rc;
-        if self.use_wal() {
+        let rc = if self.use_wal() {
             let r = self.savepoint(SAVEPOINT_ROLLBACK, -1);
             let r2 = self.end_transaction(self.set_super, false);
-            rc = r.and(r2);
+            r.and(r2)
         } else if !is_open(&self.jfd) || self.e_state == WRITER_LOCKED {
             let e_state = self.e_state;
             let r = self.end_transaction(false, false);
@@ -2870,10 +2869,10 @@ impl<E: Default + Send + 'static> Pager<E> {
                 self.e_state = ERROR;
                 return r;
             }
-            rc = r;
+            r
         } else {
-            rc = self.playback(false);
-        }
+            self.playback(false)
+        };
         self.pager_error(rc)
     }
 

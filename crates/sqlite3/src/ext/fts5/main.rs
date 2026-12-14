@@ -515,8 +515,7 @@ impl VTab for Fts5VTab {
             info.estimated_rows = 1;
             info.idx_flags |= scan_flag::UNIQUE;
         } else {
-            let n_est;
-            if n_seen_match > 0 {
+            let n_est = if n_seen_match > 0 {
                 info.estimated_cost = if b_seen_lt && b_seen_gt {
                     50000.0
                 } else if b_seen_lt || b_seen_gt {
@@ -529,7 +528,7 @@ impl VTab for Fts5VTab {
                     info.estimated_cost *= 2.5;
                     n /= 2;
                 }
-                n_est = n;
+                n
             } else {
                 info.estimated_cost = if b_seen_lt && b_seen_gt {
                     750000.0
@@ -538,8 +537,8 @@ impl VTab for Fts5VTab {
                 } else {
                     3000000.0
                 };
-                n_est = (info.estimated_cost / 4.0) as i64;
-            }
+                (info.estimated_cost / 4.0) as i64
+            };
             info.estimated_rows = n_est.max(1);
         }
         info.idx_num = idx_flags;
