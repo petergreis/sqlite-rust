@@ -13,10 +13,9 @@ A runnable version of every example is in
 ## Requirements
 
 * Rust 1.75 or later (`rustup update stable`).
-* Linux or macOS.  The Windows VFS is ported too, but it has only been
-  tested against a simulated Windows file system so far: treat Windows as
-  experimental until the Windows CI job (`.github/workflows/windows.yml`)
-  passes.
+* Linux, macOS or Windows.  Windows is newer: its VFS passes its own
+  tests in CI (`.github/workflows/windows.yml`), but the rest of the test
+  suite was written on Unix and is not yet required to pass there.
 * No C compiler and no C SQLite are needed.  The library is all Rust.  Its
   one dependency, `crates/os-sys`, holds the few system calls that need
   `unsafe` (file locks, `mmap` for the WAL index, `fsync`; on Windows the

@@ -6,8 +6,7 @@ ported from is in `../sqlite-src-3540100`.
 **Status: the library is complete for Unix (phases 1 to 8 of
 [PORTING.md](PORTING.md)); Phase 9, running SQLite's TCL test suite
 against it, is under way.**  The SQL engine, the b-tree, the pager and WAL,
-the Unix VFS, the Windows VFS (tested so far only against a simulated
-Win32 API; see `.github/workflows/windows.yml`), JSON, FTS3/FTS4, FTS5, R-Tree, Geopoly, `dbstat`,
+the Unix VFS, the Windows VFS (tested on Windows by CI, `.github/workflows/windows.yml`), JSON, FTS3/FTS4, FTS5, R-Tree, Geopoly, `dbstat`,
 `sqlite_dbpage`, `bytecode()` and `carray()` are ported.  The files the
 port writes are byte-identical to C's, and it shares
 live databases with C SQLite processes.  About 760,000 test cases of
@@ -56,7 +55,7 @@ crates/sqlite3/             the library (no unsafe)
   tests/tcl_*.rs            ports of test/*.test
   tests/os_unix.rs          Unix VFS, incl. locking against C SQLite
   src/os/win.rs, win/tests.rs   Windows VFS, tested against a simulated Win32 API
-  tests/os_win.rs           Windows VFS on real Windows (CI only)
+  tests/os_win.rs           Windows VFS on real Windows (runs on Windows only)
   tests/pager_interop.rs    pager/WAL sharing real databases with C SQLite
   tests/data/               golden data (generated)
 crates/tcltest/             the TCL suite's test server on the port, and its replay test

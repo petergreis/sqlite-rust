@@ -176,7 +176,5 @@ Conventions:
   `sqlite3_enable_shared_cache`, `sqlite3_unlock_notify`, snapshots,
   `sqlite3_get_table`, `sqlite3_next_stmt`, `sqlite3_stmt_scanstatus`.
 * `sqlite3_free`, `sqlite3_malloc` and friends: Rust owns the memory.
-* The Windows VFS is ported but has not been run on Windows yet (see
-  PORTING.md).
 
 [PORTING.md](../PORTING.md) has the full status of the port.
