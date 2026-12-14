@@ -121,6 +121,68 @@ impl Clone for Box<dyn AggState> {
     }
 }
 
+/// A register's aggregate state (`MEM_Agg`) and its function (`u.pDef`).
+/// As in C, a state that is released before `xFinal` ran
+/// (`vdbeMemClear` calling `sqlite3VdbeMemFinalize`) has it run then,
+/// its result thrown away: only for functions that are not built in,
+/// whose `xFinal` may do more than compute a result.
+#[derive(Debug)]
+pub struct AggHolder {
+    pub(crate) state: Option<Box<dyn AggState>>,
+    /// `u.pDef`, until `xFinal` has run.
+    pub(crate) func: Option<Arc<crate::vdbe::program::FuncDef>>,
+    pub(crate) enc: Encoding,
+}
+
+impl Clone for AggHolder {
+    /// (A copy does not run `xFinal` again.)
+    fn clone(&self) -> Self {
+        AggHolder {
+            state: self.state.clone(),
+            func: None,
+            enc: self.enc,
+        }
+    }
+}
+
+impl Drop for AggHolder {
+    fn drop(&mut self) {
+        let (Some(f), Some(state)) = (self.func.take(), self.state.take()) else {
+            return;
+        };
+        if f.func_flags & crate::sql::expr::func::BUILTIN != 0 {
+            return;
+        }
+        let FuncImpl::Aggregate(a) = &f.imp else {
+            return;
+        };
+        let mut acc = Mem::null();
+        acc.flags = mf::AGG;
+        acc.obj = Some(Box::new(MemObject::Agg(AggHolder {
+            state: Some(state),
+            func: None,
+            enc: self.enc,
+        })));
+        let mut out = Mem::null();
+        let mut ctx = FuncContext {
+            out: &mut out,
+            acc: Some(&mut acc),
+            func: &f,
+            enc: self.enc,
+            limit: i64::from(i32::MAX),
+            is_error: 0,
+            skip_flag: false,
+            coll: None,
+            i_op: 0,
+            aux: None,
+            db: None,
+            current_time: None,
+            pure: None,
+        };
+        a.finalize(&mut ctx);
+    }
+}
+
 /// An `AuxData`: data a function keeps for one of its arguments while the
 /// statement runs (`sqlite3_set_auxdata`).
 #[derive(Debug)]
@@ -381,16 +443,26 @@ impl<'a> FuncContext<'a> {
     /// `sqlite3_aggregate_context` with a non-zero size: the aggregate's
     /// state, made (as `T::default()`, C: zeroed bytes) on the first call.
     pub fn aggregate_context<T: AggState + Default>(&mut self) -> &mut T {
+        let func = self.func;
+        let enc = self.enc;
         let acc = self.acc.as_deref_mut().expect("an aggregate function");
         let fresh =
             acc.flags & mf::AGG == 0 || !matches!(acc.obj.as_deref(), Some(MemObject::Agg(_)));
         if fresh {
             *acc = Mem::null();
             acc.flags = mf::AGG;
-            acc.obj = Some(Box::new(MemObject::Agg(Box::new(T::default()))));
+            acc.obj = Some(Box::new(MemObject::Agg(AggHolder {
+                state: Some(Box::new(T::default())),
+                func: (func.func_flags & crate::sql::expr::func::BUILTIN == 0)
+                    .then(|| Arc::new(func.clone())),
+                enc,
+            })));
         }
         match acc.obj.as_deref_mut() {
-            Some(MemObject::Agg(s)) => (**s)
+            Some(MemObject::Agg(h)) => h
+                .state
+                .as_deref_mut()
+                .expect("a state")
                 .as_any_mut()
                 .downcast_mut::<T>()
                 .expect("the same state type each call"),
@@ -405,7 +477,7 @@ impl<'a> FuncContext<'a> {
             return None;
         }
         match acc.obj.as_deref_mut() {
-            Some(MemObject::Agg(s)) => (**s).as_any_mut().downcast_mut::<T>(),
+            Some(MemObject::Agg(h)) => h.state.as_deref_mut()?.as_any_mut().downcast_mut::<T>(),
             _ => None,
         }
     }

@@ -56,6 +56,7 @@ pub mod rowset;
 pub mod serialize;
 pub mod sql;
 pub mod status;
+pub mod table;
 pub mod threads;
 pub mod utf;
 pub mod util;

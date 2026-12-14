@@ -252,6 +252,9 @@ fn log(code: ErrorCode, msg: String) {
 
 /// An open write-ahead log (`Wal`).
 pub struct Wal {
+    /// The connection's interrupt flag, which a checkpoint checks between
+    /// pages (`db->u1.isInterrupted`).
+    pub interrupt: Option<crate::connection::InterruptHandle>,
     vfs: Arc<dyn Vfs>,
     wal_fd: Box<dyn VfsFile>,
     i_callback: u32,
@@ -307,6 +310,7 @@ impl Wal {
         let (fd, out) = crate::os::os_open(&*vfs, Some(&FileName::new(wal_name)), flags)?;
         let i_dc = db.device_characteristics();
         Ok(Wal {
+            interrupt: None,
             vfs,
             wal_fd: fd,
             i_callback: 0,
@@ -1730,6 +1734,10 @@ impl Wal {
                         }
                         for &(i_dbpage, i_frame) in &pages {
                             if rc.is_err() {
+                                break;
+                            }
+                            if self.interrupt.as_ref().is_some_and(|i| i.is_interrupted()) {
+                                rc = Err(ErrorCode::INTERRUPT);
                                 break;
                             }
                             if i_frame <= n_backfill

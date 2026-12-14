@@ -311,6 +311,9 @@ pub type BackupLink = Arc<std::sync::Mutex<BackupProgress>>;
 
 /// A pager (`Pager`).
 pub struct Pager<E: Default + Send + 'static = ()> {
+    /// The connection's interrupt flag for the checkpoint of a close
+    /// ([`Pager::close`]).
+    pub close_interrupt: Option<crate::connection::InterruptHandle>,
     /// `pBackup`: the backups reading this pager.
     backups: Vec<BackupLink>,
     vfs: Arc<dyn Vfs>,
@@ -1673,7 +1676,8 @@ impl<E: Default + Send + 'static> Pager<E> {
         crate::os::simulate::disable();
         crate::malloc::begin_benign_malloc();
         self.exclusive_mode = false;
-        if let Some(wal) = self.wal.take() {
+        if let Some(mut wal) = self.wal.take() {
+            wal.interrupt = self.close_interrupt.take();
             let ckpt = checkpoint && self.database_is_unmoved().is_ok();
             let fd = self.fd.as_deref_mut().expect("db open");
             let mut buf = std::mem::take(&mut self.tmp_space);
@@ -1960,6 +1964,7 @@ impl<E: Default + Send + 'static> Pager<E> {
         };
 
         let mut p = Pager {
+            close_interrupt: None,
             vfs: Arc::clone(&vfs),
             exclusive_mode: false,
             journal_mode: journal_mode::DELETE,
@@ -3093,9 +3098,20 @@ impl<E: Default + Send + 'static> Pager<E> {
     /// `sqlite3PagerCheckpoint`: the result and `(frames in the WAL,
     /// frames checkpointed)`, `-1` where not known.
     pub fn checkpoint(&mut self, mode: i32) -> (Result<()>, i32, i32) {
+        self.checkpoint_interruptible(mode, None)
+    }
+
+    /// [`Pager::checkpoint`], stopped with `SQLITE_INTERRUPT` when the
+    /// connection's `interrupt` flag is set between pages.
+    pub fn checkpoint_interruptible(
+        &mut self,
+        mode: i32,
+        interrupt: Option<crate::connection::InterruptHandle>,
+    ) -> (Result<()>, i32, i32) {
         let Some(wal) = self.wal.as_mut() else {
             return (Ok(()), -1, -1);
         };
+        wal.interrupt = interrupt;
         let fd = self.fd.as_deref_mut().expect("db open");
         let busy = if mode <= crate::wal::CHECKPOINT_PASSIVE {
             None
@@ -3105,6 +3121,7 @@ impl<E: Default + Send + 'static> Pager<E> {
         let mut buf = std::mem::take(&mut self.tmp_space);
         let ps = self.page_size as usize;
         let r = wal.checkpoint(fd, mode, busy, self.wal_sync_flags, ps, &mut buf);
+        wal.interrupt = None;
         self.tmp_space = buf;
         r
     }

@@ -800,6 +800,13 @@ pub fn test_current_time() -> Option<i64> {
     (t != 0).then_some(t)
 }
 
+/// The names in a directory in `readdir(3)` order, `.` and `..` included
+/// (for the test harness's `fsdir` table).
+#[cfg(unix)]
+pub fn read_dir_raw(path: &std::path::Path) -> std::io::Result<Vec<Vec<u8>>> {
+    sqlite3_os_sys::fs::read_dir_raw(path)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

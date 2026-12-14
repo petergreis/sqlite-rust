@@ -458,6 +458,7 @@ impl Vdbe {
                                 Vec::new()
                             };
                             self.err_msg = Some(msg);
+                            self.log_abort(ErrorCode(p1), pc);
                         }
                         self.pc = pc as i32;
                         let rc = if self.halt(db) == ErrorCode::BUSY {
@@ -2580,7 +2581,13 @@ impl Vdbe {
                             // sqlite3VdbeMemAggValue
                             a.value(&mut ctx);
                         } else {
-                            // sqlite3VdbeMemFinalize
+                            // sqlite3VdbeMemFinalize (which leaves no state
+                            // for the release of the register to finish)
+                            if let Some(MemObject::Agg(h)) =
+                                ctx.acc.as_deref_mut().and_then(|m| m.obj.as_deref_mut())
+                            {
+                                h.func = None;
+                            }
                             a.finalize(&mut ctx);
                         }
                         let is_error = ctx.is_error;
@@ -3268,6 +3275,36 @@ impl Vdbe {
 
     /// `abort_due_to_error` (nothing for a plain `vdbe_return`): the code
     /// the statement returns.
+    /// `sqlite3VdbeLogAbort`: log why the statement stops, where, and its
+    /// SQL (with the trigger it is in, if any).
+    fn log_abort(&self, rc: ErrorCode, pc: usize) {
+        if !crate::log::is_enabled() {
+            return;
+        }
+        let prefix: Vec<u8> = if self.frames.is_empty() {
+            Vec::new()
+        } else {
+            match self.ops.first().map(|o| &o.p4) {
+                Some(P4::Str(z)) if z.len() >= 3 => crate::printf::snprintf(
+                    100,
+                    b"/* %s */ ",
+                    &[crate::printf::Arg::Str(Some(cut_nul(&z[3..])))],
+                ),
+                _ => b"/* unknown trigger */ ".to_vec(),
+            }
+        };
+        crate::log::logf(
+            rc,
+            b"statement aborts at %d: %s; [%s%s]",
+            &[
+                crate::printf::Arg::Int(pc as i64),
+                crate::printf::Arg::Str(self.err_msg.as_deref()),
+                crate::printf::Arg::Str(Some(&prefix)),
+                crate::printf::Arg::Str(self.sql.as_deref()),
+            ],
+        );
+    }
+
     fn abort_due_to_error(
         &mut self,
         db: &mut Connection,
@@ -3294,6 +3331,8 @@ impl Vdbe {
         }
         self.rc = rc;
         self.pc = pc as i32;
+        db.system_error(rc);
+        self.log_abort(rc, pc);
         if self.state == State::Run {
             self.halt(db);
         }

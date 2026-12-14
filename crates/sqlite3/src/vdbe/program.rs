@@ -1298,6 +1298,13 @@ impl Lister {
     /// program met.  `eqp` lists only `OP_Explain` and trigger `OP_Init`
     /// instructions.  `None` at the end.
     pub fn next_opcode(&mut self, main: &[Op], eqp: bool) -> Option<(usize, i32)> {
+        self.next_opcode_mode(main, u8::from(eqp))
+    }
+
+    /// [`Lister::next_opcode`] with C's `eMode`: 0 lists every
+    /// instruction, 1 those of `EXPLAIN QUERY PLAN`, 2 those that open a
+    /// table or index (`tables_used()`).
+    pub fn next_opcode_mode(&mut self, main: &[Op], mode: u8) -> Option<(usize, i32)> {
         let mut n_row: i64 =
             main.len() as i64 + self.subs.iter().map(|s| s.ops().len() as i64).sum::<i64>();
         loop {
@@ -1321,6 +1328,7 @@ impl Lister {
             } else {
                 &self.subs[prog - 1].ops()[i as usize]
             };
+            let p5 = o.p5;
             let (opcode, is_sub) = (
                 o.opcode,
                 if let P4::SubProgram(sp) = &o.p4 {
@@ -1337,7 +1345,16 @@ impl Lister {
                     }
                 }
             }
-            if !eqp || opcode == op::EXPLAIN || (opcode == op::INIT && self.pc > 1) {
+            let shown = match mode {
+                0 => true,
+                2 => {
+                    opcode == op::OPEN_READ
+                        || (opcode == op::OPEN_WRITE && p5 & crate::vdbe::exec::OPFLAG_P2ISREG == 0)
+                        || opcode == op::REOPEN_IDX
+                }
+                _ => opcode == op::EXPLAIN || (opcode == op::INIT && self.pc > 1),
+            };
+            if shown {
                 return Some((prog, i as i32));
             }
         }
@@ -1381,5 +1398,15 @@ impl Lister {
     /// The trigger programs met so far, in listing order.
     pub fn subprograms(&self) -> &[Arc<SubProgram>] {
         &self.subs
+    }
+
+    /// The instructions of program `prog` (0: `main`), as
+    /// [`Lister::next_opcode`] numbers them.
+    pub fn program<'a>(&'a self, main: &'a [Op], prog: usize) -> &'a [Op] {
+        if prog == 0 {
+            main
+        } else {
+            self.subs[prog - 1].ops()
+        }
     }
 }

@@ -817,10 +817,29 @@ impl BtCursor {
 // The b-tree
 // ---------------------------------------------------------------------------
 
+/// The callback of `sqlite3_autovacuum_pages`: given the schema name and
+/// the numbers of pages in the file, free pages and bytes per page, the
+/// number of free pages to remove at a commit.
+pub type AutovacPagesFn = dyn Fn(&[u8], u32, u32, u32) -> u32 + Send + Sync;
+
+/// An `sqlite3_autovacuum_pages` callback.
+#[derive(Clone)]
+pub struct AutovacPages(pub std::sync::Arc<AutovacPagesFn>);
+
+impl std::fmt::Debug for AutovacPages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("AutovacPages")
+    }
+}
+
 /// The parts of the connection (`sqlite3`) the b-tree looks at.  These
 /// become fields of the connection in a later phase.
 #[derive(Debug, Clone, Default)]
 pub struct DbConfig {
+    /// `db->u1.isInterrupted`
+    pub interrupt: Option<crate::connection::InterruptHandle>,
+    /// `db->xAutovacPages`, with the database's name (`zDbSName`).
+    pub autovac_pages: Option<(AutovacPages, Vec<u8>)>,
     /// `SQLITE_CellSizeCk`
     pub cell_size_check: bool,
     /// `SQLITE_ResetDatabase`
@@ -1165,7 +1184,9 @@ impl Btree {
             self.close_cursor(CursorId(i as u32));
         }
         let ckpt = !self.db.no_ckpt_on_close;
-        let Btree { sh, .. } = self;
+        let interrupt = self.db.interrupt.clone();
+        let Btree { mut sh, .. } = self;
+        sh.pager.close_interrupt = interrupt;
         sh.pager.close(ckpt)
     }
 

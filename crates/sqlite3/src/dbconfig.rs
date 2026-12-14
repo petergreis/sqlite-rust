@@ -336,11 +336,8 @@ impl Connection {
                     (
                         ErrorCode::ERROR,
                         Some(
-                            format!(
-                                "no such table column: {z_table}.{}",
-                                z_column.unwrap_or("(null)")
-                            )
-                            .into_bytes(),
+                            format!("no such table column: {z_table}.{}", z_column.unwrap_or(""))
+                                .into_bytes(),
                         ),
                     )
                 } else {

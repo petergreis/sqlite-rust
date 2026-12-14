@@ -52,6 +52,16 @@ pub fn db_config(db: &Connection, i_db: usize) -> DbConfig {
         // temp_store=MEMORY keeps TEMP in memory.)
         temp_in_memory: db.temp_store == 2,
         no_ckpt_on_close: db.flags & flags::NO_CKPT_ON_CLOSE != 0,
+        interrupt: Some(db.interrupt.clone()),
+        autovac_pages: db.autovac_pages.clone().map(|c| {
+            (
+                c,
+                db.dbs
+                    .get(i_db)
+                    .map(|d| d.name.as_bytes().to_vec())
+                    .unwrap_or_default(),
+            )
+        }),
     }
 }
 
@@ -304,6 +314,18 @@ impl Connection {
         Connection::open(filename, OpenFlags::READWRITE | OpenFlags::CREATE)
     }
 
+    /// `sqlite3_open16`: [`Connection::open_default`], and a database not
+    /// read yet gets the machine's UTF-16 as its text encoding.
+    pub fn open16(filename: &str) -> Result<Connection, (ErrorCode, String)> {
+        let mut db = Connection::open_default(filename)?;
+        if db.dbs[0].schema.schema_flags & crate::sql::schema::db_flag::SCHEMA_LOADED == 0 {
+            let enc = Encoding::UTF16_NATIVE as u8;
+            db.dbs[0].schema.enc = enc;
+            db.set_text_encoding(enc);
+        }
+        Ok(db)
+    }
+
     /// `sqlite3_prepare_v2`: compile the first statement of `sql`.  The
     /// statement (`None` if the text holds none) and the rest of the text
     /// (`pzTail`).
@@ -332,6 +354,51 @@ impl Connection {
         sql: &'s [u8],
     ) -> Result<(Option<Statement>, &'s [u8]), ErrorCode> {
         self.lock_and_prepare(sql, 0)
+    }
+
+    /// `sqlite3_prepare16_v2`: [`Connection::prepare_v2`] for UTF-16 text in
+    /// the machine's byte order, which ends at the end of `sql` or at its
+    /// first U+0000.  The tail is the byte offset in `sql` of the text after
+    /// the statement.
+    pub fn prepare16_v2(&mut self, sql: &[u8]) -> Result<(Option<Statement>, usize), ErrorCode> {
+        self.prepare16(sql, prep::SAVESQL)
+    }
+
+    /// `sqlite3_prepare16_v3`, with `SQLITE_PREPARE_*` flags.
+    pub fn prepare16_v3(
+        &mut self,
+        sql: &[u8],
+        prep_flags: u8,
+    ) -> Result<(Option<Statement>, usize), ErrorCode> {
+        self.prepare16(sql, prep::SAVESQL | (prep_flags & prep::MASK))
+    }
+
+    /// The legacy `sqlite3_prepare16` (see [`Connection::prepare_legacy`]).
+    pub fn prepare16_legacy(
+        &mut self,
+        sql: &[u8],
+    ) -> Result<(Option<Statement>, usize), ErrorCode> {
+        self.prepare16(sql, 0)
+    }
+
+    /// `sqlite3Prepare16`: convert to UTF-8, prepare, and find the tail in
+    /// the UTF-16 text by counting the characters the statement took.
+    fn prepare16(
+        &mut self,
+        sql: &[u8],
+        flags: u8,
+    ) -> Result<(Option<Statement>, usize), ErrorCode> {
+        let enc = Encoding::UTF16_NATIVE;
+        let n = sql
+            .chunks_exact(2)
+            .position(|u| u == [0, 0])
+            .map_or(sql.len() & !1, |k| k * 2);
+        let sql16 = &sql[..n];
+        let sql8 = crate::utf::utf16_to_8(sql16, enc);
+        let (st, tail8) = self.lock_and_prepare(&sql8, flags)?;
+        let parsed = sql8.len() - tail8.len();
+        let chars = crate::utf::utf8_char_len(&sql8, Some(parsed));
+        Ok((st, crate::utf::utf16_byte_len(sql16, chars, enc)))
     }
 
     /// `sqlite3LockAndPrepare`

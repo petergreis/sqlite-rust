@@ -206,6 +206,7 @@ impl Vdbe {
                     if rc.0 & 0xff == ErrorCode::BUSY.0 && self.read_only {
                         return ErrorCode::BUSY;
                     } else if rc != ErrorCode::OK {
+                        db.system_error(rc);
                         self.rc = rc;
                         db.rollback_all(ErrorCode::OK);
                         self.n_change = 0;

@@ -123,6 +123,45 @@ SQLITE_API sqlite3_int64 tcltest_fts3_test_tokenizer(void){
 # btree_pager_stats of test3.c, for the server.
 src += """
 #ifdef TCLTEST_IOERR
+int tcltest_db_enc(sqlite3 *db){ return ENC(db); }
+int tcltest_ndb(sqlite3 *db){ return db->nDb; }
+/* btree_varint_test (test3.c): the error, or NULL. */
+char *tcltest_varint_test(u32 start, u32 mult, u32 count, u32 incr){
+  u64 in, out;
+  int n1, n2, i, j;
+  unsigned char zBuf[100];
+  in = start;
+  in *= mult;
+  for(i=0; i<(int)count; i++){
+    n1 = sqlite3PutVarint(zBuf, in);
+    if( n1>9 || n1<1 ){
+      return sqlite3_mprintf("putVarint returned %d - should be between 1 and 9", n1);
+    }
+    n2 = sqlite3GetVarint(zBuf, &out);
+    if( n1!=n2 ){
+      return sqlite3_mprintf("putVarint returned %d and getVarint returned %d", n1, n2);
+    }
+    if( in!=out ){
+      return sqlite3_mprintf("Wrote 0x%016llx and got back 0x%016llx", in, out);
+    }
+    if( (in & 0xffffffff)==in ){
+      u32 out32;
+      n2 = getVarint32(zBuf, out32);
+      out = out32;
+      if( n1!=n2 ){
+        return sqlite3_mprintf("putVarint returned %d and GetVarint32 returned %d", n1, n2);
+      }
+      if( in!=out ){
+        return sqlite3_mprintf("Wrote 0x%016llx and got back 0x%016llx from GetVarint32", in, out);
+      }
+    }
+    for(j=0; j<19; j++){
+      sqlite3GetVarint(zBuf, &out);
+    }
+    in += incr;
+  }
+  return 0;
+}
 int tcltest_uses_stmt_journal(sqlite3_stmt *pStmt){
   sqlite3_stmt_readonly(pStmt);
   return ((Vdbe *)pStmt)->usesStmtJournal;

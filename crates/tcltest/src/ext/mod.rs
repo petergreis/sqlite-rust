@@ -14,6 +14,7 @@ mod fileio;
 mod fuzzer;
 mod ieee754;
 mod nextchar;
+pub(crate) mod normalize;
 mod prefixes;
 mod qpvtab;
 mod randomjson;

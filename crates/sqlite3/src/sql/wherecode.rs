@@ -1708,6 +1708,7 @@ pub fn construct_automatic_index(
     let mut idx_cols: Bitmask = 0;
     let mut l_term: Vec<Option<TermRef>> = Vec::new();
     let mut drive: Vec<usize> = Vec::new();
+    let mut sent_warning = false;
     for ti in 0..wi.ctx.wc.a.len() {
         let t = &wi.ctx.wc.a[ti];
         if t.flags() & term::VIRTUAL == 0
@@ -1719,6 +1720,22 @@ pub fn construct_automatic_index(
         let t = &wi.ctx.wc.a[ti];
         if term_can_drive_index(p, t, &wi.ctx, i_from, not_ready) {
             let i_col = t.left_column;
+            if !sent_warning {
+                let cname = tab
+                    .cols
+                    .get(i_col as usize)
+                    .map(|c| c.name.clone())
+                    .unwrap_or_default();
+                crate::log::logf(
+                    crate::error::ErrorCode::WARNING_AUTOINDEX,
+                    b"automatic index on %s(%s)",
+                    &[
+                        crate::printf::Arg::Str(Some(&tab.name)),
+                        crate::printf::Arg::Str(Some(&cname)),
+                    ],
+                );
+                sent_warning = true;
+            }
             let m = if i_col >= 63 {
                 1u64 << 63
             } else {

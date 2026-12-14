@@ -1986,8 +1986,16 @@ impl Btree {
         }
         let p1 = self.sh.page1.expect("page 1");
         let n_free = get4(self.sh.data(p1), 36);
-        // No xAutovacPages callback yet: vacuum every free page.
-        let n_vac = n_free;
+        let n_vac = match &self.db.autovac_pages {
+            Some((cb, name)) => {
+                let n = (cb.0)(name, n_orig, n_free, self.sh.params.page_size).min(n_free);
+                if n == 0 {
+                    return Ok(());
+                }
+                n
+            }
+            None => n_free,
+        };
         let n_fin = self.sh.final_db_size(n_orig, n_vac);
         if n_fin > n_orig {
             return Err(ErrorCode::CORRUPT);
@@ -2418,7 +2426,8 @@ impl Btree {
         if self.sh.in_transaction != trans::NONE {
             return (Err(ErrorCode::LOCKED), -1, -1);
         }
-        self.sh.pager.checkpoint(mode)
+        let interrupt = self.db.interrupt.clone();
+        self.sh.pager.checkpoint_interruptible(mode, interrupt)
     }
 
     /// `sqlite3BtreeIsReadonly`

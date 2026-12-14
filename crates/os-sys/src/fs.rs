@@ -68,6 +68,36 @@ pub fn access(path: &Path, mode: Access) -> bool {
     unsafe { libc::access(c.as_ptr(), m) == 0 }
 }
 
+/// The names in a directory in `readdir(3)` order, `.` and `..`
+/// included (which `std::fs::read_dir` leaves out).
+pub fn read_dir_raw(path: &Path) -> std::io::Result<Vec<Vec<u8>>> {
+    let c = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
+    // SAFETY: `c` is a valid NUL-terminated string that outlives the call.
+    let dir = unsafe { libc::opendir(c.as_ptr()) };
+    if dir.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut out = Vec::new();
+    loop {
+        // SAFETY: `dir` is an open directory stream from opendir() above,
+        // not yet closed.
+        let ent = unsafe { libc::readdir(dir) };
+        if ent.is_null() {
+            break;
+        }
+        // SAFETY: readdir() returned a valid, non-null entry, valid until
+        // the next readdir() on `dir`.
+        let d_name = unsafe { (*ent).d_name.as_ptr() };
+        // SAFETY: d_name is a NUL-terminated string in that entry.
+        let name = unsafe { std::ffi::CStr::from_ptr(d_name) };
+        out.push(name.to_bytes().to_vec());
+    }
+    // SAFETY: `dir` is open and is not used again.
+    unsafe { libc::closedir(dir) };
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

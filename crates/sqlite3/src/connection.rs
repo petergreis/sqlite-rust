@@ -364,6 +364,10 @@ pub struct Connection {
     pub err_mask: u32,
     /// `errByteOffset`: where in the SQL the last error was, or -1.
     pub err_byte_offset: i32,
+    /// `iSysErrno`: the VFS's last error after an I/O or open error.
+    pub sys_errno: i32,
+    /// `xAutovacPages`
+    pub autovac_pages: Option<crate::btree::AutovacPages>,
     /// How many times `sqlite3ExpirePreparedStatements` has run.  C walks
     /// the connection's list of statements and marks each; here each
     /// statement remembers the count it last saw ([`Vdbe::expire_seen`])
@@ -543,6 +547,8 @@ impl Connection {
             err: None,
             err_mask: 0xff,
             err_byte_offset: -1,
+            sys_errno: 0,
+            autovac_pages: None,
             expire_gen: 0,
             expire_code: 0,
             preparer: None,
@@ -711,6 +717,25 @@ impl Connection {
             bt.db.cell_size_check = cell_size_check;
             bt.db.writable_schema = writable_schema;
         }
+        let avp = self
+            .autovac_pages
+            .clone()
+            .map(|c| (c, self.dbs[i_db].name.as_bytes().to_vec()));
+        let interrupt = self.interrupt.clone();
+        if let Some(bt) = self.dbs[i_db].bt.as_mut() {
+            bt.db.autovac_pages = avp;
+            bt.db.interrupt = Some(interrupt);
+        }
+    }
+
+    /// `sqlite3_autovacuum_pages`: the callback that says how many free
+    /// pages an auto-vacuum commit removes (`None`: all of them).
+    pub fn autovacuum_pages(
+        &mut self,
+        cb: Option<std::sync::Arc<crate::btree::AutovacPagesFn>>,
+    ) -> ErrorCode {
+        self.autovac_pages = cb.map(crate::btree::AutovacPages);
+        ErrorCode::OK
     }
 }
 
@@ -725,6 +750,7 @@ impl Connection {
             if let Some(e) = &mut self.err {
                 e.set_null();
             }
+            self.system_error(code);
         } else {
             self.err_byte_offset = -1;
         }
@@ -733,6 +759,7 @@ impl Connection {
     /// `sqlite3ErrorWithMsg`: set the error code and message.
     pub fn error_with_msg(&mut self, code: ErrorCode, msg: impl AsRef<[u8]>) {
         self.err_code = code;
+        self.system_error(code);
         let e = self.err.get_or_insert_with(Mem::null);
         e.set_str(msg.as_ref(), Some(Encoding::Utf8));
         e.flags |= crate::vdbe::mem::flags::TERM;
@@ -745,6 +772,27 @@ impl Connection {
             Some(m) => self.error_with_msg(code, m),
             None => self.error(code),
         }
+    }
+
+    /// `sqlite3SystemError`: after an I/O or open error, keep the VFS's
+    /// last error (`sqlite3_system_errno`).
+    pub fn system_error(&mut self, rc: ErrorCode) {
+        if rc == ErrorCode::IOERR_NOMEM {
+            return;
+        }
+        let rc = rc.0 & 0xff;
+        if rc == ErrorCode::CANTOPEN.0 || rc == ErrorCode::IOERR.0 {
+            self.sys_errno = self.vfs.get_last_error();
+        }
+    }
+
+    /// `sqlite3_set_errmsg`: set the error code, and the message if given.
+    pub fn set_errmsg(&mut self, code: ErrorCode, msg: Option<&[u8]>) -> ErrorCode {
+        match msg {
+            Some(m) => self.error_with_msg(code, m),
+            None => self.error(code),
+        }
+        self.api_exit(ErrorCode::OK)
     }
 
     /// `sqlite3ErrorClear`

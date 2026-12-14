@@ -6,7 +6,7 @@ mmap3 153
 # spills at another write, where the injected "disk full" error lands.
 mmap1 561
 mmapfault 2119
-walvfs 343
+walvfs 309
 # The port has no lookaside allocator and does not measure memory per
 # connection: sqlite3_db_status gives 0 for those (PORTING.md).
 dbstatus 31

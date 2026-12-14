@@ -1824,6 +1824,47 @@ over the pipe:
   helpers.
 * The "devsym" VFS of `sqlite3_simulate_device` (`devsym.c`,
   `devsym.rs`).
+* More of `test1.c` and its neighbours: the UTF-16 calls
+  (`sqlite3_prepare16(_v2)`, `sqlite3_open16`, `sqlite3_bind_text16`,
+  `sqlite3_column_text16`/`name16`/`decltype16`, `sqlite3_errmsg16`,
+  `sqlite3_complete16`), the printf commands (`sqlite3_mprintf_*`,
+  `sqlite3_snprintf_*`), `sqlite3_exec_printf`/`_hex`/`_nr`,
+  `sqlite3_get_table_printf`, `sqlite3_table_column_metadata`,
+  `sqlite3_bind_value_from_select`, `sqlite_bind`,
+  `sqlite3_bind_zeroblob64`, `sqlite3_stmt_readonly`/`busy`/`isexplain`,
+  `sqlite3_expired`, `sqlite3_interrupt`/`is_interrupted`,
+  `sqlite3_set_errmsg`, `sqlite3_system_errno`, `sqlite3_test_errstr`,
+  `sqlite3_wal_autocheckpoint`, `sqlite3_autovacuum_pages` (its script
+  called back), `test_sqlite3_log` (the log callback calls back; reports of
+  `sqlite3ReportError`, "... at line N of [...]", are not passed on, as
+  the port has no C source lines), `vfs_unregister_all`,
+  `sqlite3BitvecBuiltinTest`, `btree_varint_test`,
+  `sqlite3_pager_refcounts`, `sqlite3_prepare_tkt3134` and
+  `tcl_variable_type`.
+* Functions and collations: `sqlite_register_test_function`,
+  `sqlite3_create_aggregate` (`x_count()`, `legacy_count()`),
+  `sqlite_delete_function`, `sqlite_delete_collation`,
+  `add_test_collate`, `add_test_collate_needed`, `add_test_function` (in
+  each text encoding, calling TCL), `add_alignment_test_collations`, and
+  `sqlite3_create_window_function`, `test_create_sumint` and
+  `test_override_sum` (`test_window.c`).
+* Virtual tables: `register_tclvar_module` (`test_tclvar.c`: the table of
+  the interpreter's variables, scanned by procs of `testapi.tcl`;
+  `tclvar.c`, `tclvar.rs`), `register_schema_module` (`schemamod.c`,
+  `schemamod.rs`) and `register_fs_module` (`fs`, `fsdir`, `fstree`;
+  `fsmod.c`, `fsmod.rs`, with a `readdir` in `os-sys` so that `.` and
+  `..` come in C's order).
+* The r-tree callbacks of `register_cube_geom` and
+  `register_circle_geom` (`test_rtree.c`; `rtreegeom.c`,
+  `rtreegeom.rs`), `sqlite3_normalize` (`ext/misc/normalize.c`, ported in
+  `crates/tcltest/src/ext/normalize.rs`) and `sqlite3_quota_glob`.
+
+Simulated allocation failures (`sqlite3_memdebug_fail`, the `oom-*`
+faults of `do_faultsim_test`) stay out: the port does not allocate where
+C does, so the N-th allocation is not the same in both, and C's paths
+for a failed `malloc` are not ported (see Conventions).  The other
+faults of `do_faultsim_test` (I/O errors, full disks, cannot-open, SHM
+errors, interrupts) are compared.
 * Child testfixture processes (`launch_testfixture` of
   `lock_common.tcl`, used by `do_multiclient_test`): a child is a TCL
   interpreter of the harness, on the same server, behind a reflected
@@ -1963,6 +2004,20 @@ from testfixture a test may fail on both sides alike.
 
 Fixed on the way:
 
+* Found by the new harness commands: `sqlite3_system_errno` (C's
+  `iSysErrno`, set by `sqlite3SystemError` after I/O and open errors);
+  the logs C writes with `sqlite3_log` (a parse or resolve error, "%s in
+  \"%s\"", unless `SQLITE_PREPARE_DONT_LOG`; "statement aborts at %d";
+  "automatic index on %s(%s)"); `sqlite3_table_column_metadata` named a
+  missing column "(null)" where C's printf writes nothing; a WAL
+  checkpoint, also the one of a close, now stops with `SQLITE_INTERRUPT`
+  when the connection is interrupted between pages
+  (`walCheckpoint`); `sqlite3_autovacuum_pages` is ported (the btree asks
+  the callback how many free pages to remove); an aggregate's state that
+  is released before `xFinal` ran has `xFinal` run then, as C's
+  `vdbeMemClear` does (for functions that are not built in: a TCL window
+  function saw it); and `sqlite3_prepare16*`, `sqlite3_open16`,
+  `sqlite3_set_errmsg` and `sqlite3_get_table` (`table.c`) are added.
 * `VTab::disconnect`: closing a connection calls it for each virtual table
   while the connection can still be used (C's `disconnectAllVtab`, whose
   `xDisconnect` may run SQL: `swarmvtab` calls its `openclose` function

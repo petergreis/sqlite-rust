@@ -221,3 +221,174 @@ static int t1CreateFunctions(sqlite3 *db){
   }
   return rc;
 }
+
+/* sqlite_register_test_function's testFunc. */
+static void t1TestFunc(sqlite3_context *context, int argc, sqlite3_value **argv){
+  while( argc>=2 ){
+    const char *zArg0 = (char*)sqlite3_value_text(argv[0]);
+    if( zArg0 ){
+      if( 0==sqlite3_stricmp(zArg0, "int") ){
+        sqlite3_result_int(context, sqlite3_value_int(argv[1]));
+      }else if( sqlite3_stricmp(zArg0,"int64")==0 ){
+        sqlite3_result_int64(context, sqlite3_value_int64(argv[1]));
+      }else if( sqlite3_stricmp(zArg0,"string")==0 ){
+        sqlite3_result_text(context, (char*)sqlite3_value_text(argv[1]), -1,
+            SQLITE_TRANSIENT);
+      }else if( sqlite3_stricmp(zArg0,"double")==0 ){
+        sqlite3_result_double(context, sqlite3_value_double(argv[1]));
+      }else if( sqlite3_stricmp(zArg0,"null")==0 ){
+        sqlite3_result_null(context);
+      }else if( sqlite3_stricmp(zArg0,"value")==0 ){
+        sqlite3_result_value(context, argv[sqlite3_value_int(argv[1])]);
+      }else{
+        goto error_out;
+      }
+    }else{
+      goto error_out;
+    }
+    argc -= 2;
+    argv += 2;
+  }
+  return;
+error_out:
+  sqlite3_result_error(context,"first argument should be one of: "
+      "int int64 string double null value", -1);
+}
+
+/* sqlite3_create_aggregate's x_count() and legacy_count(). */
+typedef struct t1CountCtx t1CountCtx;
+struct t1CountCtx { int n; };
+static void t1CountStep(sqlite3_context *context, int argc, sqlite3_value **argv){
+  t1CountCtx *p = sqlite3_aggregate_context(context, sizeof(*p));
+  if( (argc==0 || SQLITE_NULL!=sqlite3_value_type(argv[0]) ) && p ){
+    p->n++;
+  }
+  if( argc>0 ){
+    int v = sqlite3_value_int(argv[0]);
+    if( v==40 ){
+      sqlite3_result_error(context, "value of 40 handed to x_count", -1);
+    }else if( v==41 ){
+      const char zUtf16ErrMsg[] = { 0, 0x61, 0, 0x62, 0, 0x63, 0, 0, 0};
+      sqlite3_result_error16(context, &zUtf16ErrMsg[1], -1);
+    }
+  }
+}
+static void t1CountFinalize(sqlite3_context *context){
+  t1CountCtx *p = sqlite3_aggregate_context(context, sizeof(*p));
+  if( p ){
+    if( p->n==42 ){
+      sqlite3_result_error(context, "x_count totals to 42", -1);
+    }else{
+      sqlite3_result_int(context, p ? p->n : 0);
+    }
+  }
+}
+static void legacyCountStep(sqlite3_context *context, int argc, sqlite3_value **argv){
+  (void)context; (void)argc; (void)argv;
+}
+static void legacyCountFinalize(sqlite3_context *context){
+  sqlite3_result_int(context, sqlite3_aggregate_count(context));
+}
+
+/* add_test_collate_needed: the collation-needed callback registers
+** test_collate in the connection's encoding (its ids by encoding). */
+static char zNeededCollation[200];
+static long long aNeededId[3];
+int tcltest_db_enc(sqlite3*);
+static int tclCmp(void*, int, const void*, int, const void*);
+static void t1CollNeeded(void *pCtx, sqlite3 *db, int eTextRep, const void *pName){
+  int enc = tcltest_db_enc(db);
+  int i;
+  const char *z;
+  (void)pCtx; (void)eTextRep;
+  for(z = (const char*)pName, i=0; *z || z[1]; z++){
+    if( *z && i<199 ) zNeededCollation[i++] = *z;
+  }
+  zNeededCollation[i] = 0;
+  sqlite3_create_collation(db, "test_collate", enc,
+      (void*)(intptr_t)((aNeededId[enc-1]<<2)|enc), tclCmp);
+}
+
+/* sqlite3_quota_glob (test_quota.c). */
+static int quotaStrglob(const char *zGlob, const char *z){
+  int c, c2, cx;
+  int invert;
+  int seen;
+
+  while( (c = (*(zGlob++)))!=0 ){
+    if( c=='*' ){
+      while( (c=(*(zGlob++))) == '*' || c=='?' ){
+        if( c=='?' && (*(z++))==0 ) return 0;
+      }
+      if( c==0 ){
+        return 1;
+      }else if( c=='[' ){
+        while( *z && quotaStrglob(zGlob-1,z)==0 ){
+          z++;
+        }
+        return (*z)!=0;
+      }
+      cx = (c=='/') ? '\\' : c;
+      while( (c2 = (*(z++)))!=0 ){
+        while( c2!=c && c2!=cx ){
+          c2 = *(z++);
+          if( c2==0 ) return 0;
+        }
+        if( quotaStrglob(zGlob,z) ) return 1;
+      }
+      return 0;
+    }else if( c=='?' ){
+      if( (*(z++))==0 ) return 0;
+    }else if( c=='[' ){
+      int prior_c = 0;
+      seen = 0;
+      invert = 0;
+      c = *(z++);
+      if( c==0 ) return 0;
+      c2 = *(zGlob++);
+      if( c2=='^' ){
+        invert = 1;
+        c2 = *(zGlob++);
+      }
+      if( c2==']' ){
+        if( c==']' ) seen = 1;
+        c2 = *(zGlob++);
+      }
+      while( c2 && c2!=']' ){
+        if( c2=='-' && zGlob[0]!=']' && zGlob[0]!=0 && prior_c>0 ){
+          c2 = *(zGlob++);
+          if( c>=prior_c && c<=c2 ) seen = 1;
+          prior_c = 0;
+        }else{
+          if( c==c2 ){
+            seen = 1;
+          }
+          prior_c = c2;
+        }
+        c2 = *(zGlob++);
+      }
+      if( c2==0 || (seen ^ invert)==0 ) return 0;
+    }else if( c=='/' ){
+      if( z[0]!='/' && z[0]!='\\' ) return 0;
+      z++;
+    }else{
+      if( c!=(*(z++)) ) return 0;
+    }
+  }
+  return *z==0;
+}
+
+
+
+/* add_alignment_test_collations (test1.c), without the counter of
+** unaligned strings (a TCL variable testfixture links to C). */
+static int alignmentCollFunc(void *NotUsed, int nKey1, const void *pKey1, int nKey2, const void *pKey2){
+  int rc, n;
+  (void)NotUsed;
+  n = nKey1<nKey2 ? nKey1 : nKey2;
+  rc = memcmp(pKey1, pKey2, n);
+  if( rc==0 ){
+    rc = nKey1 - nKey2;
+  }
+  return rc;
+}

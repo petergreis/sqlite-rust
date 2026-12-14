@@ -43,6 +43,14 @@ pub fn log(code: ErrorCode, msg: &[u8]) {
     }
 }
 
+/// `sqlite3_log` with SQLite's printf: format (into C's 700-byte buffer)
+/// only when a callback is installed.
+pub fn logf(code: ErrorCode, fmt: &[u8], args: &[crate::printf::Arg<'_>]) {
+    if is_enabled() {
+        log(code, &crate::printf::log_message(fmt, args));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

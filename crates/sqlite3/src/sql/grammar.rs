@@ -2137,8 +2137,22 @@ pub fn run_parser(p: &mut Parse) -> usize {
         let mut g = Grammar { p: &mut *p };
         lemon::run_parser(&mut g, &sql, opts, &mut parser)
     };
-    if p.z_err_msg.is_none() && p.rc != ErrorCode::OK && p.rc != ErrorCode::DONE {
-        p.z_err_msg = Some(p.rc.errstr().as_bytes().to_vec());
+    if p.z_err_msg.is_some() || (p.rc != ErrorCode::OK && p.rc != ErrorCode::DONE) {
+        if p.z_err_msg.is_none() {
+            p.z_err_msg = Some(p.rc.errstr().as_bytes().to_vec());
+        }
+        if p.prep_flags & crate::vdbe::api::prep::DONT_LOG == 0 {
+            // (zTail is still the start of the text.)
+            let z = &sql[..sql.iter().position(|&c| c == 0).unwrap_or(sql.len())];
+            crate::log::logf(
+                p.rc,
+                b"%s in \"%s\"",
+                &[
+                    crate::printf::Arg::Str(p.z_err_msg.as_deref()),
+                    crate::printf::Arg::Str(Some(z)),
+                ],
+            );
+        }
     }
     tail
 }

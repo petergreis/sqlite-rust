@@ -154,6 +154,28 @@ proc sqlite3_prepare_v2 {db sql bytes {tailvar ""}} {
 proc sqlite3_prepare_v3 {db sql bytes flags {tailvar ""}} {
   ::harness_prepare 3 $db $sql $bytes $tailvar $flags
 }
+# sqlite3_prepare16 and _v2 (test1.c): SQL is UTF-16 bytes; the tail
+# variable gets the rest of them; an error has an empty message.
+proc ::harness_prepare16 {ver db sql bytes tailvar} {
+  set r [::srv::call prepare16 [::harness_db $db] $sql $bytes $ver]
+  if {[lindex $r 0] ne "ok"} { return -code error "" }
+  if {$tailvar ne ""} {
+    upvar 2 $tailvar tail
+    set tail [lindex $r 2]
+  }
+  set st [lindex $r 1]
+  if {$st == 0} { return {} }
+  return stmt$st
+}
+proc sqlite3_prepare16 {db sql bytes {tailvar ""}} {
+  ::harness_prepare16 1 $db $sql $bytes $tailvar
+}
+proc sqlite3_prepare16_v2 {db sql bytes {tailvar ""}} {
+  ::harness_prepare16 2 $db $sql $bytes $tailvar
+}
+proc sqlite3_complete16 {sql} {
+  lindex [::srv::call complete16 $sql] 1
+}
 proc sqlite3_step {st} {
   set r [::srv::call step [::harness_stmt $st]]
   if {[lindex $r 0] eq "row"} { return SQLITE_ROW }
@@ -999,6 +1021,16 @@ proc ::srv::callback_tcl {r} {
         send [list ret "t[u8 $res]"]
       }
     }
+    lcall {
+      # (The result is a list: its elements, each a text.)
+      if {[catch {uplevel #0 $args} res]} {
+        send [list reterr [u8 $res]]
+      } else {
+        set out [list ret]
+        foreach x $res { lappend out "t[u8 $x]" }
+        send $out
+      }
+    }
   }
 }
 
@@ -1157,3 +1189,457 @@ proc ::srv::callback_hook {r} {
     send [list ret "t[u8 $res]"]
   }
 }
+
+# test1.c's UTF-16 calls: the text is a byte array of native UTF-16.
+proc ::harness_col16 {st i kind} {
+  set r [::harness_col $st $i $kind]
+  if {$r eq "n"} { return "" }
+  return [string range $r 1 end]
+}
+proc sqlite3_column_text16 {st i} { ::harness_col16 $st $i text16 }
+proc sqlite3_column_name16 {st i} { ::harness_col16 $st $i name16 }
+proc sqlite3_column_decltype16 {st i} { ::harness_col16 $st $i decltype16 }
+proc sqlite3_errmsg16 {db} { ::harness_dbapi $db errmsg16 }
+proc sqlite3_open16 {file opts} {
+  set r [::srv::call open $file 6 {} 1 1]
+  if {[lindex $r 0] ne "ok"} { return [lindex $r 3] }
+  return [lindex $r 1]
+}
+proc sqlite3_bind_text16 {args} {
+  if {[lindex $args 0] eq "-static"} { set args [lrange $args 1 end] }
+  lassign $args st i v n
+  if {$n < 0} {
+    # (-1: up to the first U+0000.)
+    for {set k 0} {$k + 1 < [string length $v]} {incr k 2} {
+      if {[string range $v $k [expr {$k + 1}]] eq "\x00\x00"} break
+    }
+    set v [string range $v 0 [expr {$k - 1}]]
+  } else {
+    set v [string range $v 0 [expr {$n - 1}]]
+  }
+  ::harness_bind $st $i "u$v"
+}
+proc sqlite3_bind_zeroblob64 {st i n} {
+  set rc [lindex [::srv::call bind [::harness_stmt $st] $i "Z$n"] 1]
+  if {$rc != 0} { return [::harness_errname $rc] }
+  return {}
+}
+proc sqlite3_expired {st} { ::harness_col $st 0 expired }
+
+# Other small test1.c commands.
+proc sqlite3_test_errstr {code} {
+  for {set i 0} {$i < 200} {incr i} {
+    if {[::harness_errname $i] eq $code} break
+  }
+  lindex [::srv::call errstr $i] 1
+}
+proc sqlite3_system_errno {db} { ::harness_dbapi $db system_errno }
+proc sqlite3_key {args} { return {} }
+proc sqlite3_rekey {args} { return {} }
+# (sqlite3_sleep returns the time asked for.)
+proc sqlite3_sleep {ms} { after $ms; return $ms }
+# (A build without SQLITE_ENABLE_MEMORY_MANAGEMENT: nothing.)
+proc sqlite3_release_memory {args} { return {} }
+proc sqlite3_interrupt {db} { ::harness_dbapi $db interrupt; return {} }
+proc sqlite3_is_interrupted {db} { ::harness_dbapi $db is_interrupted }
+proc sqlite3_set_errmsg {db code msg} {
+  set h [expr {$db eq "" ? "" : [::harness_db $db]}]
+  if {$msg eq ""} {
+    set r [::srv::call seterrmsg $h $code]
+  } else {
+    set r [::srv::call seterrmsg $h $code [::srv::u8 $msg]]
+  }
+  ::harness_errname [lindex $r 1]
+}
+proc sqlite3_wal_autocheckpoint {db n} {
+  set rc [::harness_dbapi $db wal_autocheckpoint $n]
+  if {$rc != 0} { return [::harness_errname $rc] }
+  return {}
+}
+
+# Functions and collations of test1.c.
+proc sqlite_register_test_function {db name} {
+  set rc [lindex [::srv::call t1reg [::harness_db $db] [::srv::u8 $name]] 1]
+  if {$rc != 0} { return -code error [lindex [::srv::call errstr $rc] 1] }
+  return {}
+}
+proc sqlite3_create_aggregate {db} {
+  ::harness_errname [lindex [::srv::call t1agg [::harness_db $db]] 1]
+}
+proc sqlite_delete_function {db name} {
+  ::harness_errname [lindex [::srv::call function [::harness_db $db] [::srv::u8 $name] -1 1 0] 1]
+}
+proc sqlite_delete_collation {db name} {
+  ::harness_errname [lindex [::srv::call collate [::harness_db $db] [::srv::u8 $name] 0 1] 1]
+}
+# add_test_collate DB UTF8 UTF16LE UTF16BE: test_collate in each encoding
+# asked for, calling [test_collate ENCODING A B].
+proc add_test_collate {db utf8 utf16le utf16be} {
+  set rc 0
+  foreach {on enc ename} [list $utf8 1 UTF-8 $utf16le 2 UTF-16LE $utf16be 3 UTF-16BE] {
+    set id 0
+    if {$on} {
+      set id [incr ::db::nextfn]
+      set ::db::FN($id) [list test_collate $ename]
+    }
+    set rc [lindex [::srv::call collate [::harness_db $db] test_collate $id $enc] 1]
+    if {$rc != 0} break
+  }
+  if {$rc != 0} { return -code error [::harness_errname $rc] }
+  return {}
+}
+proc add_test_collate_needed {db} {
+  set ids {}
+  foreach ename {UTF-8 UTF-16LE UTF-16BE} {
+    set id [incr ::db::nextfn]
+    set ::db::FN($id) [list test_collate $ename]
+    lappend ids $id
+  }
+  ::srv::call collneeded16 [::harness_db $db] {*}$ids
+  return {}
+}
+set ::sqlite_last_needed_collation ""
+trace add variable ::sqlite_last_needed_collation read {apply {{args} {
+  set ::sqlite_last_needed_collation [::srv::fromu8 [lindex [::srv::call lastneeded] 1]]
+}}}
+# add_test_function DB UTF8 UTF16LE UTF16BE: test_function in each
+# encoding asked for, calling [test_function ENCODING ARG].
+proc add_test_function {db utf8 utf16le utf16be} {
+  foreach {on enc ename} [list $utf8 1 UTF-8 $utf16le 2 UTF-16LE $utf16be 3 UTF-16BE] {
+    if {!$on} continue
+    set id [incr ::db::nextfn]
+    set ::db::FN($id) [list test_function $ename]
+    set ::db::FNT($id) text
+    set ::db::FNDB($id) $db
+    set ::db::FNC($id) 1
+    ::srv::call function [::harness_db $db] test_function 1 $enc $id
+  }
+  return {}
+}
+
+# The printf commands of test1.c.  Tcl_GetInt: a 32-bit value.
+proc ::harness_int32 {v} {
+  if {![string is wideinteger -strict [string trim $v]]} {
+    return -code error "expected integer but got \"$v\""
+  }
+  set v [expr {[string trim $v] & 0xffffffff}]
+  if {$v >= 0x80000000} { set v [expr {$v - 0x100000000}] }
+  return $v
+}
+proc ::harness_double {v} {
+  if {![string is double -strict [string trim $v]]} {
+    return -code error "expected floating-point number but got \"$v\""
+  }
+  return "r[binary format q [expr {double([string trim $v])}]]"
+}
+proc ::harness_mprintf {n fmt args} {
+  ::srv::fromu8 [lindex [::srv::call mprintf $n [::srv::u8 $fmt] {*}$args] 1]
+}
+proc sqlite3_mprintf_int {fmt a b c} {
+  ::harness_mprintf -1 $fmt i[::harness_int32 $a] i[::harness_int32 $b] i[::harness_int32 $c]
+}
+proc sqlite3_mprintf_int64 {fmt a b c} {
+  set l {}
+  foreach v [list $a $b $c] {
+    if {![string is wideinteger -strict [string trim $v]]} {
+      return -code error "argument is not a valid 64-bit integer"
+    }
+    lappend l I[expr {wide([string trim $v])}]
+  }
+  ::harness_mprintf -1 $fmt {*}$l
+}
+proc sqlite3_mprintf_long {fmt a b c} {
+  set l {}
+  foreach v [list $a $b $c] { lappend l I[expr {[::harness_int32 $v] & 0xffffffff}] }
+  ::harness_mprintf -1 $fmt {*}$l
+}
+proc sqlite3_mprintf_str {fmt a b {str ""}} {
+  set s [expr {[llength [info level 0]] > 4 ? "s[::srv::u8 $str]" : "n"}]
+  ::harness_mprintf -1 $fmt i[::harness_int32 $a] i[::harness_int32 $b] $s
+}
+proc sqlite3_snprintf_str {n fmt a b {str ""}} {
+  set n [::harness_int32 $n]
+  if {$n < 0} { return -code error "N must be non-negative" }
+  set s [expr {[llength [info level 0]] > 5 ? "s[::srv::u8 $str]" : "n"}]
+  ::harness_mprintf $n $fmt i[::harness_int32 $a] i[::harness_int32 $b] $s
+}
+proc sqlite3_mprintf_stronly {fmt str} {
+  ::harness_mprintf -1 $fmt "s[::srv::u8 $str]"
+}
+proc sqlite3_mprintf_double {fmt a b r} {
+  ::harness_mprintf -1 $fmt i[::harness_int32 $a] i[::harness_int32 $b] [::harness_double $r]
+}
+proc sqlite3_mprintf_scaled {fmt r1 r2} {
+  ::harness_double $r1; ::harness_double $r2
+  ::harness_mprintf -1 $fmt "r[binary format q [expr {double($r1) * double($r2)}]]"
+}
+proc sqlite3_mprintf_hexdouble {fmt hex} {
+  if {![regexp {^[0-9a-fA-F]{16}} $hex]} {
+    return -code error "2nd argument should be 16-characters of hex"
+  }
+  ::harness_mprintf -1 $fmt "r[binary format w 0x[string range $hex 0 15]]"
+}
+proc sqlite3_snprintf_int {n fmt a} {
+  ::srv::fromu8 [lindex [::srv::call snprintf_int $n [::srv::u8 $fmt] $a] 1]
+}
+# (%z and %n need C pointers: the same results with %s, and the length.)
+proc sqlite3_mprintf_z_test {sep args} {
+  set z ""
+  foreach a $args {
+    set z [::harness_mprintf -1 "%s%s%s" "s[::srv::u8 $z]" "s[::srv::u8 $sep]" "s[::srv::u8 $a]"]
+  }
+  return $z
+}
+proc sqlite3_mprintf_n_test {s} { string length [::srv::u8 $s] }
+
+# test1.c's exec and get_table commands (exec_printf_cb: the column names
+# before the first row, then the values, NULL as "NULL").
+proc ::harness_exec_list {db sql} {
+  set r [::srv::call exec [::harness_db $db] $sql]
+  set rc [lindex $r 1]
+  if {$rc != 0} { return [list $rc [lindex [::srv::value [lindex $r 2]] 1]] }
+  set out {}
+  foreach v [lrange $r 4 end] {
+    lassign [::srv::value $v] t x
+    lappend out [expr {$t eq "null" ? "NULL" : $x}]
+  }
+  return [list $rc $out]
+}
+proc sqlite3_exec_printf {db fmt str} {
+  set sql [::harness_mprintf -1 $fmt "s[::srv::u8 $str]"]
+  ::harness_exec_list $db [::srv::u8 $sql]
+}
+proc sqlite3_exec_hex {db hex} {
+  set b [::srv::u8 $hex]
+  set out {}
+  for {set j 0} {[string length $out] < 500 && $j < [string length $b]} {incr j} {
+    if {[string index $b $j] eq "%" && [string length $b] > $j + 2} {
+      scan [string range $b [expr {$j+1}] [expr {$j+2}]] %x v
+      append out [format %c [expr {$v & 0xff}]]
+      incr j 2
+    } else {
+      append out [string index $b $j]
+    }
+  }
+  ::harness_exec_list $db $out
+}
+proc sqlite3_exec_nr {db sql} { ::srv::call exec [::harness_db $db] [::srv::u8 $sql]; return {} }
+proc sqlite3_get_table_printf {db fmt str {count ""}} {
+  set sql [::harness_mprintf -1 $fmt "s[::srv::u8 $str]"]
+  set r [::srv::call gettable [::harness_db $db] [::srv::u8 $sql]]
+  set rc [lindex $r 1]
+  set out [list $rc]
+  if {$rc == 0} {
+    lassign [lrange $r 2 3] nRow nCol
+    if {$count eq ""} {
+      lappend out $nRow $nCol
+      set n [expr {($nRow + 1) * $nCol}]
+    } else {
+      # (With no counts, test1.c shows COUNT values.)
+      set n $count
+    }
+    foreach v [lrange $r 4 [expr {3 + $n}]] {
+      lassign [::srv::value $v] t x
+      lappend out [expr {$t eq "null" ? "NULL" : $x}]
+    }
+  } else {
+    lappend out [::srv::fromu8 [lindex $r 2]]
+  }
+  return $out
+}
+
+# test_sqlite3_log SCRIPT: SQLITE_CONFIG_LOG calls SCRIPT with the code's
+# name and the message (none: no log callback).
+proc test_sqlite3_log {{script ""}} {
+  set ::harness_logscript $script
+  ::srv::call log [expr {$script ne ""}]
+  return {}
+}
+proc ::harness_log {code msg} {
+  uplevel #0 [list {*}$::harness_logscript [::harness_errname $code] $msg]
+}
+
+# test_rtree.c
+proc register_cube_geom {db} {
+  ::harness_errname [lindex [::srv::call rtreegeom [::harness_db $db] cube] 1]
+}
+proc register_circle_geom {db} {
+  ::harness_errname [lindex [::srv::call rtreegeom [::harness_db $db] circle] 1]
+}
+
+# register_tclvar_module (test_tclvar.c): the "tclvar" table of the
+# interpreter's global variables.  The server's module calls these.
+proc register_tclvar_module {db} {
+  ::srv::call tclvarmod [::harness_db $db]
+  proc ::like {pattern str} {
+    set p [string map {% * _ ?} $pattern]
+    string match $p $str
+  }
+  proc ::tclvar_filter_cmd {eq match glob regexp like} {
+    set res {}
+    set pattern $eq
+    if {$pattern=={}} { set pattern $match }
+    if {$pattern=={}} { set pattern * }
+    foreach v [uplevel #0 info vars $pattern] {
+      if {($glob=={} || [string match $glob [uplevel #0 set $v]])
+       && ($like=={} || [like $like [uplevel #0 set $v]])
+       && ($regexp=={} || [regexp $regexp [uplevel #0 set $v]])
+      } {
+        lappend res $v
+      }
+    }
+    set res
+  }
+  return {}
+}
+# xFilter: for each variable, its name, whether an array element follows,
+# and the element (the scan of test_tclvar.c's next2(), done at once).
+proc ::harness_tclvar_filter {eq match glob regexp like} {
+  set out {}
+  foreach v [uplevel #0 [list tclvar_filter_cmd $eq $match $glob $regexp $like]] {
+    set names [uplevel #0 [list array names $v]]
+    if {[llength $names] == 0} {
+      lappend out $v 0 {}
+    } else {
+      foreach n $names { lappend out $v 1 $n }
+    }
+  }
+  return $out
+}
+proc ::harness_tclvar_value {name idx} {
+  if {$idx ne ""} {
+    if {[catch {uplevel #0 [list set ${name}($idx)]} v]} { return "" }
+  } else {
+    if {[catch {uplevel #0 [list set $name]} v]} { return "" }
+  }
+  return $v
+}
+proc ::harness_tclvar_setomit {} {
+  expr {[info exists ::tclvar_set_omit] && $::tclvar_set_omit}
+}
+proc ::harness_tclvar_unset {name} { catch {uplevel #0 [list unset $name]}; return {} }
+proc ::harness_tclvar_set {name value} { catch {uplevel #0 [list set $name $value]}; return {} }
+proc register_schema_module {db} { ::srv::call schemamod [::harness_db $db]; return {} }
+
+# sqlite3_autovacuum_pages DB ?SCRIPT? (test1.c)
+proc sqlite3_autovacuum_pages {db {script ""}} {
+  set ::harness_avpscript $script
+  set rc [lindex [::srv::call avp [::harness_db $db] [expr {$script ne ""}]] 1]
+  if {$rc != 0} { return -code error "sqlite3_autovacuum_pages() returns $rc" }
+  return {}
+}
+proc ::harness_avp {schema a b c} {
+  # (Tcl_Eval of the script and the four words; an integer result, or none.)
+  catch {uplevel #0 "$::harness_avpscript [list $schema $a $b $c]"} r
+  if {[string is integer -strict $r]} { return [expr {int($r)}] }
+  return ""
+}
+proc sqlite3_table_column_metadata {db zdb tbl {col ""}} {
+  set args [list colmeta [::harness_db $db] [::srv::u8 $zdb] [::srv::u8 $tbl]]
+  if {[llength [info level 0]] > 4} { lappend args [::srv::u8 $col] }
+  set r [::srv::call {*}$args]
+  if {[lindex $r 1] != 0} { return -code error [::srv::fromu8 [lindex $r 2]] }
+  list [::srv::fromu8 [lindex $r 2]] [::srv::fromu8 [lindex $r 3]] {*}[lrange $r 4 6]
+}
+proc sqlite3_bind_value_from_select {st idx sql} {
+  set r [::srv::call bindsel [::harness_stmt $st] $idx [::srv::u8 $sql]]
+  if {[lindex $r 1] != 0} {
+    return -code error "[lindex $r 2][::srv::fromu8 [lindex $r 3]]"
+  }
+  return {}
+}
+# sqlite_bind STMT IDX VALUE MODE (test1.c's test_bind)
+set ::sqlite_static_bind_value ""
+set ::sqlite_static_bind_nbyte 0
+proc sqlite_bind {st idx value mode} {
+  switch -- $mode {
+    null { set v n }
+    static { set v "t[::srv::u8 $::sqlite_static_bind_value]" }
+    static-nbytes {
+      set v "t[string range [::srv::u8 $::sqlite_static_bind_value] 0 [expr {$::sqlite_static_bind_nbyte - 1}]]"
+    }
+    normal { set v "t[::srv::u8 $value]" }
+    blob10 { set v "tabc\x00xyz\x00pq" }
+    default { return -code error {4th argument should be "null" or "static" or "normal"} }
+  }
+  set rc [lindex [::srv::call bind [::harness_stmt $st] $idx $v] 1]
+  if {$rc != 0} { return -code error "($rc) [lindex [::srv::call errstr $rc] 1]" }
+  return {}
+}
+# tcl_variable_type VAR: the internal type of the variable's value.
+proc tcl_variable_type {name} {
+  upvar #0 $name v
+  set r [::tcl::unsupported::representation $v]
+  if {[regexp {^value is an? (\S+) with} $r -> t] && $t ne "pure"} { return $t }
+  return ""
+}
+
+# sqlite3_create_window_function DB NAME XSTEP XFINAL XVALUE XINVERSE
+# (test_window.c): each method gets the value of the last step (or "")
+# and its arguments.
+proc sqlite3_create_window_function {db name xStep xFinal xValue xInverse} {
+  set id [incr ::db::nextfn]
+  set ::harness_win($id) [dict create step $xStep final $xFinal value $xValue inverse $xInverse]
+  set rc [lindex [::srv::call winfunc [::harness_db $db] [::srv::u8 $name] $id] 1]
+  if {$rc != 0} { return -code error [::harness_errname $rc] }
+  return {}
+}
+proc ::harness_win {id method hasval val args} {
+  set script [dict get $::harness_win($id) $method]
+  uplevel #0 [list {*}$script $val {*}$args]
+}
+# (The port's API cannot leave out some of a window function's methods.)
+proc test_create_window_function_misuse {db} { return {} }
+proc test_create_sumint {db} {
+  set rc [lindex [::srv::call sumint [::harness_db $db] 0] 1]
+  if {$rc != 0} { return -code error [::harness_errname $rc] }
+  return {}
+}
+proc test_override_sum {db} {
+  set rc [lindex [::srv::call sumint [::harness_db $db] 1] 1]
+  if {$rc != 0} { return -code error [::harness_errname $rc] }
+  return {}
+}
+
+proc sqlite3_stmt_readonly {st} { expr {[::harness_col $st 0 readonly] != 0} }
+proc sqlite3_stmt_busy {st} { expr {[::harness_col $st 0 busy] != 0} }
+proc sqlite3_stmt_isexplain {st} { ::harness_col $st 0 isexplain }
+# sqlite3BitvecBuiltinTest SIZE PROGRAM (test2.c): the numbers of PROGRAM.
+proc sqlite3BitvecBuiltinTest {sz prog} {
+  set sz [::harness_int32 $sz]
+  set ops [lrange [regexp -all -inline {[0-9]+} $prog] 0 98]
+  set l {}
+  foreach x $ops { lappend l [expr {[scan $x %d] & 0x7fffffff}] }
+  lindex [::srv::call bitvec $sz {*}$l] 1
+}
+proc btree_varint_test {start mult count incr} {
+  set args {}
+  foreach v [list $start $mult $count $incr] { lappend args [expr {[::harness_int32 $v] & 0xffffffff}] }
+  set e [lindex [::srv::call varint {*}$args] 1]
+  if {$e ne ""} { return -code error $e }
+  return {}
+}
+proc sqlite3_prepare_tkt3134 {db} {
+  set r [::srv::call tkt3134 [::harness_db $db]]
+  if {[lindex $r 1] != 0} { return -code error "([lindex $r 1]) [::srv::fromu8 [lindex $r 2]]" }
+  return {}
+}
+proc vfs_unregister_all {} { ::srv::call vfsunreg; return {} }
+proc vfs_reregister_all {} { ::srv::call vfsrereg; return {} }
+proc register_fs_module {db} { ::srv::call fsmod [::harness_db $db]; return {} }
+proc sqlite3_normalize {sql} {
+  lindex [::srv::value [lindex [::srv::call normalize [::srv::u8 $sql]] 1]] 1
+}
+proc sqlite3_quota_glob {pat text} { lindex [::srv::call quotaglob [::srv::u8 $pat] [::srv::u8 $text]] 1 }
+# sqlite3_pager_refcounts DB (test1.c): each database's pager reference
+# count, -1 for none.
+proc sqlite3_pager_refcounts {db} {
+  set h [::harness_db $db]
+  set out {}
+  for {set i 0} {$i < [::harness_dbapi $db ndb]} {incr i} {
+    set r [::srv::call pagerstats $h $i]
+    lappend out [expr {[lindex $r 0] eq "ok" ? [lindex $r 1] : -1}]
+  }
+  return $out
+}
+proc add_alignment_test_collations {db} { ::srv::call aligncoll [::harness_db $db]; return {} }

@@ -141,7 +141,7 @@ pub enum MemObject {
     /// sub-program between its runs (see `vdbe::frame`).
     Frame(Vec<Mem>),
     /// `MEM_Agg`: an aggregate's state (`sqlite3_aggregate_context`).
-    Agg(Box<dyn super::func::AggState>),
+    Agg(super::func::AggHolder),
     /// `sqlite3VdbeMemSetPointer`: a pointer value (`sqlite3_bind_pointer`,
     /// `sqlite3_result_pointer`).
     Pointer(PointerValue),

@@ -134,12 +134,17 @@ proc ::srv::callback_func {r} {
   set name $::db::FNDB($id)
   foreach a [lrange $r 2 end] {
     lassign [value $a] t v
-    if {$t eq "null"} { set v $::db::DB($name,null) }
+    if {$t eq "null"} {
+      set v [expr {[info exists ::db::DB($name,null)] ? $::db::DB($name,null) : ""}]
+    }
     lappend cmd $v
   }
   if {[catch {uplevel #0 $cmd} res]} {
-    send [list reterr [u8 $res]]
-    return
+    # (A function of test1.c ignores the error: its result is the message.)
+    if {![info exists ::db::FNC($id)]} {
+      send [list reterr [u8 $res]]
+      return
+    }
   }
   set t $::db::FNT($id)
   if {$t eq "any"} { set t [objtype $res] }
