@@ -28,10 +28,7 @@ jobs:
         run: |
           cargo test -p sqlite3 --release --lib os::
           cargo test -p sqlite3 --release --test os_win
-      # The rest of the suite was written on Unix; failures here are
-      # portability work still to do, so they do not fail the job yet.
-      - name: Full sqlite3 test suite (informational)
-        continue-on-error: true
+      - name: Full sqlite3 test suite
         run: cargo test -p sqlite3 --release --no-fail-fast
 
   # Type-check the Windows-only code on Linux too.

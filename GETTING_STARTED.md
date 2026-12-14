@@ -13,9 +13,10 @@ A runnable version of every example is in
 ## Requirements
 
 * Rust 1.75 or later (`rustup update stable`).
-* Linux, macOS or Windows.  Windows is newer: its VFS passes its own
-  tests in CI (`.github/workflows/windows.yml`), but the rest of the test
-  suite was written on Unix and is not yet required to pass there.
+* Linux, macOS or Windows.  On Windows, CI
+  (`.github/workflows/windows.yml`) runs the library's test suite.  The
+  tests that compare with C SQLite in another process are Unix-only, as is
+  the TCL-suite harness (`crates/tcltest`).
 * No C compiler and no C SQLite are needed.  The library is all Rust.  Its
   one dependency, `crates/os-sys`, holds the few system calls that need
   `unsafe` (file locks, `mmap` for the WAL index, `fsync`; on Windows the
