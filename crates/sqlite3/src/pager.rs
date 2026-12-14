@@ -433,6 +433,11 @@ impl<E: Default + Send + 'static> Pager<E> {
         }
     }
 
+    /// The open database file, if any (`sqlite3PagerFile`).
+    pub fn file_mut(&mut self) -> Option<&mut (dyn crate::os::VfsFile + 'static)> {
+        self.fd.as_deref_mut()
+    }
+
     /// `sqlite3OsFileControl` on the database file (`sqlite3_file_control`):
     /// `SQLITE_NOTFOUND` without one.
     pub fn file_control(&mut self, op: &mut FileControl) -> Result<()> {

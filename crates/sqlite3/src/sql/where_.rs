@@ -12,6 +12,7 @@ use super::schema::{Index, LogEst, Table};
 use super::selectcode::{distinct, wf};
 use super::tk;
 use super::whereint::*;
+use crate::connection::opt;
 use crate::util::logest::{log_est, log_est_add};
 use crate::vdbe::record::{KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC};
 
@@ -1202,7 +1203,7 @@ impl<'w> Planner<'_, '_, 'w> {
                     let log_k = est_log(n_in);
                     let x = m + log_k + 10 - (n_in + r_log_size);
                     if x >= 0 {
-                    } else if n_in_mul < 2 {
+                    } else if n_in_mul < 2 && self.p.db.opt_enabled(opt::SEEK_SCAN) {
                         new.add_flags(ws::IN_SEEKSCAN);
                     } else {
                         cur = next(&mut scan, self.p);
@@ -1335,6 +1336,7 @@ impl<'w> Planner<'_, '_, 'w> {
             && usize::from(saved_n_eq) == new.l_term.len()
             && !idx.no_skip_scan
             && idx.has_stat1
+            && self.p.db.opt_enabled(opt::SKIP_SCAN)
             && idx.ai_row_log_est[usize::from(saved_n_eq) + 1] >= 42
             && !src.fg.from_exists
         {
@@ -1558,7 +1560,6 @@ pub const ONEPASS_SINGLE: u8 = 1;
 /// See [`ONEPASS_OFF`].
 pub const ONEPASS_MULTI: u8 = 2;
 /// `SQLITE_OnePass`
-const OPT_ONE_PASS: u32 = 0x0800_0000;
 /// `OPFLAG_FORDELETE`
 pub const OPFLAG_FORDELETE: u16 = 0x08;
 
@@ -1926,7 +1927,9 @@ impl<'w> Planner<'_, '_, 'w> {
                     || (m == 0
                         && !idx.b_unordered
                         && idx.sz_idx_row < tab.sz_tab_row
-                        && ctx.wctrl & wf2::ONEPASS_DESIRED == 0)
+                        && ctx.wctrl & wf2::ONEPASS_DESIRED == 0
+                        && crate::open::covering_index_scan()
+                        && self.p.db.opt_enabled(opt::COVER_IDX_SCAN))
                 {
                     new.i_sort_idx = if b { this_sort } else { 0 };
                     new.r_run = (i32::from(r_size)
@@ -2239,6 +2242,9 @@ impl Planner<'_, '_, '_> {
         rev_mask: &mut Bitmask,
     ) -> i8 {
         let ctx = self.ctx;
+        if n_loop > 0 && !self.p.db.opt_enabled(opt::ORDER_BY_IDX_JOIN) {
+            return 0;
+        }
         let n_order_by = ob.a.len();
         if n_order_by > (BMS - 1) as usize {
             return 0;
@@ -2343,6 +2349,7 @@ impl Planner<'_, '_, '_> {
                 let idx: Option<&Index>;
                 if l.flags() & ws::IPK != 0 {
                     if l.order_by.is_some()
+                        && self.p.db.opt_enabled(opt::ORDER_BY_SUBQ)
                         && self.path_match_subquery_ob(
                             &l,
                             i_loop,
@@ -2571,7 +2578,7 @@ impl Planner<'_, '_, '_> {
     fn compute_mx_choice(&mut self, sol: &mut Solution) -> usize {
         let ctx = self.ctx;
         let n_loop = ctx.n_level;
-        if n_loop >= 4 && !sol.b_star_done {
+        if n_loop >= 4 && !sol.b_star_done && self.p.db.opt_enabled(opt::STAR_QUERY) {
             sol.b_star_done = true;
             let from = &ctx.src.a;
             let mut start = 0usize;
@@ -3431,7 +3438,7 @@ pub fn where_begin(
         if let Some(o) = order_by {
             wi.n_ob_sat = o.a.len() as i8;
         }
-        if wctrl & wf::WANT_DISTINCT != 0 {
+        if wctrl & wf::WANT_DISTINCT != 0 && p.db.opt_enabled(opt::DISTINCT_OPT) {
             wi.e_distinct = distinct::UNIQUE;
         }
         if select.is_some_and(|s| s.sel_flags & super::ast::sf::MULTI_VALUE == 0) {
@@ -3480,7 +3487,11 @@ pub fn where_begin(
     }
     if wctrl & wf::WANT_DISTINCT != 0 {
         let rs = result_set.cloned().unwrap_or_default();
-        if is_distinct_redundant(p, &wi.ctx, &rs) {
+        if !p.db.opt_enabled(opt::DISTINCT_OPT) {
+            // The DISTINCT optimization is turned off.
+            wctrl &= !wf::WANT_DISTINCT;
+            wi.ctx.wctrl &= !wf::WANT_DISTINCT;
+        } else if is_distinct_redundant(p, &wi.ctx, &rs) {
             wi.e_distinct = distinct::UNIQUE;
         } else if order_by.is_none() {
             wi.ctx.wctrl |= wf::DISTINCTBY;
@@ -3568,10 +3579,11 @@ pub fn where_begin(
     if wi.levels.len() >= 2
         && result_set.is_some()
         && wctrl & (wf::AGG_DISTINCT | wf2::KEEP_ALL_JOINS) == 0
+        && p.db.opt_enabled(opt::OMIT_NOOP_JOIN)
     {
         not_ready = omit_noop_join(&mut wi, not_ready);
     }
-    if wi.levels.len() >= 2 {
+    if wi.levels.len() >= 2 && p.db.opt_enabled(opt::BLOOM_FILTER) {
         reanalyze |= check_if_bloom_filter_is_useful(&mut wi);
     }
     set_maybe_reanalyze(p, &wi.ctx, reanalyze);
@@ -3586,7 +3598,7 @@ pub fn where_begin(
             || (wctrl & wf2::ONEPASS_MULTIROW != 0
                 && !tab0.is_virtual()
                 && (ws_flags & ws::MULTI_OR == 0 || wctrl & wf2::DUPLICATES_OK != 0)
-                && p.db.db_opt_flags & OPT_ONE_PASS == 0)
+                && p.db.opt_enabled(opt::ONE_PASS))
         {
             wi.e_one_pass = if b_onerow {
                 ONEPASS_SINGLE
@@ -3686,7 +3698,7 @@ pub fn where_begin(
             } else {
                 i_index_cur = p.n_tab;
                 p.n_tab += 1;
-                if ix.b_has_expr {
+                if ix.b_has_expr && p.db.opt_enabled(opt::INDEXED_EXPR) {
                     let item = wi.ctx.src.a[i_from].clone();
                     add_indexed_expr(p, &tab, &ix, i_index_cur, &item);
                 }

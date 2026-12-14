@@ -114,12 +114,91 @@ static sqlite3_vfs devsym_vfs = {
   devsymRandomness, devsymSleep, devsymCurrentTime, 0, 0
 };
 
+static sqlite3_vfs writecrash_vfs;
 static void devsymRegister(int iDc, int iSectorSize){
   if( gDevsym.pVfs==0 ){
     gDevsym.pVfs = sqlite3_vfs_find(0);
     devsym_vfs.szOsFile += gDevsym.pVfs->szOsFile;
+    writecrash_vfs.szOsFile += gDevsym.pVfs->szOsFile;
     sqlite3_vfs_register(&devsym_vfs, 0);
+    sqlite3_vfs_register(&writecrash_vfs, 0);
   }
   gDevsym.iDeviceChar = iDc>=0 ? iDc : 0;
   gDevsym.iSectorSize = iSectorSize>=0 ? iSectorSize : 512;
+}
+
+/* The "writecrash" VFS (test_devsym.c): the N'th write
+** (sqlite3_crash_on_write N) aborts the process.  In a child testfixture
+** (see crash.c) the abort is simulated: nothing more reaches the disk until
+** the child is reaped.
+**
+**   crashonwrite N
+*/
+static int crashDead;   /* (crash.c) */
+static int crashStop;
+static int nWriteCrash = 0;
+static int writecrashWrite(sqlite3_file *f, const void *z, int n, sqlite3_int64 o){
+  if( crashDead ) return SQLITE_OK;
+  if( nWriteCrash>0 ){
+    nWriteCrash--;
+    if( nWriteCrash==0 ){
+      /* abort() */
+      crashDead = 2;
+      crashStop = 1;
+      return SQLITE_OK;
+    }
+  }
+  return REAL(f)->pMethods->xWrite(REAL(f), z, n, o);
+}
+static int writecrashTruncate(sqlite3_file *f, sqlite3_int64 n){
+  if( crashDead ) return SQLITE_OK;
+  return REAL(f)->pMethods->xTruncate(REAL(f), n);
+}
+static int writecrashSync(sqlite3_file *f, int flags){
+  if( crashDead ) return SQLITE_OK;
+  return REAL(f)->pMethods->xSync(REAL(f), flags);
+}
+static int writecrashSectorSize(sqlite3_file *f){
+  return REAL(f)->pMethods->xSectorSize(REAL(f));
+}
+static int writecrashDeviceCharacteristics(sqlite3_file *f){
+  return REAL(f)->pMethods->xDeviceCharacteristics(REAL(f));
+}
+static int writecrashShmUnmap(sqlite3_file *f, int d){
+  return REAL(f)->pMethods->xShmUnmap(REAL(f), crashDead ? 0 : d);
+}
+static sqlite3_io_methods writecrash_io_methods = {
+  2, devsymClose, devsymRead, writecrashWrite, writecrashTruncate,
+  writecrashSync, devsymFileSize, devsymLock, devsymUnlock,
+  devsymCheckReservedLock, devsymFileControl, writecrashSectorSize,
+  writecrashDeviceCharacteristics, devsymShmMap, devsymShmLock,
+  devsymShmBarrier, writecrashShmUnmap
+};
+static int writecrashOpen(sqlite3_vfs *pVfs, const char *zName, sqlite3_file *pFile,
+                          int flags, int *pOutFlags){
+  devsym_file *p = (devsym_file *)pFile;
+  int rc;
+  (void)pVfs;
+  p->pReal = (sqlite3_file *)&p[1];
+  rc = gDevsym.pVfs->xOpen(gDevsym.pVfs, zName, p->pReal, flags, pOutFlags);
+  pFile->pMethods = p->pReal->pMethods ? &writecrash_io_methods : 0;
+  return rc;
+}
+static int writecrashDelete(sqlite3_vfs *v, const char *z, int d){
+  if( crashDead ) return SQLITE_OK;
+  return devsymDelete(v, z, d);
+}
+static sqlite3_vfs writecrash_vfs = {
+  2, sizeof(devsym_file), 512, 0, "writecrash", 0,
+  writecrashOpen, writecrashDelete, devsymAccess, devsymFullPathname,
+  0, 0, 0, 0,
+  devsymRandomness, devsymSleep, devsymCurrentTime, 0, 0
+};
+
+/* devsym_crash_on_write */
+static void devsymCrashOnWrite(int nWrite){
+  if( gDevsym.pVfs==0 ){
+    devsymRegister(-1, -1);
+  }
+  nWriteCrash = nWrite;
 }

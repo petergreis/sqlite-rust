@@ -2441,12 +2441,13 @@ fn locale_func(global: &Fts5Global, ctx: &mut FuncContext<'_>, args: &mut [Mem])
     }
 }
 
+/// The `fts5` module of `fts5Init`.
+pub(crate) fn register_module(db: &mut Connection, g: &Arc<Fts5Global>) -> ErrorCode {
+    db.create_module("fts5", Some(Arc::new(Fts5Module(g.clone()))))
+}
+
 /// The SQL functions of `fts5Init`.
 pub(crate) fn register(db: &mut Connection, g: &Arc<Fts5Global>) -> ErrorCode {
-    let rc = db.create_module("fts5", Some(Arc::new(Fts5Module(g.clone()))));
-    if rc != ErrorCode::OK {
-        return rc;
-    }
     use crate::sql::callback as cb;
     let flags_det = 1 | cb::DETERMINISTIC | cb::INNOCUOUS;
     let gl = g.clone();

@@ -513,6 +513,9 @@ pub fn write_back(wc: &WhereClause, root: &mut Expr) {
 
 /// `termIsEquivalence`
 fn term_is_equivalence(p: &mut Parse, e: &Expr, src: &SrcList) -> bool {
+    if !p.db.opt_enabled(crate::connection::opt::TRANSITIVE) {
+        return false;
+    }
     if e.op != tk::EQ && e.op != tk::IS {
         return false;
     }

@@ -507,6 +507,14 @@ proc sqlite3_carray_bind {args} {
 # sqlite3_simulate_device ?-sectorsize N? ?-characteristics FLAGS?
 # (test6.c): the "devsym" VFS (devsym.c).
 proc sqlite3_simulate_device {args} {
+  lassign [::harness_devsym_args $args] dc ss
+  ::srv::call devsym $dc $ss
+  return {}
+}
+# processDevSymArgs (test6.c): the device characteristics and sector size
+# the options give, -1 for each not given.
+proc ::harness_devsym_args {al} {
+  set args $al
   set dc -1
   set ss -1
   set flags {atomic 0x1 atomic512 0x2 atomic1k 0x4 atomic2k 0x8 atomic4k 0x10
@@ -532,7 +540,69 @@ proc sqlite3_simulate_device {args} {
       }
     }
   }
-  ::srv::call devsym $dc $ss
+  return [list $dc $ss]
+}
+# The crash VFS (test6.c, crash.c).
+proc sqlite3_crash_enable {args} {
+  if {[llength $args] != 1 && [llength $args] != 2} {
+    return -code error "wrong # args: should be \"sqlite3_crash_enable ENABLE ?DEFAULT?\""
+  }
+  set v {}
+  foreach b $args {
+    if {![string is boolean -strict $b]} { return -code error "expected boolean value but got \"$b\"" }
+    lappend v [expr {[string is true $b] ? 1 : 0}]
+  }
+  if {[llength $v] == 1} { lappend v 0 }
+  ::srv::call crashenable {*}$v
+  return {}
+}
+proc sqlite3_crashparams {args} {
+  if {[llength $args] < 2} {
+    return -code error "wrong # args: should be \"sqlite3_crashparams ?OPTIONS? DELAY CRASHFILE\""
+  }
+  set file [lindex $args end]
+  set delay [lindex $args end-1]
+  if {[string length [encoding convertto utf-8 $file]] >= 500} {
+    return -code error "Filename is too long: \"$file\""
+  }
+  if {![string is integer -strict $delay]} { return -code error "expected integer but got \"$delay\"" }
+  lassign [::harness_devsym_args [lrange $args 0 end-2]] dc ss
+  ::srv::call crashparams $dc $ss $delay [::srv::u8 $file]
+  return {}
+}
+proc sqlite3_crash_on_write {args} {
+  if {[llength $args] != 1} { return -code error "wrong # args: should be \"sqlite3_crash_on_write NWRITE\"" }
+  set n [lindex $args 0]
+  if {![string is integer -strict $n]} { return -code error "expected integer but got \"$n\"" }
+  ::srv::call crashonwrite $n
+  return {}
+}
+# sqlite_abort (test1.c): abort() the process.  Only a child testfixture
+# can: one of crashsql (::harness_crash_exec) is "killed by SIGABRT", and
+# one of launch_testfixture (::harness_child_open) hangs up.
+proc sqlite_abort {args} {
+  if {[info exists ::H(crashchild)]} {
+    ::srv::call crashabort
+    ::srv::dead
+  }
+  if {![info exists ::H(child)]} { error "sqlite_abort: not in a child testfixture" }
+  set ::H(aborted) 1
+  interp cancel -unwind -- {} "aborted"
+}
+proc sqlite3_crash_now {args} {
+  if {[llength $args] != 0} { return -code error "wrong # args: should be \"sqlite3_crash_now \"" }
+  ::srv::call crashnow
+  return {}
+}
+# btree_set_cache_size BT N (test3.c): the main database's cache size.
+proc btree_set_cache_size {bt n} {
+  lassign $bt - h
+  foreach k [array names ::db::DB *,h] {
+    if {$::db::DB($k) == $h} {
+      [lindex [split $k ,] 0] eval "PRAGMA main.cache_size = [expr {int($n)}]"
+      return {}
+    }
+  }
   return {}
 }
 # test_stmt_status STMT PARAMETER RESETFLAG
@@ -934,10 +1004,21 @@ proc ::srv::vt_hdl {hdl args} {
 # "tcl call CMD ARG...".
 # sqlite3_shutdown, sqlite3_initialize and the sqlite3_config commands
 # (test_mutex.c, test_malloc.c): the error code's name.
-proc sqlite3_shutdown {} { ::harness_errname [lindex [::srv::call shutdown] 1] }
-proc sqlite3_initialize {} { ::harness_errname [lindex [::srv::call initialize] 1] }
+proc sqlite3_shutdown {} {
+  # (A child testfixture's process is its own: not the server's.)
+  if {[info exists ::H(crashchild)]} { return SQLITE_OK }
+  ::harness_errname [lindex [::srv::call shutdown] 1]
+}
+proc sqlite3_initialize {} {
+  if {[info exists ::H(crashchild)]} { return SQLITE_OK }
+  ::harness_errname [lindex [::srv::call initialize] 1]
+}
 proc sqlite3_config_uri {b} {
   ::harness_errname [lindex [::srv::call config uri [expr {$b ? 1 : 0}]] 1]
+}
+proc sqlite3_config_cis {b} {
+  if {![string is boolean -strict $b]} { error "expected boolean value but got \"$b\"" }
+  ::harness_errname [lindex [::srv::call config cis [expr {$b ? 1 : 0}]] 1]
 }
 proc sqlite3_config_pmasz {n} { ::harness_errname [lindex [::srv::call config pmasz [expr {int($n)}]] 1] }
 proc sqlite3_config {opt} {
@@ -1467,6 +1548,63 @@ proc register_circle_geom {db} {
   ::harness_errname [lindex [::srv::call rtreegeom [::harness_db $db] circle] 1]
 }
 
+# register_box_geom DB SCRIPT and register_box_query DB SCRIPT
+# (ext/rtree/test_rtreedoc.c; rtreedoc.c).  The context's pointer is
+# "ptr:ctx" and its number; the geometry's is "ptr:geom".
+proc register_box_geom {args} {
+  if {[llength $args] != 2} { return -code error "wrong # args: should be \"register_box_geom DB SCRIPT\"" }
+  lassign $args db script
+  set id [incr ::db::nextfn]
+  set ::H(box,$id) $script
+  ::srv::call boxgeom [::db::h $db] $id
+  return ptr:ctx$id
+}
+proc register_box_query {args} {
+  if {[llength $args] != 2} { return -code error "wrong # args: should be \"register_box_query DB SCRIPT\"" }
+  lassign $args db script
+  set id [incr ::db::nextfn]
+  set ::H(box,$id) $script
+  ::srv::call boxquery [::db::h $db] $id
+  return {}
+}
+proc ::harness_box_doubles {z} {
+  set r {}
+  foreach x $z { lappend r [expr {double($x)}] }
+  return $r
+}
+proc ::harness_box_geom {id name params coords} {
+  set script $::H(box,$id)
+  lappend script $name ptr:ctx$id [::harness_box_doubles $params] [::harness_box_doubles $coords] ptr:geom
+  if {[catch {uplevel #0 $script} res]} { return E }
+  if {[catch {llength $res} n]} { return E }
+  if {$n == 0} { return 0 }
+  switch -- [string tolower [lindex $res 0]] {
+    zero { return Z }
+    user { return "U[lrange $res 1 end]" }
+    user_is_zero { return I }
+  }
+  return 0
+}
+proc ::harness_box_deluser {script} {
+  uplevel #0 $script
+  return {}
+}
+proc ::harness_box_query {id arg} {
+  set a {}
+  foreach {k v} $arg {
+    if {$k in {aParam aCoord}} { set v [::harness_box_doubles $v] }
+    if {$k eq "rParentScore"} { set v [expr {double($v)}] }
+    lappend a $k $v
+  }
+  set script $::H(box,$id)
+  lappend script $a
+  if {[catch {uplevel #0 $script} res]} { return E }
+  if {[catch {llength $res} n] || $n != 2} { return E }
+  if {![string is double -strict [lindex $res 1]]} { return E }
+  if {[catch {::tcl::prefix match {not partly fully} [lindex $res 0]} w]} { return E }
+  set e [lsearch -exact {not partly fully} $w]
+  return "$e [format %.17g [lindex $res 1]]"
+}
 # register_tclvar_module (test_tclvar.c): the "tclvar" table of the
 # interpreter's global variables.  The server's module calls these.
 proc register_tclvar_module {db} {
@@ -1643,3 +1781,514 @@ proc sqlite3_pager_refcounts {db} {
   return $out
 }
 proc add_alignment_test_collations {db} { ::srv::call aligncoll [::harness_db $db]; return {} }
+
+# Destructors (sqlite3_create_function_v2, sqlite3_create_collation_v2 of
+# test1.c): the server calls [::harness_destroy ID] when SQLite releases
+# the function or collation.
+proc ::harness_destroy {id} {
+  if {[info exists ::db::FN($id)]} {
+    set script $::db::FN($id)
+    unset ::db::FN($id)
+    if {[catch {uplevel #0 $script} msg]} { bgerror $msg }
+  }
+  return {}
+}
+# sqlite3_create_function_v2 DB NAME NARG ENC ?-func S? ?-step S? ?-final S?
+# ?-destroy S?: the function itself does nothing (returns NULL).
+proc sqlite3_create_function_v2 {args} {
+  if {[llength $args] < 4 || ([llength $args] % 2) == 1} {
+    return -code error "wrong # args: should be \"sqlite3_create_function_v2 DB NAME NARG ENC SWITCHES...\""
+  }
+  lassign $args db name narg enc
+  if {![string is integer -strict $narg]} { return -code error "expected integer but got \"$narg\"" }
+  set encs {utf8 1 utf16 4 utf16le 2 utf16be 3 any 5 0 0}
+  set enc [::tcl::prefix match -message encoding [dict keys $encs] $enc]
+  set sw [dict create -func 0 -step 0 -final 0]
+  set did 0
+  foreach {k v} [lrange $args 4 end] {
+    set k [::tcl::prefix match -message switch {-func -step -final -destroy} $k]
+    if {$k eq "-destroy"} {
+      set did [incr ::db::nextfn]
+      set ::db::FN($did) $v
+    } else {
+      dict set sw $k 1
+    }
+  }
+  set rc [lindex [::srv::call cf2 [::harness_db $db] [::srv::u8 $name] $narg [dict get $encs $enc] \
+      [dict get $sw -func] [dict get $sw -step] [dict get $sw -final] $did] 1]
+  if {$rc != 0} { return -code error [::harness_errname $rc] }
+  return {}
+}
+# sqlite3_create_collation_v2 DB NAME CMP-PROC DEL-PROC
+proc sqlite3_create_collation_v2 {args} {
+  if {[llength $args] != 4} {
+    return -code error "wrong # args: should be \"sqlite3_create_collation_v2 DB-HANDLE NAME CMP-PROC DEL-PROC\""
+  }
+  lassign $args db name cmp del
+  set cid [incr ::db::nextfn]
+  set ::db::FN($cid) $cmp
+  set did [incr ::db::nextfn]
+  set ::db::FN($did) $del
+  set msg [lindex [::srv::call coll2 [::harness_db $db] [::srv::u8 $name] $cid $did] 1]
+  if {$msg ne ""} { return -code error $msg }
+  return {}
+}
+# file_control_external_reader DB ?AUXDB?
+proc file_control_external_reader {args} {
+  if {[llength $args] != 1 && [llength $args] != 2} {
+    return -code error "wrong # args: should be \"file_control_external_reader DB ?AUXDB?\""
+  }
+  lassign $args db aux
+  if {[llength $args] == 1} { set aux main }
+  lassign [::harness_fcntl $db $aux 40 0] rc v
+  if {$rc} { return -code error [::harness_errname $rc] }
+  return $v
+}
+# file_control_test DB: file controls that must fail (the C command only
+# asserts their results).
+# file_control_lasterrno_test DB, file_control_lockproxy_test DB PWD
+# (test1.c; the lock proxy is only for SQLITE_ENABLE_LOCKING_STYLE builds,
+# where the test does nothing).
+proc file_control_lasterrno_test {args} {
+  if {[llength $args] != 1} { return -code error "wrong # args: should be \"file_control_lasterrno_test DB" }
+  lassign [::harness_fcntl [lindex $args 0] "" 4 0] rc v
+  if {$rc} { return -code error $rc }
+  if {$v != 0} { return -code error "Unexpected non-zero errno: $v " }
+  return {}
+}
+proc file_control_lockproxy_test {args} {
+  if {[llength $args] != 2} { return -code error "wrong # args: should be \"file_control_lockproxy_test DB PWD" }
+  ::db::h [lindex $args 0]
+  return {}
+}
+# dbconfig_maindbname_icecube DB (test1.c)
+proc dbconfig_maindbname_icecube {args} {
+  if {[llength $args] != 1} { return -code error "wrong # args: should be \"dbconfig_maindbname_icecube DB\"" }
+  lindex [::srv::call icecube [::db::h [lindex $args 0]]] 1
+}
+# strftime FORMAT TIME (testfixture's, over the C library's strftime() with
+# gmtime()): the test compares SQL's strftime() with it.  Here TCL's clock
+# does it, with %F and %P (which it lacks) spelled out.
+proc strftime {fmt t} {
+  set r ""
+  set n [string length $fmt]
+  for {set i 0} {$i < $n} {incr i} {
+    set c [string index $fmt $i]
+    if {$c ne "%" || $i == $n-1} { append r $c; continue }
+    incr i
+    set d [string index $fmt $i]
+    switch -- $d {
+      F { append r [clock format $t -format %Y-%m-%d -gmt 1] }
+      P { append r [string tolower [clock format $t -format %p -gmt 1]] }
+      default { append r [clock format $t -format %$d -gmt 1] }
+    }
+  }
+  return $r
+}
+# sqlite3_intarray_create DB NAME, sqlite3_intarray_bind INTARRAY ?VALUE...?
+# (test_intarray.c): the array is the server's number, shown as a pointer.
+proc sqlite3_intarray_create {args} {
+  if {[llength $args] != 2} { return -code error "wrong # args: should be \"sqlite3_intarray_create DB\"" }
+  lassign $args db name
+  lassign [::srv::call intarraycreate [::db::h $db] [::srv::u8 $name]] - h rc
+  if {$rc != 0} { return -code error [::harness_errname $rc] }
+  ::harness_qptr $h
+}
+proc sqlite3_intarray_bind {args} {
+  if {[llength $args] < 1} { return -code error "wrong # args: should be \"sqlite3_intarray_bind INTARRAY\"" }
+  set h [::harness_qh [lindex $args 0]]
+  set vals {}
+  foreach v [lrange $args 1 end] {
+    if {![string is wideinteger -strict $v]} { set v 0 }
+    lappend vals [expr {wide($v)}]
+  }
+  ::srv::call intarraybind $h {*}$vals
+  return {}
+}
+# abuse_create_function DB (test_func.c), c_collation_test (test9.c).
+proc abuse_create_function {db} {
+  if {[lindex [::srv::call abusecf [::db::h $db]] 1]} {
+    return -code error "sqlite3_create_function abused test failed"
+  }
+  return {}
+}
+proc c_collation_test {args} {
+  if {[lindex [::srv::call collbad] 1] != 21} {
+    return -code error "Error testing function: sqlite3_create_collation"
+  }
+  return {}
+}
+# c_misuse_test and c_realloc_test (test9.c) use a closed connection and
+# sqlite3_realloc: nothing the port has (not applicable).
+proc c_misuse_test {} { return {} }
+proc c_realloc_test {} { return {} }
+# binarize STRING (test5.c): its UTF-8 and a terminator, as a byte array.
+proc binarize {str} { return "[encoding convertto utf-8 $str]\x00" }
+# test_translate STRING FROMENC TOENC ?FREE? (test5.c): the string as a
+# byte array, in TOENC, with its terminator.
+proc test_translate {args} {
+  if {[llength $args] != 3 && [llength $args] != 4} {
+    return -code error "wrong # args: should be \"test_translate <string/blob> <from enc> <to enc>\""
+  }
+  lassign $args z from to
+  set encs {UTF8 1 UTF16LE 2 UTF16BE 3 UTF16 4}
+  foreach e [list $from $to] {
+    if {![dict exists $encs $e]} { return -code error "No such encoding: $e" }
+  }
+  set ef [dict get $encs $from]
+  if {$ef == 1} { set bytes [encoding convertto utf-8 $z] } else { set bytes [binary format a* $z] }
+  lindex [::srv::call translate $ef [dict get $encs $to] $bytes] 1
+}
+proc file_control_test {db} {
+  ::harness_fcntl $db "" 0 0
+  ::harness_fcntl $db notadatabase 1 0
+  ::harness_fcntl $db main -1 0
+  ::harness_fcntl $db temp -1 0
+  return {}
+}
+# vfs_shmlock DB DBNAME (shared|exclusive) (lock|unlock) OFFSET N (test_vfs.c)
+proc vfs_shmlock {args} {
+  if {[llength $args] != 6} {
+    return -code error "wrong # args: should be \"vfs_shmlock DB DBNAME (shared|exclusive) (lock|unlock) OFFSET N\""
+  }
+  lassign $args db zdb mode op off n
+  # (Tcl_GetIndexFromObj: unique prefixes too.)
+  set m [lsearch -exact {shared exclusive} [::tcl::prefix match -message ARG {shared exclusive} $mode]]
+  set u [lsearch -exact {lock unlock} [::tcl::prefix match -message ARG {lock unlock} $op]]
+  foreach x [list $off $n] {
+    if {![string is integer -strict $x]} { return -code error "expected integer but got \"$x\"" }
+  }
+  lassign [::srv::call shmlock [::harness_db $db] [::srv::u8 $zdb] $m $u $off $n] - found rc
+  if {!$found} { return -code error {} }
+  return [::harness_errname $rc]
+}
+# vfs_set_readmark DB DBNAME SLOT ?VALUE? (test_vfs.c)
+proc vfs_set_readmark {args} {
+  if {[llength $args] != 3 && [llength $args] != 4} {
+    return -code error "wrong # args: should be \"vfs_set_readmark DB DBNAME SLOT ?VALUE?\""
+  }
+  lassign $args db zdb slot val
+  set set [expr {[llength $args] == 4}]
+  if {!$set} { set val 0 }
+  foreach x [list $slot $val] {
+    if {![string is integer -strict $x]} { return -code error "expected integer but got \"$x\"" }
+  }
+  set r [::srv::call readmark [::harness_db $db] [::srv::u8 $zdb] $slot $set $val]
+  switch -- [lindex $r 1] {
+    v { return [lindex $r 2] }
+    e { return -code error [::harness_errname [lindex $r 2]] }
+    m { return -code error "*-shm is not yet mapped" }
+    default { return -code error {} }
+  }
+}
+
+# optimization_control DB OPT BOOLEAN (test1.c): SQLITE_TESTCTRL_OPTIMIZATIONS
+# with the mask of the optimizations whose names OPT contains (turning
+# them "on" turns every other one off, as in C).
+proc optimization_control {args} {
+  if {[llength $args] != 3} {
+    return -code error "wrong # args: should be \"optimization_control DB OPT BOOLEAN\""
+  }
+  lassign $args db opt onoff
+  if {![string is boolean -strict $onoff]} {
+    return -code error "expected boolean value but got \"$onoff\""
+  }
+  set names {
+    all 0xffffffff none 0 query-flattener 0x1 groupby-order 0x4
+    distinct-opt 0x10 cover-idx-scan 0x20 order-by-idx-join 0x40
+    order-by-subquery 0x10000000 transitive 0x80 omit-noop-join 0x100
+    stat4 0x800 skip-scan 0x4000 push-down 0x1000 balanced-merge 0x200000
+    propagate-const 0x8000 one-pass 0x08000000 exists-to-join 0x40000000
+    count-of-view 0x200
+  }
+  set mask 0
+  set cnt 0
+  foreach {n m} $names {
+    if {[string first $n $opt] >= 0} {
+      set mask [expr {$mask | $m}]
+      incr cnt
+    }
+  }
+  if {[string is true $onoff]} { set mask [expr {~$mask & 0xffffffff}] }
+  if {$cnt == 0} {
+    set msg "unknown optimization - should be one of:"
+    foreach {n m} $names { append msg " " $n }
+    return -code error $msg
+  }
+  ::srv::call testctrl 15 [::harness_db $db] $mask
+  if {$mask > 0x7fffffff} { set mask [expr {$mask - 0x100000000}] }
+  return $mask
+}
+# sqlite3_transfer_bindings FROMSTMT TOSTMT (test1.c)
+proc sqlite3_transfer_bindings {args} {
+  if {[llength $args] != 2} {
+    return -code error "wrong # args: should be \"sqlite3_transfer_bindings FROM-STMT TO-STMT\""
+  }
+  lassign $args a b
+  lindex [::srv::call xferbind [::harness_stmt $a] [::harness_stmt $b]] 1
+}
+# translate_selftest (test5.c): C's internal UTF self-test asserts only.
+proc translate_selftest {} { return {} }
+# sqlite3_memdebug_vfs_oom_test ?INTEGER? (test_malloc.c): whether the
+# simulated malloc failures reach the VFS.  The port does not simulate
+# malloc failures (PORTING.md), so this only keeps the setting.
+set ::harness_vfs_oom_test 1
+proc sqlite3_memdebug_vfs_oom_test {args} {
+  if {[llength $args] > 1} {
+    return -code error "wrong # args: should be \"sqlite3_memdebug_vfs_oom_test ?INTEGER?\""
+  }
+  if {[llength $args] == 1} {
+    set n [lindex $args 0]
+    if {![string is integer -strict $n]} { return -code error "expected integer but got \"$n\"" }
+    set ::harness_vfs_oom_test [expr {int($n)}]
+  }
+  return $::harness_vfs_oom_test
+}
+# sqlite3demo_superlock CMDNAME PATH ?VFS? ?BUSY-HANDLER-SCRIPT?
+# (test_superlock.c): the lock is held until [CMDNAME] is called.
+proc sqlite3demo_superlock {args} {
+  if {[llength $args] < 2 || [llength $args] > 4} {
+    return -code error "wrong # args: should be \"sqlite3demo_superlock CMDNAME PATH ?VFS? ?BUSY-HANDLER-SCRIPT?\""
+  }
+  lassign $args cmd path vfs script
+  set bid 0
+  if {[llength $args] > 3} {
+    set bid [incr ::db::nextfn]
+    set ::db::FN($bid) $script
+  }
+  lassign [::srv::call superlock [::srv::u8 $path] [::srv::u8 $vfs] $bid] - rc h
+  if {$bid} { unset ::db::FN($bid) }
+  if {$rc != 0} { return -code error [lindex [::srv::call errstr $rc] 1] }
+  proc ::$cmd {args} [format {
+    if {[llength $args] != 0} { return -code error {wrong # args: should be "%s"} }
+    rename ::%s {}
+    ::srv::call superunlock %d
+    return {}
+  } $cmd $cmd $h]
+  return $cmd
+}
+proc ::harness_superlock_busy {id n} {
+  set r [uplevel #0 [list {*}$::db::FN($id) $n]]
+  if {![string is integer -strict $r]} { return 0 }
+  return $r
+}
+# The multiplex VFS (test_multiplex.c).
+proc sqlite3_multiplex_initialize {args} {
+  if {[llength $args] != 2} {
+    return -code error "wrong # args: should be \"sqlite3_multiplex_initialize NAME MAKEDEFAULT\""
+  }
+  lassign $args name dflt
+  if {![string is boolean -strict $dflt]} { return -code error "expected boolean value but got \"$dflt\"" }
+  ::harness_errname [lindex [::srv::call mpxinit [::srv::u8 $name] [expr {[string is true $dflt] ? 1 : 0}]] 1]
+}
+proc sqlite3_multiplex_shutdown {args} {
+  if {[llength $args] == 1 && [lindex $args 0] ne "-force"} {
+    return -code error "wrong # args: should be \"sqlite3_multiplex_shutdown ?-force?\""
+  }
+  if {[llength $args] > 1} {
+    return -code error "wrong # args: should be \"sqlite3_multiplex_shutdown ?-force?\""
+  }
+  ::harness_errname [lindex [::srv::call mpxshut [llength $args]] 1]
+}
+proc sqlite3_multiplex_control {args} {
+  if {[llength $args] != 4} {
+    return -code error "wrong # args: should be \"sqlite3_multiplex_control HANDLE DBNAME SUB-COMMAND INT-VALUE\""
+  }
+  lassign $args db zdb sub val
+  if {![info exists ::db::DB($db,h)]} {
+    return -code error "expected database handle, got \"$db\""
+  }
+  set sub [::tcl::prefix match -message sub-command {enable chunk_size max_chunks} $sub]
+  set op [dict get {enable 214014 chunk_size 214015 max_chunks 214016} $sub]
+  if {![string is integer -strict $val]} { return -code error "expected integer but got \"$val\"" }
+  set rc [lindex [::harness_fcntl $db $zdb $op [expr {int($val)}]] 0]
+  if {$rc != 0} { return -code error [::harness_errname $rc] }
+  return [::harness_errname $rc]
+}
+# sqlite3_delete_database FILE (test_delete.c): the database, its journal,
+# WAL and -shm files, their 8.3 names, and multiplexor chunks.  (The
+# existence tests run here; the deletions go to the server.)
+proc ::harness_del83 {z} {
+  set sz [string length $z]
+  for {set i [expr {$sz-1}]} {$i>0 && [string index $z $i] ne "/" && [string index $z $i] ne "."} {incr i -1} {}
+  if {[string index $z $i] eq "." && $sz > $i+4} {
+    set z [string range $z 0 $i][string range $z end-2 end]
+  }
+  return $z
+}
+proc ::harness_unlink_if_exists {z} {
+  if {![::harness_file exists $z]} { return {0 0} }
+  if {[::harness_file isdirectory $z]} { return {1 1} }
+  ::srv::call fdelete [::srv::u8 $z]
+  return {0 1}
+}
+proc sqlite3_delete_database {args} {
+  if {[llength $args] != 1} {
+    return -code error "wrong # args: should be \"sqlite3_delete_database FILE\""
+  }
+  set f [lindex $args 0]
+  set rc 0
+  foreach fmt {%s %s-journal %s-wal %s-shm} i {0 1 2 3} {
+    if {$rc} break
+    set z [format $fmt $f]
+    lassign [::harness_unlink_if_exists $z] rc
+    if {$rc == 0 && $i != 0} {
+      lassign [::harness_unlink_if_exists [::harness_del83 $z]] rc
+    }
+  }
+  foreach {fmt off b83} {%s%03d 0 0 %s-journal%03d 0 0 %s-wal%03d 0 0
+                         %s%03d 0 1 %s-journal%03d 400 1 %s-wal%03d 700 1} {
+    if {$rc} break
+    for {set c 1} {$c <= 299} {incr c} {
+      set z [format $fmt $f [expr {$c + $off}]]
+      if {$b83} { set z [::harness_del83 $z] }
+      lassign [::harness_unlink_if_exists $z] rc exists
+      if {!$exists || $rc} break
+    }
+  }
+  return [expr {$rc ? "SQLITE_ERROR" : "SQLITE_OK"}]
+}
+# sqlite3_register_cksumvfs, sqlite3_unregister_cksumvfs (test1.c)
+proc sqlite3_register_cksumvfs {args} {
+  if {[llength $args] != 0} { return -code error "wrong # args: should be \"sqlite3_register_cksumvfs \"" }
+  ::harness_errname [lindex [::srv::call cksumreg] 1]
+}
+proc sqlite3_unregister_cksumvfs {args} {
+  if {[llength $args] != 0} { return -code error "wrong # args: should be \"sqlite3_unregister_cksumvfs \"" }
+  ::harness_errname [lindex [::srv::call cksumunreg] 1]
+}
+# The quota VFS and quota_FILE (test_quota.c).  The quota_FILE handles are
+# the server's numbers, shown as pointers ("ptr:0x..." text, as
+# sqlite3TestPtrToText makes them; 0 for none).
+proc ::harness_qwrong {cmd usage} {
+  return -code error "wrong # args: should be \"$cmd${usage}\""
+}
+proc ::harness_qh {p} {
+  if {[scan $p ptr:0x%x h] != 1} { return 0 }
+  return $h
+}
+proc ::harness_qptr {h} {
+  if {$h == 0} { return 0 }
+  format ptr:0x%X $h
+}
+proc sqlite3_quota_initialize {args} {
+  if {[llength $args] != 2} { ::harness_qwrong sqlite3_quota_initialize " NAME MAKEDEFAULT" }
+  lassign $args name dflt
+  if {![string is boolean -strict $dflt]} { return -code error "expected boolean value but got \"$dflt\"" }
+  ::harness_errname [lindex [::srv::call quotainit [::srv::u8 $name] [expr {[string is true $dflt] ? 1 : 0}]] 1]
+}
+proc sqlite3_quota_shutdown {args} {
+  if {[llength $args] != 0} { ::harness_qwrong sqlite3_quota_shutdown " " }
+  ::harness_errname [lindex [::srv::call quotashut] 1]
+}
+proc sqlite3_quota_set {args} {
+  if {[llength $args] != 3} { ::harness_qwrong sqlite3_quota_set " PATTERN LIMIT SCRIPT" }
+  lassign $args pat limit script
+  if {![string is wideinteger -strict $limit]} { return -code error "expected integer but got \"$limit\"" }
+  set id 0
+  if {[string length $script] > 0} {
+    set id [incr ::db::nextfn]
+    set ::db::FN($id) $script
+  }
+  ::harness_errname [lindex [::srv::call quotaset [::srv::u8 $pat] $limit $id] 1]
+}
+proc ::harness_quota_cb {id file limit size rnd} {
+  set v ::piLimit_$rnd
+  set $v $limit
+  set script $::db::FN($id)
+  lappend script $file $v $size
+  if {[catch {uplevel #0 $script} msg]} {
+    catch {unset $v}
+    error $msg
+  }
+  set r [set $v]
+  unset $v
+  if {![string is wideinteger -strict $r]} { error "expected integer but got \"$r\"" }
+  return $r
+}
+proc sqlite3_quota_file {args} {
+  if {[llength $args] != 1} { ::harness_qwrong sqlite3_quota_file " FILENAME" }
+  ::harness_errname [lindex [::srv::call quotafile [::srv::u8 [lindex $args 0]]] 1]
+}
+proc sqlite3_quota_dump {args} {
+  set r [lrange [::srv::call quotadump] 1 end]
+  set res {}
+  set i 0
+  while {$i < [llength $r]} {
+    lassign [lrange $r $i [expr {$i+4}]] - pat limit size n
+    incr i 5
+    set g [list [::srv::fromu8 $pat] $limit $size]
+    for {set j 0} {$j < $n} {incr j} {
+      lassign [lrange $r $i [expr {$i+3}]] name sz nref doc
+      incr i 4
+      lappend g [list [::srv::fromu8 $name] $sz $nref $doc]
+    }
+    lappend res $g
+  }
+  return $res
+}
+proc sqlite3_quota_fopen {args} {
+  if {[llength $args] != 2} { ::harness_qwrong sqlite3_quota_fopen " FILENAME MODE" }
+  lassign $args name mode
+  ::harness_qptr [lindex [::srv::call quotafopen [::srv::u8 $name] [::srv::u8 $mode]] 1]
+}
+proc ::harness_qint {v} {
+  if {![string is integer -strict $v]} { return -code error "expected integer but got \"$v\"" }
+  return $v
+}
+proc sqlite3_quota_fread {args} {
+  if {[llength $args] != 3} { ::harness_qwrong sqlite3_quota_fread " HANDLE SIZE NELEM" }
+  lassign $args h sz n
+  ::harness_qint $sz; ::harness_qint $n
+  ::srv::fromu8 [lindex [::srv::call quotafread [::harness_qh $h] $sz $n] 1]
+}
+proc sqlite3_quota_fwrite {args} {
+  if {[llength $args] != 4} { ::harness_qwrong sqlite3_quota_fwrite " HANDLE SIZE NELEM CONTENT" }
+  lassign $args h sz n content
+  ::harness_qint $sz; ::harness_qint $n
+  lindex [::srv::call quotafwrite [::harness_qh $h] $sz $n [::srv::u8 $content]] 1
+}
+foreach {cmd req} {
+  sqlite3_quota_fclose quotafclose sqlite3_quota_ftell quotaftell
+  sqlite3_quota_ferror quotaferror sqlite3_quota_file_size quotafsize
+  sqlite3_quota_file_truesize quotatruesize
+  sqlite3_quota_file_available quotaavail
+} {
+  proc $cmd {args} [format {
+    if {[llength $args] != 1} { ::harness_qwrong %s " HANDLE" }
+    lindex [::srv::call %s [::harness_qh [lindex $args 0]]] 1
+  } $cmd $req]
+}
+proc sqlite3_quota_rewind {args} {
+  if {[llength $args] != 1} { ::harness_qwrong sqlite3_quota_rewind " HANDLE" }
+  ::srv::call quotarewind [::harness_qh [lindex $args 0]]
+  return {}
+}
+proc sqlite3_quota_fflush {args} {
+  if {[llength $args] != 1 && [llength $args] != 2} { ::harness_qwrong sqlite3_quota_fflush " HANDLE ?HARDSYNC?" }
+  set sync 0
+  if {[llength $args] == 2} {
+    set b [lindex $args 1]
+    if {![string is boolean -strict $b]} { return -code error "expected boolean value but got \"$b\"" }
+    set sync [expr {[string is true $b] ? 1 : 0}]
+  }
+  lindex [::srv::call quotafflush [::harness_qh [lindex $args 0]] $sync] 1
+}
+proc sqlite3_quota_fseek {args} {
+  if {[llength $args] != 3} { ::harness_qwrong sqlite3_quota_fseek " HANDLE OFFSET WHENCE" }
+  lassign $args h ofst whence
+  ::harness_qint $ofst
+  set w [lsearch -exact {SEEK_SET SEEK_CUR SEEK_END} $whence]
+  if {$w < 0} { return -code error "WHENCE should be SEEK_SET, SEEK_CUR, or SEEK_END" }
+  lindex [::srv::call quotafseek [::harness_qh $h] $ofst $w] 1
+}
+proc sqlite3_quota_ftruncate {args} {
+  if {[llength $args] != 2} { ::harness_qwrong sqlite3_quota_ftruncate " HANDLE SIZE" }
+  lassign $args h sz
+  if {![string is wideinteger -strict $sz]} { return -code error "expected integer but got \"$sz\"" }
+  lindex [::srv::call quotaftruncate [::harness_qh $h] $sz] 1
+}
+proc sqlite3_quota_remove {args} {
+  if {[llength $args] != 1} { ::harness_qwrong sqlite3_quota_remove " FILENAME" }
+  lindex [::srv::call quotaremove [::srv::u8 [lindex $args 0]]] 1
+}

@@ -152,20 +152,21 @@ Conventions:
 | `sqlite3_log` | `log::log` (the callback: `log::set_log_hook`) |
 | `sqlite3_vfs_find`, `_register`, `_unregister` | `os::vfs_find`, `os::vfs_register`, `os::vfs_unregister` |
 | `sqlite3_uri_parameter`, `_boolean`, `_int64` | `os::FileName::uri_parameter`, `uri_boolean`, `uri_int64` (a VFS gets the `FileName`) |
-| `sqlite3_temp_directory` | `os::unix::set_temp_directory`, `os::unix::temp_directory` |
+| `sqlite3_temp_directory`, `sqlite3_data_directory` | `os::set_temp_directory`, `os::temp_directory`, `os::set_data_directory`, `os::data_directory` |
+| the "kvvfs" VFS (`SQLITE_OS_KV_OPTIONAL`) | `os::kv::register()` (or the `kvvfs` feature); the store is the `os::kv::KvStore` trait |
 
 ## Extensions
 
 | C | Rust |
 |---|---|
 | FTS3 and FTS4 (`SQLITE_ENABLE_FTS3`, `SQLITE_ENABLE_FTS4`) | `ext::fts3::init(&mut db)` |
-| FTS5 (`SQLITE_ENABLE_FTS5`) | `ext::fts5::init(&mut db)` |
+| FTS5 (`SQLITE_ENABLE_FTS5`) | `ext::fts5::init(&mut db)` (`init_with(&mut db, true)` adds the functions of `SQLITE_FTS5_DEBUG`) |
 | R-Tree (`SQLITE_ENABLE_RTREE`) | `ext::rtree::init(&mut db)`; `Connection::rtree_geometry_callback`, `Connection::rtree_query_callback` |
 | Geopoly (`SQLITE_ENABLE_GEOPOLY`) | `ext::rtree::geopoly::init(&mut db)` |
 | `dbstat` (`SQLITE_ENABLE_DBSTAT_VTAB`) | `sql::dbstat::register(&mut db)` |
 | `sqlite_dbpage` (`SQLITE_ENABLE_DBPAGE_VTAB`) | `sql::dbpage::register(&mut db)` |
 | `bytecode()`, `tables_used()` (`SQLITE_ENABLE_BYTECODE_VTAB`) | `sql::bytecode_vtab::register(&mut db)` |
-| JSON, `carray()` | built in |
+| JSON, `carray()`, the math functions (`SQLITE_ENABLE_MATH_FUNCTIONS`), the percentile functions (`SQLITE_ENABLE_PERCENTILE`) | built in |
 
 ## Not available
 

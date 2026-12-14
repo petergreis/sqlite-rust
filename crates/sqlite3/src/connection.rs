@@ -233,6 +233,42 @@ pub struct InitState {
 }
 
 /// `SQLITE_*` connection flags the VDBE reads.
+/// The optimizations `SQLITE_TESTCTRL_OPTIMIZATIONS` can turn off (bits of
+/// [`Connection::db_opt_flags`], `SQLITE_QueryFlattener`, ...).
+pub mod opt {
+    #![allow(missing_docs)]
+    pub const QUERY_FLATTENER: u32 = 0x0000_0001;
+    pub const WINDOW_FUNC: u32 = 0x0000_0002;
+    pub const GROUP_BY_ORDER: u32 = 0x0000_0004;
+    pub const DISTINCT_OPT: u32 = 0x0000_0010;
+    pub const COVER_IDX_SCAN: u32 = 0x0000_0020;
+    pub const ORDER_BY_IDX_JOIN: u32 = 0x0000_0040;
+    pub const TRANSITIVE: u32 = 0x0000_0080;
+    pub const OMIT_NOOP_JOIN: u32 = 0x0000_0100;
+    pub const COUNT_OF_VIEW: u32 = 0x0000_0200;
+    pub const CURSOR_HINTS: u32 = 0x0000_0400;
+    pub const STAT4: u32 = 0x0000_0800;
+    pub const PUSH_DOWN: u32 = 0x0000_1000;
+    pub const SIMPLIFY_JOIN: u32 = 0x0000_2000;
+    pub const SKIP_SCAN: u32 = 0x0000_4000;
+    pub const PROPAGATE_CONST: u32 = 0x0000_8000;
+    pub const MIN_MAX_OPT: u32 = 0x0001_0000;
+    pub const SEEK_SCAN: u32 = 0x0002_0000;
+    pub const OMIT_ORDER_BY: u32 = 0x0004_0000;
+    pub const BLOOM_FILTER: u32 = 0x0008_0000;
+    pub const BALANCED_MERGE: u32 = 0x0020_0000;
+    pub const RELEASE_REG: u32 = 0x0040_0000;
+    pub const FLTTN_UNION_ALL: u32 = 0x0080_0000;
+    pub const INDEXED_EXPR: u32 = 0x0100_0000;
+    pub const COROUTINES: u32 = 0x0200_0000;
+    pub const NULL_UNUSED_COLS: u32 = 0x0400_0000;
+    pub const ONE_PASS: u32 = 0x0800_0000;
+    pub const ORDER_BY_SUBQ: u32 = 0x1000_0000;
+    pub const STAR_QUERY: u32 = 0x2000_0000;
+    pub const EXISTS_TO_JOIN: u32 = 0x4000_0000;
+    pub const UNION_LIMIT: u32 = 0x8000_0000;
+}
+
 pub mod flags {
     #![allow(missing_docs)]
     pub const COUNT_ROWS: u64 = 0x0001 << 32;
@@ -895,6 +931,29 @@ impl Connection {
 }
 
 impl Connection {
+    /// `OptimizationEnabled(db, mask)`: none of the optimizations in `mask`
+    /// (bits of [`opt`]) is turned off.
+    pub fn opt_enabled(&self, mask: u32) -> bool {
+        self.db_opt_flags & mask == 0
+    }
+
+    /// `SQLITE_FCNTL_FILE_POINTER`: run `f` on the open file of database
+    /// `db_name` (the main one if `None`); `None` if there is no such
+    /// database or file.
+    pub fn with_db_file<R>(
+        &mut self,
+        db_name: Option<&[u8]>,
+        f: impl FnOnce(&mut dyn crate::os::VfsFile) -> R,
+    ) -> Option<R> {
+        let i = match db_name {
+            None => Some(0),
+            Some(z) => crate::sql::build::find_db_name(self, z),
+        }?;
+        let bt = self.dbs.get_mut(i)?.bt.as_mut()?;
+        let file = bt.pager_mut().file_mut()?;
+        Some(f(file))
+    }
+
     /// `sqlite3_file_control`: `op` on the file of database `db_name` (the
     /// main one if `None`).  `SQLITE_FCNTL_DATA_VERSION` (35, out: the
     /// pager's data version), `SQLITE_FCNTL_RESERVE_BYTES` (38, in: the

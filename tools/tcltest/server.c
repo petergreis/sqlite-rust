@@ -200,6 +200,32 @@ static int tclCmp(void *p, int n1, const void *z1, int n2, const void *z2){
   return res;
 }
 
+
+/* A destructor calling TCL: [::harness_destroy ID] runs the script the
+** harness keeps for ID (sqlite3_create_function_v2 and
+** sqlite3_create_collation_v2 of test1.c). */
+static void harnessDestroy(long long id){
+  Frame o = {0}, r = {0};
+  if( id==0 ) return;
+  fr_str(&o,"tcl"); fr_str(&o,"call"); fr_str(&o,"::harness_destroy"); fr_int(&o,id);
+  send(&o); fr_free(&o);
+  serve(&r); fr_free(&r);
+}
+static void cf2Nop(sqlite3_context *c, int n, sqlite3_value **a){ (void)c; (void)n; (void)a; }
+static void cf2NopFinal(sqlite3_context *c){ (void)c; }
+static void cf2Destroy(void *p){ harnessDestroy((long long)(intptr_t)p); }
+typedef struct Coll2 Coll2;
+struct Coll2 { long long cmp; long long del; };
+static int coll2Cmp(void *p, int n1, const void *z1, int n2, const void *z2){
+  Coll2 *c = (Coll2*)p;
+  return tclCmp((void*)(intptr_t)((c->cmp<<2)|SQLITE_UTF8), n1, z1, n2, z2);
+}
+static void coll2Del(void *p){
+  Coll2 *c = (Coll2*)p;
+  harnessDestroy(c->del);
+  free(c);
+}
+
 /* sqlite3_create_window_function (test_window.c): the methods call
 ** [::harness_win ID METHOD HASVAL VAL ARGS...]; the value between calls
 ** (TestWindowCtx.pVal) is kept here, as text. */
@@ -316,7 +342,20 @@ static void t1Log(void *p, int err, const char *zMsg){
   /* (Not the reports of sqlite3ReportError, "... at line N of [...]": the
   ** port has no C source lines.) */
   if( zMsg && strstr(zMsg, " at line ") && zMsg[strlen(zMsg)-1]==']' ) return;
-  fr_str(&o,"tcl"); fr_str(&o,"call"); fr_str(&o,"::harness_log"); fr_int(&o,err); fr_str(&o, zMsg ? zMsg : "");
+  fr_str(&o,"tcl"); fr_str(&o,"call"); fr_str(&o,"::harness_log"); fr_int(&o,err);
+  if( zMsg && strncmp(zMsg, "os_unix.c:", 10)==0 && strstr(zMsg, ") ") ){
+    /* An OS error, "os_unix.c:LINE: (ERRNO) FUNC(PATH) - TEXT": only
+    ** "os_unix: FUNC(PATH)", as the port has no C line numbers and errno
+    ** and the text depend on the system. */
+    const char *z = strstr(zMsg, ") ") + 2;
+    const char *e = strstr(z, ") - ");
+    int n = e ? (int)(e - z) + 1 : (int)strlen(z);
+    char *b = malloc(n + 10);
+    memcpy(b, "os_unix: ", 9); memcpy(b+9, z, n); b[9+n] = 0;
+    fr_str(&o, b); free(b);
+  }else{
+    fr_str(&o, zMsg ? zMsg : "");
+  }
   send(&o); fr_free(&o);
   serve(&r);
   fr_free(&r);
@@ -348,12 +387,18 @@ static int rmEntry(const char *p, const struct stat *s, int t, struct FTW *w){
 #include "hooks.c"
 #include "test1func.c"
 #include "rtreegeom.c"
+#include "rtreedoc.c"
 #include "tclvar.c"
 #include "schemamod.c"
 #include "fsmod.c"
 #include "fts5.c"
 #include "blob.c"
 #include "devsym.c"
+#include "superlock.c"
+#include "multiplex.c"
+#include "quota.c"
+#include "crash.c"
+#include "intarray.c"
 
 /* load_static_extension: the extensions of ext/misc compiled in (see
 ** build.sh), the ones the port has too (crates/tcltest/src/ext). */
@@ -423,11 +468,20 @@ static void loadExtRequest(Frame *f, Frame *o){
 
 static void reply_rc(int rc){ Frame o={0}; fr_str(&o,"ok"); fr_int(&o,rc); send(&o); fr_free(&o); }
 
+/* tStep of test_func.c */
+static void abuseStep(sqlite3_context *a, int b, sqlite3_value **c){ (void)a; (void)b; (void)c; }
+
 /* Handle one request; returns 0 at a "ret"/"reterr" (left in *f). */
 static int handle(Frame *f){
   const char *c = f->z[0];
   Frame o = {0};
   if(!strcmp(c,"ret") || !strcmp(c,"reterr")) return 0;
+  if( crashStop && strcmp(c,"crashchild") ){
+    /* (A crashed child: see crash.c.) */
+    fr_str(&o,"dead");
+    send(&o); fr_free(&o);
+    return 1;
+  }
   if(!strcmp(c,"open")){              /* open FILE FLAGS VFS */
     sqlite3 *db = 0; int h;
     for(h=1; h<MAXH && aDb[h]; h++);
@@ -633,6 +687,12 @@ static int handle(Frame *f){
     reply_rc(sqlite3_create_module(getdb(f,1), "schema", &schemaModule, 0)); return 1;
   }else if(!strcmp(c,"tclvarmod")){   /* tclvarmod DB: register_tclvar_module */
     reply_rc(sqlite3_create_module(getdb(f,1), "tclvar", &tclvarModule, 0)); return 1;
+  }else if(!strcmp(c,"boxgeom")){     /* boxgeom DB ID: register_box_geom */
+    reply_rc(sqlite3_rtree_geometry_callback(getdb(f,1), "box", rtdocBoxGeom,
+             (void*)(intptr_t)atoll(f->z[2]))); return 1;
+  }else if(!strcmp(c,"boxquery")){    /* boxquery DB ID: register_box_query */
+    reply_rc(sqlite3_rtree_query_callback(getdb(f,1), "qbox", rtdocBoxQuery,
+             (void*)(intptr_t)atoll(f->z[2]), 0)); return 1;
   }else if(!strcmp(c,"rtreegeom")){   /* rtreegeom DB cube|circle */
     reply_rc(rtreeGeomRegister(getdb(f,1), f->z[2])); return 1;
   }else if(!strcmp(c,"winfunc")){     /* winfunc DB NAME ID */
@@ -738,6 +798,8 @@ static int handle(Frame *f){
       rc = sqlite3_test_control(op, db, f->z[3], atoi(f->z[4]), atoi(f->z[5]));
     }else if( op==SQLITE_TESTCTRL_SORTER_MMAP ){
       rc = sqlite3_test_control(op, db, atoi(f->z[3]));
+    }else if( op==SQLITE_TESTCTRL_OPTIMIZATIONS ){
+      rc = sqlite3_test_control(op, db, (unsigned int)strtoul(f->z[3], 0, 10));
     }
     reply_rc(rc); return 1;
   }else if(!strcmp(c,"coltypes")){    /* declared types of the columns */
@@ -767,6 +829,64 @@ static int handle(Frame *f){
       rc = sqlite3_file_control(db, zDb, op, (void*)&x);
       fr_str(&o,"ok"); fr_int(&o,rc); fr_int(&o,x);
     }
+  }else if(!strcmp(c,"abusecf")){     /* abusecf DB: abuse_create_function (test_func.c) */
+    /* (The calls with impossible sets of callbacks are left out: the
+    ** port's functions cannot be given them.)  0 if all went as expected. */
+    sqlite3 *db = getdb(f,1); int rc, bad = 0, mxArg;
+    static const char zLong[] = "funcxx"
+       "_123456789_123456789_123456789_123456789_123456789"
+       "_123456789_123456789_123456789_123456789_123456789"
+       "_123456789_123456789_123456789_123456789_123456789"
+       "_123456789_123456789_123456789_123456789_123456789"
+       "_123456789_123456789_123456789_123456789_123456789";
+    static const char zMax[] = "nullx"
+       "_123456789_123456789_123456789_123456789_123456789"
+       "_123456789_123456789_123456789_123456789_123456789"
+       "_123456789_123456789_123456789_123456789_123456789"
+       "_123456789_123456789_123456789_123456789_123456789"
+       "_123456789_123456789_123456789_123456789_123456789";
+    rc = sqlite3_create_function(db, "tx", -2, SQLITE_UTF8, 0, abuseStep, 0, 0);
+    if( rc!=SQLITE_MISUSE ) bad = 1;
+    rc = sqlite3_create_function(db, "tx", 32768, SQLITE_UTF8, 0, abuseStep, 0, 0);
+    if( rc!=SQLITE_MISUSE ) bad = 1;
+    rc = sqlite3_create_function(db, zLong, 1, SQLITE_UTF8, 0, abuseStep, 0, 0);
+    if( rc!=SQLITE_MISUSE ) bad = 1;
+    sqlite3_limit(db, SQLITE_LIMIT_FUNCTION_ARG, 1000000);
+    mxArg = sqlite3_limit(db, SQLITE_LIMIT_FUNCTION_ARG, -1);
+    rc = sqlite3_create_function(db, zMax, mxArg, SQLITE_UTF8, 0, abuseStep, 0, 0);
+    if( rc!=SQLITE_OK ) bad = 1;
+    reply_rc(bad); return 1;
+  }else if(!strcmp(c,"collbad")){     /* collbad: c_collation_test (test9.c) */
+    sqlite3 *db = 0; int rc = sqlite3_open(":memory:", &db);
+    if( rc==SQLITE_OK ) rc = sqlite3_create_collation(db, "collate", 456, 0, 0);
+    sqlite3_close(db);
+    reply_rc(rc); return 1;
+  }else if(!strcmp(c,"translate")){   /* translate FROMENC TOENC BYTES: test_translate */
+    /* (Over the public API: the text bound to "SELECT ?" of a private
+    ** database, read back in TOENC.  The binding takes it to UTF-8.) */
+    static sqlite3 *tdb = 0;
+    int ef = atoi(f->z[1]), et = atoi(f->z[2]), n = f->len[3], len = 0;
+    const char *z = f->z[3];
+    sqlite3_stmt *st = 0; sqlite3_value *v; const char *t; int nb;
+    if( ef==SQLITE_UTF8 ){ while( len<n && z[len] ) len++; }
+    else{ while( len+1<n && (z[len] || z[len+1]) ) len += 2; }
+    if( !tdb ) sqlite3_open(":memory:", &tdb);
+    sqlite3_prepare_v2(tdb, "SELECT ?", -1, &st, 0);
+    sqlite3_bind_text64(st, 1, z, len, SQLITE_TRANSIENT, (unsigned char)ef);
+    sqlite3_step(st);
+    v = sqlite3_column_value(st, 0);
+    if( et==SQLITE_UTF8 ){ t = (const char*)sqlite3_value_text(v); nb = sqlite3_value_bytes(v) + 1; }
+    else if( et==SQLITE_UTF16LE ){ t = sqlite3_value_text16le(v); nb = sqlite3_value_bytes16(v) + 2; }
+    else if( et==SQLITE_UTF16BE ){ t = sqlite3_value_text16be(v); nb = sqlite3_value_bytes16(v) + 2; }
+    else{ t = sqlite3_value_text16(v); nb = sqlite3_value_bytes16(v) + 2; }
+    fr_str(&o,"ok"); fr_add(&o, t, nb);
+    sqlite3_finalize(st);
+  }else if(!strcmp(c,"hasfile")){     /* hasfile DB DBNAME: is its file open? */
+    sqlite3_file *fd = 0;
+    sqlite3_file_control(getdb(f,1), f->z[2], SQLITE_FCNTL_FILE_POINTER, (void*)&fd);
+    reply_rc(fd!=0 && fd->pMethods!=0); return 1;
+  }else if(!strcmp(c,"icecube")){     /* icecube DB: SQLITE_DBCONFIG_MAINDBNAME "icecube" */
+    reply_rc(sqlite3_db_config(getdb(f,1), SQLITE_DBCONFIG_MAINDBNAME, "icecube")); return 1;
   }else if(!strcmp(c,"ckpt")){        /* ckpt DB MODE ZDB: sqlite3_wal_checkpoint_v2 */
     int nLog = -555, nCkpt = -555;
     int rc = sqlite3_wal_checkpoint_v2(getdb(f,1), f->len[3] ? f->z[3] : 0,
@@ -798,6 +918,8 @@ static int handle(Frame *f){
       free(a);
     }
     fr_str(&o,"ok"); fr_int(&o,rc); fr_str(&o, sqlite3_errstr(rc));
+  }else if(!strcmp(c,"crashonwrite")){ /* crashonwrite N */
+    devsymCrashOnWrite(atoi(f->z[1])); reply_rc(0); return 1;
   }else if(!strcmp(c,"devsym")){      /* devsym DC SECTORSIZE */
     devsymRegister(atoi(f->z[1]), atoi(f->z[2])); reply_rc(0); return 1;
   }else if(!strcmp(c,"stmtstatus")){  /* stmtstatus STMT OP RESET */
@@ -828,6 +950,77 @@ static int handle(Frame *f){
     int rc = sqlite3_create_function(db, f->z[2], atoi(f->z[3]), atoi(f->z[4]), (void*)(intptr_t)id,
                                      id ? tclFunc : 0, 0, 0);
     reply_rc(rc); return 1;
+  }else if(!strncmp(c,"intarray",8) && intarrayRequest(c, f, &o)){
+    /* (intarray.c) */
+  }else if(!strncmp(c,"crash",5) && crashRequest(c, f, &o)){
+    /* (crash.c) */
+  }else if(!strncmp(c,"quota",5) && quotaRequest(c, f, &o)){
+    /* (quota.c) */
+  }else if(!strcmp(c,"cksumreg")){    /* sqlite3_register_cksumvfs */
+    extern int sqlite3_register_cksumvfs(const char*);
+    reply_rc(sqlite3_register_cksumvfs(0)); return 1;
+  }else if(!strcmp(c,"cksumunreg")){  /* sqlite3_unregister_cksumvfs */
+    extern int sqlite3_unregister_cksumvfs(void);
+    reply_rc(sqlite3_unregister_cksumvfs()); return 1;
+  }else if(!strcmp(c,"mpxinit")){     /* mpxinit NAME MAKEDEFAULT */
+    reply_rc(sqlite3_multiplex_initialize(f->len[1] ? f->z[1] : 0, atoi(f->z[2]))); return 1;
+  }else if(!strcmp(c,"mpxshut")){     /* mpxshut FORCE */
+    reply_rc(sqlite3_multiplex_shutdown(atoi(f->z[1]))); return 1;
+  }else if(!strcmp(c,"superlock")){   /* superlock PATH VFS BUSYID: rc handle */
+    void *p = 0; long long bid = atoll(f->z[3]);
+    int rc = sqlite3demo_superlock(f->z[1], f->len[2] ? f->z[2] : 0, bid ? slBusy : 0,
+                                   (void*)(intptr_t)bid, &p);
+    int h = 0;
+    if( rc==SQLITE_OK && nSuperlock<MAXH ){ h = nSuperlock++; aSuperlock[h] = p; }
+    fr_str(&o,"ok"); fr_int(&o,rc); fr_int(&o,h);
+  }else if(!strcmp(c,"superunlock")){ /* superunlock H */
+    int h = atoi(f->z[1]);
+    if( h>0 && h<MAXH && aSuperlock[h] ){ sqlite3demo_superunlock(aSuperlock[h]); aSuperlock[h] = 0; }
+    fr_str(&o,"ok");
+  }else if(!strcmp(c,"xferbind")){    /* xferbind STMT1 STMT2: sqlite3_transfer_bindings */
+    fr_str(&o,"ok"); fr_int(&o, sqlite3_transfer_bindings(getst(f,1), getst(f,2)));
+  }else if(!strcmp(c,"cf2")){         /* cf2 DB NAME NARG ENC FUNC STEP FINAL DESTROYID */
+    long long did = atoll(f->z[8]);
+    int rc = sqlite3_create_function_v2(getdb(f,1), f->z[2], atoi(f->z[3]), atoi(f->z[4]),
+        (void*)(intptr_t)did, atoi(f->z[5]) ? cf2Nop : 0, atoi(f->z[6]) ? cf2Nop : 0,
+        atoi(f->z[7]) ? cf2NopFinal : 0, cf2Destroy);
+    reply_rc(rc); return 1;
+  }else if(!strcmp(c,"coll2")){       /* coll2 DB NAME CMPID DELID */
+    sqlite3 *db = getdb(f,1);
+    Coll2 *p = malloc(sizeof(Coll2)); p->cmp = atoll(f->z[3]); p->del = atoll(f->z[4]);
+    int rc = sqlite3_create_collation_v2(db, f->z[2], 16, p, coll2Cmp, coll2Del);
+    if( rc!=SQLITE_MISUSE ){
+      fr_str(&o,"ok"); fr_str(&o,"sqlite3_create_collate_v2() failed to detect an invalid encoding");
+    }else{
+      sqlite3_create_collation_v2(db, f->z[2], SQLITE_UTF8, p, coll2Cmp, coll2Del);
+      fr_str(&o,"ok"); fr_str(&o,"");
+    }
+  }else if(!strcmp(c,"shmlock")){     /* shmlock DB DBNAME EXCL UNLOCK OFFSET N: vfs_shmlock */
+    sqlite3_file *pFd = 0;
+    sqlite3_file_control(getdb(f,1), f->z[2], SQLITE_FCNTL_FILE_POINTER, (void*)&pFd);
+    if( pFd==0 ){ fr_str(&o,"ok"); fr_int(&o,0); fr_int(&o,0); }
+    else{
+      int rc = pFd->pMethods->xShmLock(pFd, atoi(f->z[5]), atoi(f->z[6]),
+          (atoi(f->z[3]) ? SQLITE_SHM_EXCLUSIVE : SQLITE_SHM_SHARED)
+        | (atoi(f->z[4]) ? SQLITE_SHM_UNLOCK : SQLITE_SHM_LOCK));
+      fr_str(&o,"ok"); fr_int(&o,1); fr_int(&o,rc);
+    }
+  }else if(!strcmp(c,"readmark")){    /* readmark DB DBNAME SLOT SET VALUE: vfs_set_readmark */
+    /* Replies "ok" and: "v" and the value; "e" and an error code; "m"
+    ** for an unmapped -shm; or "x" for no file. */
+    sqlite3_file *pFd = 0; void volatile *pShm = 0;
+    sqlite3_file_control(getdb(f,1), f->z[2], SQLITE_FCNTL_FILE_POINTER, (void*)&pFd);
+    if( pFd==0 ){ fr_str(&o,"ok"); fr_str(&o,"x"); }
+    else{
+      int rc = pFd->pMethods->xShmMap(pFd, 0, 32*1024, 0, &pShm);
+      if( rc!=SQLITE_OK ){ fr_str(&o,"ok"); fr_str(&o,"e"); fr_int(&o,rc); }
+      else if( pShm==0 ){ fr_str(&o,"ok"); fr_str(&o,"m"); }
+      else{
+        unsigned int *aShm = (unsigned int*)pShm; int iOff = 12*2+1+atoi(f->z[3]);
+        if( atoi(f->z[4]) ) aShm[iOff] = (unsigned int)atoi(f->z[5]);
+        fr_str(&o,"ok"); fr_str(&o,"v"); fr_int(&o,(int)aShm[iOff]);
+      }
+    }
   }else if(!strcmp(c,"collate")){     /* collate DB NAME ID ?ENC? */
     sqlite3 *db = getdb(f,1); long long id = atoll(f->z[3]);
     int enc = f->n>4 ? atoi(f->z[4]) : SQLITE_UTF8;
@@ -998,6 +1191,7 @@ static int handle(Frame *f){
     const char *z = f->z[1]; int n = atoi(f->z[2]); int rc;
     if( !strcmp(z,"uri") ) rc = sqlite3_config(SQLITE_CONFIG_URI, n);
     else if( !strcmp(z,"pmasz") ) rc = sqlite3_config(SQLITE_CONFIG_PMASZ, (unsigned int)n);
+    else if( !strcmp(z,"cis") ) rc = sqlite3_config(SQLITE_CONFIG_COVERING_INDEX_SCAN, n);
     else rc = sqlite3_config(n);   /* SINGLETHREAD, MULTITHREAD, SERIALIZED */
     reply_rc(rc); return 1;
   }else if(!strcmp(c,"t1func")){      /* t1func DB: sqlite3_create_function */

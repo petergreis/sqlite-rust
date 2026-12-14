@@ -10,6 +10,7 @@ use super::schema::{Index, Table};
 use super::tk;
 use super::where_::*;
 use super::whereint::*;
+use crate::connection::opt;
 use crate::vdbe::mem::aff;
 use crate::vdbe::opcodes::op;
 use crate::vdbe::program::P4;
@@ -1843,7 +1844,7 @@ pub fn construct_automatic_index(
     p.vdbe().comment(c);
     let idx = std::rc::Rc::new(idx);
     wi.levels[i_level].wloop.index = IdxRef::Auto(idx.clone());
-    if use_bloom {
+    if p.db.opt_enabled(opt::BLOOM_FILTER) && use_bloom {
         explain_bloom_filter(p, wi, i_level);
         p.n_mem += 1;
         wi.levels[i_level].reg_filter = p.n_mem;

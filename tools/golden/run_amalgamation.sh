@@ -145,7 +145,7 @@ if [ -n "${src:-}" ] || [ -n "${SQLITE_TESTS:-}" ]; then
     mkdir "$work/resolve" "$work/scratch12"
     python3 "$here/resolve_patch.py" "$work/schema/sqlite3.c" "$work/resolve/sqlite3.c"
     cp "$amal/sqlite3.h" "$work/resolve/"
-    $cc -O1 -w -I"$work/resolve" -DSQLITE_DEBUG -DSQLITE_ENABLE_TREETRACE \
+    $cc -O1 -w -I"$work/resolve" -DSQLITE_DEBUG -DSQLITE_ENABLE_TREETRACE -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_PERCENTILE \
         "$here/resolve_golden.c" -o "$work/resolve_golden" -lm -lpthread
     cp "$work/corpus.txt" "$work/rcorpus.txt"
     python3 "$here/resolve_extra.py" "$here/resolve_extra.sql" >> "$work/rcorpus.txt"
@@ -156,7 +156,7 @@ if [ -n "${src:-}" ] || [ -n "${SQLITE_TESTS:-}" ]; then
     python3 "$here/tree_patch.py" --keep-multivalues "$amal/sqlite3.c" "$work/code/tree.c"
     python3 "$here/schema_patch.py" "$work/code/tree.c" "$work/code/sqlite3.c"
     cp "$amal/sqlite3.h" "$work/code/"
-    $cc -O1 -w -I"$work/code" -DSQLITE_DEBUG -DSQLITE_ENABLE_TREETRACE \
+    $cc -O1 -w -I"$work/code" -DSQLITE_DEBUG -DSQLITE_ENABLE_TREETRACE -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_PERCENTILE \
         "$here/code_golden.c" -o "$work/code_golden" -lm -lpthread
     cp "$work/corpus.txt" "$work/ccorpus.txt"
     python3 "$here/code_extra.py" "$here/code_extra.sql" >> "$work/ccorpus.txt"
@@ -173,7 +173,7 @@ $cc -O1 -w -I"$work/schema" -DSQLITE_DEBUG -DSQLITE_ENABLE_TREETRACE \
     "$here/schema_file_golden.c" -o "$work/schema_file_golden" -lm -lpthread
 "$work/schema_file_golden" "$data/schema_files" "$work/scratch11" > "$data/schema_file.txt"
 echo "src/sql/builtins.rs ..."
-$cc -O1 -w -I"$amal" "$root/tools/codegen/mkbuiltins.c" -o "$work/mkbuiltins" -lm -lpthread
+$cc -O1 -w -I"$amal" -DSQLITE_ENABLE_MATH_FUNCTIONS -DSQLITE_ENABLE_PERCENTILE "$root/tools/codegen/mkbuiltins.c" -o "$work/mkbuiltins" -lm -lpthread
 "$work/mkbuiltins" > "$root/crates/sqlite3/src/sql/builtins.rs"
 echo "vdbe_blob.txt (6 scenarios) ..."
 mkdir "$work/scratch7"

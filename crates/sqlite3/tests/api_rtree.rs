@@ -104,38 +104,40 @@ fn rtree() {
     let (o2, ng) = (out.clone(), n_geom.clone());
     let rc = db.rtree_geometry_callback(
         "circle",
-        Arc::new(move |p: &mut RtreeQueryInfo, a: &[f64]| {
-            *ng.lock().unwrap() += 1;
-            if p.user.is_none() {
-                if p.params.len() != 3 {
-                    return Err(ErrorCode::ERROR);
+        Arc::new(
+            move |_db: &mut Connection, p: &mut RtreeQueryInfo, a: &[f64]| {
+                *ng.lock().unwrap() += 1;
+                if p.user.is_none() {
+                    if p.params.len() != 3 {
+                        return Err(ErrorCode::ERROR);
+                    }
+                    if p.params[2] < 0.0 {
+                        return Err(ErrorCode::NOMEM);
+                    }
+                    let c = Circle {
+                        x: p.params[0],
+                        y: p.params[1],
+                        r: p.params[2],
+                        n: 0,
+                        out: o2.clone(),
+                    };
+                    p.user = Some(Box::new(c));
                 }
-                if p.params[2] < 0.0 {
-                    return Err(ErrorCode::NOMEM);
-                }
-                let c = Circle {
-                    x: p.params[0],
-                    y: p.params[1],
-                    r: p.params[2],
-                    n: 0,
-                    out: o2.clone(),
-                };
-                p.user = Some(Box::new(c));
-            }
-            let c = p
-                .user
-                .as_mut()
-                .and_then(|u| (u.as_mut() as &mut dyn Any).downcast_mut::<Circle>())
-                .unwrap();
-            c.n += 1;
-            Ok(distance(c.x, c.y, a) <= c.r * c.r)
-        }),
+                let c = p
+                    .user
+                    .as_mut()
+                    .and_then(|u| (u.as_mut() as &mut dyn Any).downcast_mut::<Circle>())
+                    .unwrap();
+                c.n += 1;
+                Ok(distance(c.x, c.y, a) <= c.r * c.r)
+            },
+        ),
     );
     push(&out, format!("geom {}", rc.0));
     let nq = n_query.clone();
     let rc = db.rtree_query_callback(
         "near",
-        Arc::new(move |p: &mut RtreeQueryInfo| {
+        Arc::new(move |_db: &mut Connection, p: &mut RtreeQueryInfo| {
             *nq.lock().unwrap() += 1;
             if p.params.len() != 3 {
                 return Err(ErrorCode::ERROR);

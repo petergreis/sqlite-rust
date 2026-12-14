@@ -78,6 +78,20 @@ pub fn config_uri(on: bool) {
     OPEN_URI_ALWAYS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// `sqlite3GlobalConfig.bUseCis` (`SQLITE_ALLOW_COVERING_INDEX_SCAN`, 1)
+static USE_CIS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// `sqlite3_config(SQLITE_CONFIG_COVERING_INDEX_SCAN, on)`: may a full
+/// scan read a covering index instead of the table?
+pub fn config_covering_index_scan(on: bool) {
+    USE_CIS.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `sqlite3GlobalConfig.bUseCis`
+pub fn covering_index_scan() -> bool {
+    USE_CIS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `sqlite3ParseUri`: split `uri` into the file name and its query
 /// parameters, if it is a URI (`file:...`, with `SQLITE_OPEN_URI` in
 /// `flags` or [`config_uri`] on), applying the `mode` and `cache` parameters to `flags`; and
@@ -275,8 +289,21 @@ impl Connection {
         db.limits[crate::connection::limit::WORKER_THREADS] = 0;
         db.dbs[0].safety_level = DEFAULT_SYNCHRONOUS + 1;
         db.dbs[1].safety_level = PAGER_SYNCHRONOUS_OFF;
+        // The magic filenames ":localStorage:" and ":sessionStorage:".
+        #[cfg(all(unix, feature = "kvvfs"))]
+        let filename = match crate::os::kv::magic_filename(filename) {
+            Some(uri) => {
+                f |= OpenFlags::URI.0;
+                uri
+            }
+            None => filename,
+        };
         let (pvfs, name) = parse_uri(vfs, filename.as_bytes(), &mut f)?;
         db.vfs = pvfs;
+        // (A kvvfs database keeps its temporary files in memory.)
+        if db.vfs.name().eq_ignore_ascii_case("kvvfs") {
+            db.temp_store = 2;
+        }
         let cfg = db_config(&db, 0);
         let bt = Btree::open(
             db.vfs.clone(),

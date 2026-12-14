@@ -2224,7 +2224,10 @@ pub(crate) fn code_rhs_of_in(p: &mut Parse, e: &mut Expr, i_tab: i32, allow_bloo
                 key_info.as_mut().expect("a key").coll[i] = c;
             }
             let mut addr_bloom = 0;
-            if addr_once != 0 && allow_bloom && p.db.db_opt_flags & OPT_BLOOM_FILTER == 0 {
+            if addr_once != 0
+                && allow_bloom
+                && p.db.opt_enabled(crate::connection::opt::BLOOM_FILTER)
+            {
                 p.n_mem += 1;
                 let reg_bloom = p.n_mem;
                 addr_bloom = p.vdbe().add_op2(op::BLOB, 10000, reg_bloom);
@@ -2301,9 +2304,6 @@ pub(crate) fn code_rhs_of_in(p: &mut Parse, e: &mut Expr, i_tab: i32, allow_bloo
         p.clear_temp_reg_cache();
     }
 }
-
-/// `SQLITE_BloomFilter` in `dbOptFlags` (set: turned off).
-const OPT_BLOOM_FILTER: u32 = 0x0008_0000;
 
 /// `sqlite3ExprCodeIN`
 #[allow(clippy::too_many_lines)]

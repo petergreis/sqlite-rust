@@ -17,6 +17,8 @@
 //! * [`page_size`]: the system page size.
 //! * [`fs`]: `access()`, the `O_NOFOLLOW` open flag, and the `errno`
 //!   values the VFS maps to SQLite result codes.
+//! * [`math`]: libm's `acosh`, `asinh` and `atanh`, for the math SQL
+//!   functions.
 //! * [`time`]: `localtime_r`, for the date functions' `localtime` and
 //!   `utc` modifiers.
 //!
@@ -34,6 +36,7 @@
 pub mod fs;
 #[cfg(unix)]
 pub mod lock;
+pub mod math;
 pub mod shared_mem;
 #[cfg(unix)]
 pub mod shm;

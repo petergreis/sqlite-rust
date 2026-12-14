@@ -113,12 +113,16 @@ impl std::fmt::Debug for RtreeQueryInfo {
 }
 
 /// A geometry callback (`xGeom` of `sqlite3_rtree_geometry_callback`):
-/// whether the box `coords` may hold matches.
-pub type GeomFn = dyn Fn(&mut RtreeQueryInfo, &[f64]) -> Result<bool, ErrorCode> + Send + Sync;
+/// whether the box `coords` may hold matches.  It is given the connection
+/// that runs the query, on which it may run SQL (as a C callback may on
+/// the connection it keeps).
+pub type GeomFn =
+    dyn Fn(&mut Connection, &mut RtreeQueryInfo, &[f64]) -> Result<bool, ErrorCode> + Send + Sync;
 
 /// A query callback (`xQueryFunc` of `sqlite3_rtree_query_callback`): sets
-/// `e_within` and `r_score`.
-pub type QueryFn = dyn Fn(&mut RtreeQueryInfo) -> Result<(), ErrorCode> + Send + Sync;
+/// `e_within` and `r_score`.  Like [`GeomFn`], it is given the connection.
+pub type QueryFn =
+    dyn Fn(&mut Connection, &mut RtreeQueryInfo) -> Result<(), ErrorCode> + Send + Sync;
 
 /// `RtreeGeomCallback`
 #[derive(Clone)]
@@ -989,16 +993,17 @@ impl Cursor {
         }
     }
 
-    /// `rtreeCallbackConstraint`
+    /// `rtreeCallbackConstraint`: `out` is the score and the within value.
     fn callback_constraint(
         &mut self,
+        db: &mut Connection,
         ii: usize,
         e_int: bool,
         cell: &[u8],
         search: SearchPoint,
-        r_score: &mut f64,
-        e_within: &mut i32,
+        out: (&mut f64, &mut i32),
     ) -> Result<(), ErrorCode> {
+        let (r_score, e_within) = out;
         let an_queue = self.an_queue.to_vec();
         let c = &mut self.constraints[ii];
         let info = c.info.as_mut().expect("callback information");
@@ -1019,7 +1024,7 @@ impl Cursor {
             .collect();
         match c.cb.clone() {
             Some(GeomCallback::Geom(f)) if c.op == RTREE_MATCH => {
-                let r = f(info, &coords)?;
+                let r = f(db, info, &coords)?;
                 if !r {
                     *e_within = NOT_WITHIN;
                 }
@@ -1033,7 +1038,7 @@ impl Cursor {
                 info.r_parent_score = search.r_score;
                 info.e_within = i32::from(search.e_within);
                 info.e_parent_within = i32::from(search.e_within);
-                f(info)?;
+                f(db, info)?;
                 if info.e_within < *e_within {
                     *e_within = info.e_within;
                 }
@@ -1072,12 +1077,12 @@ impl Cursor {
                     let op = self.constraints[ii].op;
                     if op >= RTREE_MATCH {
                         self.callback_constraint(
+                            db,
                             ii,
                             e_int,
                             cell,
                             cur,
-                            &mut r_score,
-                            &mut e_within,
+                            (&mut r_score, &mut e_within),
                         )?;
                     } else if cur.i_level == 1 {
                         leaf_constraint(&self.constraints[ii], e_int, cell, &mut e_within);

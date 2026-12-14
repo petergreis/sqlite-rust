@@ -803,6 +803,8 @@ pub const COMPILE_OPTIONS: &[&str] = &[
     "ENABLE_FTS4",
     "ENABLE_FTS5",
     "ENABLE_GEOPOLY",
+    "ENABLE_MATH_FUNCTIONS",
+    "ENABLE_PERCENTILE",
     "ENABLE_RTREE",
     "MALLOC_SOFT_LIMIT=1024",
     "MAX_ATTACHED=10",
@@ -1906,6 +1908,305 @@ impl AggregateFunction for WindowFunc {
 }
 
 // ---------------------------------------------------------------------
+// Math functions (SQLITE_ENABLE_MATH_FUNCTIONS)
+// ---------------------------------------------------------------------
+
+/// `ceilingFunc`: `ceil()`, `ceiling()`, `floor()` and `trunc()`: an
+/// integer stays as it is.
+fn ceiling_func(f: fn(f64) -> f64) -> impl Fn(&mut FuncContext<'_>, &mut [Mem]) {
+    move |ctx, argv| match argv[0].value_numeric_type() {
+        INTEGER => {
+            let v = argv[0].int_value();
+            ctx.result_int(v);
+        }
+        FLOAT => {
+            let v = argv[0].real_value();
+            ctx.result_double(f(v));
+        }
+        _ => {}
+    }
+}
+
+/// `logFunc`: `ln(X)` (`base` 0), `log(X)` and `log10(X)` (1), `log2(X)`
+/// (2), and `log(B,X)`.
+fn log_func(base: u8) -> impl Fn(&mut FuncContext<'_>, &mut [Mem]) {
+    move |ctx, argv| {
+        let t = argv[0].value_numeric_type();
+        if t != INTEGER && t != FLOAT {
+            return;
+        }
+        let mut x = argv[0].real_value();
+        if x <= 0.0 {
+            return;
+        }
+        let ans = if argv.len() == 2 {
+            // (C tests the type of the first argument again here.)
+            let b = x.ln();
+            if b <= 0.0 {
+                return;
+            }
+            x = argv[1].real_value();
+            if x <= 0.0 {
+                return;
+            }
+            x.ln() / b
+        } else {
+            match base {
+                1 => x.log10(),
+                2 => x.log2(),
+                _ => x.ln(),
+            }
+        };
+        ctx.result_double(ans);
+    }
+}
+
+/// `math1Func`: a one-argument function of a number.
+fn math1_func(f: fn(f64) -> f64) -> impl Fn(&mut FuncContext<'_>, &mut [Mem]) {
+    move |ctx, argv| {
+        let t = argv[0].value_numeric_type();
+        if t != INTEGER && t != FLOAT {
+            return;
+        }
+        let v = argv[0].real_value();
+        ctx.result_double(f(v));
+    }
+}
+
+/// `math2Func`: a two-argument function of numbers.
+fn math2_func(f: fn(f64, f64) -> f64) -> impl Fn(&mut FuncContext<'_>, &mut [Mem]) {
+    move |ctx, argv| {
+        let t0 = argv[0].value_numeric_type();
+        if t0 != INTEGER && t0 != FLOAT {
+            return;
+        }
+        let t1 = argv[1].value_numeric_type();
+        if t1 != INTEGER && t1 != FLOAT {
+            return;
+        }
+        let (v0, v1) = (argv[0].real_value(), argv[1].real_value());
+        ctx.result_double(f(v0, v1));
+    }
+}
+
+/// `degToRad`
+fn deg_to_rad(x: f64) -> f64 {
+    x * (std::f64::consts::PI / 180.0)
+}
+
+/// `radToDeg`
+fn rad_to_deg(x: f64) -> f64 {
+    x * (180.0 / std::f64::consts::PI)
+}
+
+// ---------------------------------------------------------------------
+// median(), percentile(), percentile_cont(), percentile_disc()
+// (SQLITE_ENABLE_PERCENTILE)
+// ---------------------------------------------------------------------
+
+/// The settings of a percentile function (C's user data): bit 1 for a
+/// fraction from 0 to 100 (`percentile`), bit 0 for the discrete result
+/// (`percentile_disc`).
+#[derive(Debug, Clone, Copy)]
+struct PercentFunc(u8);
+
+/// `Percentile`: every Y value so far.
+#[derive(Debug, Clone, Default)]
+struct PercentCtx {
+    /// `a` was allocated (C's `p->a!=0`).
+    allocated: bool,
+    a: Vec<f64>,
+    sorted: bool,
+    keep_sorted: bool,
+    pct_valid: bool,
+    pct: f64,
+}
+
+/// `percentIsInfinity` (any exponent of all ones)
+fn percent_is_infinity(r: f64) -> bool {
+    (r.to_bits() >> 52) & 0x7ff == 0x7ff
+}
+
+/// `percentSameValue`
+fn percent_same_value(a: f64, b: f64) -> bool {
+    let d = a - b;
+    (-0.001..=0.001).contains(&d)
+}
+
+/// `percentBinarySearch`
+fn percent_binary_search(a: &[f64], y: f64, exact: bool) -> i64 {
+    let (mut first, mut last) = (0i64, a.len() as i64 - 1);
+    while last >= first {
+        let mid = (first + last) / 2;
+        let x = a[mid as usize];
+        if x < y {
+            first = mid + 1;
+        } else if x > y {
+            last = mid - 1;
+        } else {
+            return mid;
+        }
+    }
+    if exact {
+        -1
+    } else {
+        first
+    }
+}
+
+/// `percentError`: `fmt` with the function's name for `%s`.
+fn percent_error(ctx: &mut FuncContext<'_>, msg: &str) {
+    let name = ctx.func().name.clone();
+    ctx.result_error(msg.replace("%s", &name).as_bytes());
+}
+
+/// `percentSort` (the values are never NaN, so any correct sort gives
+/// the same array).
+fn percent_sort(a: &mut [f64]) {
+    a.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+}
+
+impl PercentFunc {
+    /// `percentCompute`
+    fn compute(&self, ctx: &mut FuncContext<'_>, is_final: bool) {
+        let discrete = self.0 & 1 != 0;
+        let p = ctx.aggregate_context::<PercentCtx>();
+        if !p.allocated {
+            return;
+        }
+        let mut out = None;
+        if !p.a.is_empty() {
+            let n = p.a.len();
+            let ix = p.pct * (n - 1) as f64;
+            let i1 = ix as usize;
+            if !p.sorted {
+                percent_sort(&mut p.a);
+                p.sorted = true;
+            }
+            out = Some(if discrete {
+                p.a[i1]
+            } else {
+                let i2 = if ix == i1 as f64 || i1 == n - 1 {
+                    i1
+                } else {
+                    i1 + 1
+                };
+                let (v1, v2) = (p.a[i1], p.a[i2]);
+                v1 + (v2 - v1) * (ix - i1 as f64)
+            });
+        }
+        if is_final {
+            *p = PercentCtx::default();
+        } else {
+            p.keep_sorted = true;
+        }
+        if let Some(v) = out {
+            ctx.result_double(v);
+        }
+    }
+}
+
+impl AggregateFunction for PercentFunc {
+    /// `percentStep`
+    fn step(&self, ctx: &mut FuncContext<'_>, argv: &mut [Mem]) {
+        let pct = if argv.len() == 1 {
+            0.5
+        } else {
+            let mx = if self.0 & 2 != 0 { 100.0 } else { 1.0 };
+            let t = argv[1].value_numeric_type();
+            let r = argv[1].real_value() / mx;
+            // (Not a range test: a NaN fraction passes, as in C.)
+            #[allow(clippy::manual_range_contains)]
+            let out_of_range = r < 0.0 || r > 1.0;
+            if (t != INTEGER && t != FLOAT) || out_of_range {
+                let msg = format!(
+                    "the fraction argument to %s() is not between 0.0 and {}",
+                    if self.0 & 2 != 0 { "100.0" } else { "1.0" }
+                );
+                percent_error(ctx, &msg);
+                return;
+            }
+            r
+        };
+        let t = argv[0].value_type();
+        let y = if t == INTEGER || t == FLOAT {
+            argv[0].real_value()
+        } else {
+            0.0
+        };
+        let p = ctx.aggregate_context::<PercentCtx>();
+        if !p.pct_valid {
+            p.pct = pct;
+            p.pct_valid = true;
+        } else if !percent_same_value(p.pct, pct) {
+            percent_error(
+                ctx,
+                "the fraction argument to %s() is not the same for all input rows",
+            );
+            return;
+        }
+        if t == NULL {
+            return;
+        }
+        if t != INTEGER && t != FLOAT {
+            percent_error(ctx, "input to %s() is not numeric");
+            return;
+        }
+        if percent_is_infinity(y) {
+            percent_error(ctx, "Inf input to %s()");
+            return;
+        }
+        let p = ctx.aggregate_context::<PercentCtx>();
+        p.allocated = true;
+        if p.a.is_empty() {
+            p.a.push(y);
+            p.sorted = true;
+        } else if !p.sorted || y >= p.a[p.a.len() - 1] {
+            p.a.push(y);
+        } else if p.keep_sorted {
+            let i = percent_binary_search(&p.a, y, false) as usize;
+            p.a.insert(i, y);
+        } else {
+            p.a.push(y);
+            p.sorted = false;
+        }
+    }
+
+    /// `percentFinal`
+    fn finalize(&self, ctx: &mut FuncContext<'_>) {
+        self.compute(ctx, true);
+    }
+
+    /// `percentValue`
+    fn value(&self, ctx: &mut FuncContext<'_>) {
+        self.compute(ctx, false);
+    }
+
+    /// `percentInverse`
+    fn inverse(&self, ctx: &mut FuncContext<'_>, argv: &mut [Mem]) {
+        let t = argv[0].value_type();
+        if t == NULL || (t != INTEGER && t != FLOAT) {
+            let _ = ctx.aggregate_context::<PercentCtx>();
+            return;
+        }
+        let y = argv[0].real_value();
+        let p = ctx.aggregate_context::<PercentCtx>();
+        if percent_is_infinity(y) {
+            return;
+        }
+        if !p.sorted {
+            percent_sort(&mut p.a);
+            p.sorted = true;
+        }
+        p.keep_sorted = true;
+        let i = percent_binary_search(&p.a, y, true);
+        if i >= 0 {
+            p.a.remove(i as usize);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
 // The table
 // ---------------------------------------------------------------------
 
@@ -1976,6 +2277,39 @@ pub fn builtin_impl(name: &str, n_arg: i16) -> FuncImpl {
         ("glob", _) => scalar(like_func_with(true, false)),
         ("like", _) => scalar(like_func_with(false, false)),
         ("sign", _) => scalar(sign_func),
+        ("ceil" | "ceiling", _) => scalar(ceiling_func(f64::ceil)),
+        ("floor", _) => scalar(ceiling_func(f64::floor)),
+        ("trunc", _) => scalar(ceiling_func(f64::trunc)),
+        ("ln", _) => scalar(log_func(0)),
+        ("log", 1) | ("log10", _) => scalar(log_func(1)),
+        ("log2", _) => scalar(log_func(2)),
+        ("log", 2) => scalar(log_func(0)),
+        ("exp", _) => scalar(math1_func(f64::exp)),
+        ("pow" | "power", _) => scalar(math2_func(f64::powf)),
+        ("mod", _) => scalar(math2_func(|a, b| a % b)),
+        ("acos", _) => scalar(math1_func(f64::acos)),
+        ("asin", _) => scalar(math1_func(f64::asin)),
+        ("atan", _) => scalar(math1_func(f64::atan)),
+        ("atan2", _) => scalar(math2_func(f64::atan2)),
+        ("cos", _) => scalar(math1_func(f64::cos)),
+        ("sin", _) => scalar(math1_func(f64::sin)),
+        ("tan", _) => scalar(math1_func(f64::tan)),
+        ("cosh", _) => scalar(math1_func(f64::cosh)),
+        ("sinh", _) => scalar(math1_func(f64::sinh)),
+        ("tanh", _) => scalar(math1_func(f64::tanh)),
+        ("acosh", _) => scalar(math1_func(sqlite3_os_sys::math::acosh)),
+        ("asinh", _) => scalar(math1_func(sqlite3_os_sys::math::asinh)),
+        ("atanh", _) => scalar(math1_func(sqlite3_os_sys::math::atanh)),
+        ("sqrt", _) => scalar(math1_func(f64::sqrt)),
+        ("radians", _) => scalar(math1_func(deg_to_rad)),
+        ("degrees", _) => scalar(math1_func(rad_to_deg)),
+        ("pi", _) => scalar(|ctx: &mut FuncContext<'_>, _: &mut [Mem]| {
+            ctx.result_double(std::f64::consts::PI);
+        }),
+        ("median", _) => aggregate(PercentFunc(0)),
+        ("percentile", _) => aggregate(PercentFunc(2)),
+        ("percentile_cont", _) => aggregate(PercentFunc(0)),
+        ("percentile_disc", _) => aggregate(PercentFunc(1)),
         ("load_extension", _) => scalar(load_ext_func),
         ("julianday", _) => scalar(super::date::julianday_func),
         ("unixepoch", _) => scalar(super::date::unixepoch_func),

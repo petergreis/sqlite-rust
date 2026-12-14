@@ -361,11 +361,27 @@ impl VTabCursor for StructCsr {
 }
 
 /// Register the debugging functions and the `fts5_structure` table on
-/// `db`, whose FTS5 is `g` (what a C build with `SQLITE_FTS5_DEBUG` has).
+/// `db`, whose FTS5 is `g` (what a C build with `SQLITE_FTS5_DEBUG` has),
+/// in C's order: those of `sqlite3Fts5IndexInit`, then those of
+/// `sqlite3Fts5ExprInit`.
 pub fn register_debug_functions(db: &mut Connection, g: &Arc<Fts5Global>) -> ErrorCode {
-    type F = fn(&mut FuncContext<'_>, &mut [Mem]);
-    let scalar = |f: F| FuncImpl::Scalar(Arc::new(f));
-    let mut funcs: Vec<(&str, i32, FuncImpl)> = vec![
+    let rc = register_index_debug(db);
+    if rc != ErrorCode::OK {
+        return rc;
+    }
+    register_expr_debug(db, g)
+}
+
+type F = fn(&mut FuncContext<'_>, &mut [Mem]);
+
+fn scalar(f: F) -> FuncImpl {
+    FuncImpl::Scalar(Arc::new(f))
+}
+
+/// `sqlite3Fts5IndexInit` of a debugging build: `fts5_decode()`,
+/// `fts5_decode_none()`, `fts5_rowid()` and the `fts5_structure` table.
+pub(crate) fn register_index_debug(db: &mut Connection) -> ErrorCode {
+    let funcs: Vec<(&str, i32, FuncImpl)> = vec![
         (
             "fts5_decode",
             2,
@@ -382,6 +398,18 @@ pub fn register_debug_functions(db: &mut Connection, g: &Arc<Fts5Global>) -> Err
         ),
         ("fts5_rowid", -1, scalar(rowid_func)),
     ];
+    for (name, n, f) in funcs {
+        if let Err(rc) = db.create_function(name, n, 1, f, false) {
+            return rc;
+        }
+    }
+    db.create_module("fts5_structure", Some(Arc::new(StructModule)))
+}
+
+/// `sqlite3Fts5ExprInit` of a debugging build: `fts5_expr()`,
+/// `fts5_expr_tcl()`, `fts5_isalnum()` and `fts5_fold()`.
+pub(crate) fn register_expr_debug(db: &mut Connection, g: &Arc<Fts5Global>) -> ErrorCode {
+    let mut funcs: Vec<(&str, i32, FuncImpl)> = Vec::new();
     for (b_tcl, name) in [(false, "fts5_expr"), (true, "fts5_expr_tcl")] {
         let g = g.clone();
         funcs.push((
@@ -399,5 +427,5 @@ pub fn register_debug_functions(db: &mut Connection, g: &Arc<Fts5Global>) -> Err
             return rc;
         }
     }
-    db.create_module("fts5_structure", Some(Arc::new(StructModule)))
+    ErrorCode::OK
 }

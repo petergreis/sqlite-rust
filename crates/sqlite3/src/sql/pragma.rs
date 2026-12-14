@@ -1272,9 +1272,30 @@ fn function_list(p: &mut Parse) {
             (b.flags & mask) ^ INNOCUOUS,
         ));
     }
-    for uf in &p.db.funcs {
+    // The connection's own in the order of C's db->aFunc: a hash of the
+    // names, each made when its first function was (the list is newest
+    // first), and in each name the newest first.
+    let mut by_name: crate::hash::Hash<Vec<usize>> = crate::hash::Hash::new();
+    for (i, uf) in p.db.funcs.iter().enumerate().rev() {
+        let key = uf.def.name.as_bytes();
+        match by_name.find_mut(key) {
+            Some(v) => v.insert(0, i),
+            None => {
+                by_name.insert(key, vec![i]);
+            }
+        }
+    }
+    let order: Vec<usize> = by_name
+        .iter()
+        .flat_map(|(_, v)| v.iter().copied())
+        .collect();
+    for uf in order.into_iter().map(|i| &p.db.funcs[i]) {
         let d = &uf.def;
         if d.func_flags & INTERNAL != 0 && !show_internal {
+            continue;
+        }
+        // (A deleted function keeps its place, with no implementation.)
+        if matches!(d.imp, crate::vdbe::func::FuncImpl::None) {
             continue;
         }
         let ty = match &d.imp {

@@ -57,8 +57,24 @@ namespace eval ::srv {
 
   # Send a request; answer the server's calls back (SQL functions,
   # collations) until its reply comes.
+  # (The requests of a child testfixture whose crash VFS crashed get the
+  # reply "dead": its process is gone, so its script stops; see
+  # ::harness_crash_exec.  Within a callback, it stops at the next request
+  # made at the top level.)
+  variable depth 0
+  proc dead {} {
+    variable depth
+    set ::H(dead) 1
+    if {$depth == 0} {
+      interp cancel -unwind -- {} "child process exited abnormally"
+    }
+    error "child process exited abnormally"
+  }
   proc call {args} {
+    variable depth
+    if {[info exists ::H(dead)]} { dead }
     send $args
+    incr depth
     while 1 {
       set r [recv]
       switch -- [lindex $r 0] {
@@ -73,7 +89,16 @@ namespace eval ::srv {
         f5tcb   { callback_f5tcb $r }
         f5tqp   { callback_f5tqp $r }
         f5ttok  { callback_f5ttok $r }
-        default { return $r }
+        dead    { incr depth -1; dead }
+        default {
+          incr depth -1
+          # (A child's statements: finalized when it is reaped.)
+          if {[info exists ::H(child)] && [lindex $args 0] in {prepare prepare16}
+           && [lindex $r 0] eq "ok" && [lindex $r 1] != 0} {
+            lappend ::H(cstmts) [lindex $r 1]
+          }
+          return $r
+        }
       }
     }
   }
@@ -357,6 +382,9 @@ proc ::db::eval {name level args} {
       if {$code == 3} { set brk 1; break }
       if {$code == 4 || $code == 0} continue
       finalize $name $st
+      # ([return] in the script returns from the procedure that called
+      # [db eval], past db, ::db::cmd and this.)
+      if {$code == 2} { return -code return -level 3 $res }
       return -code $code $res
     }
     if {$brk} {
@@ -709,14 +737,14 @@ foreach {k v} [list {*}{
 atomicwrite 0 attach 1 auth 1 autoinc 1 autoindex 1 autoreset 1 autovacuum 1
 between_opt 1 bloblit 1 builtin_test 1 carray 1 casesensitivelike 0 cast 1
 check 1 columnmetadata 0 compileoption_diags 1 complete 1 compound 1
-configslower 1.0 conflict 1 crashtest 0 cte 1 curdir 1 cursorhints 0
+configslower 1.0 conflict 1 crashtest 1 cte 1 curdir 1 cursorhints 0
 datetime 1 debug 0 decltype 1 default_autovacuum 0 default_ckptfullfsync 0
 deprecated 1 deserialize 1 direct_read 1 dirsync 1 diskio 1 explain 1
 fast_secure_delete 0 floatingpoint 1 foreignkey 1 fts3 1 fts3_unicode 1
 fts4_deferred 1 fts5 1 geopoly 1 gettable 1 has_codec 0 hiddencolumns 0
 icu 0 icu_collations 0 incrblob 1 integrityck 1 json1 1 legacyformat 0
 lfs 1 like_match_blobs 1 like_opt 1 load_ext 0 localtime 1
-lock_proxy_pragmas 0 lookaside 1 malloc_usable_size 0 mathlib 0 mem3 0
+lock_proxy_pragmas 0 lookaside 1 malloc_usable_size 0 mathlib 1 mem3 0
 mem5 0 memdebug 0 memorydb 1 memorymanage 0 mergesort 1 mmap 1
 multiplex_ext_overwrite 0 mutex 1 mutex_noop 0 normalize 0 null_trim 0
 offset_sql_func 0 or_opt 1 ordered_set_aggregates 0 ordered_set_funcs 0
@@ -739,7 +767,7 @@ foreach c {
   sqlite3_memdebug_backtrace
   sqlite3_memdebug_log show_memstats unregister_devsim unregister_jt_vfs
   unregister_demovfs sqlite3_soft_heap_limit sqlite3_db_release_memory
-  optimization_control database_may_be_corrupt sqlite3_db_config_lookaside
+  database_may_be_corrupt sqlite3_db_config_lookaside
   sqlite3_config_lookaside sqlite3_config_pagecache breakpoint
   sqlite3_memdebug_fail sqlite3_memdebug_pending
 } {
@@ -859,6 +887,14 @@ source [file join [file dirname [info script]] fts3.tcl]
 # btree_from_db and btree_pager_stats (test3.c): a b-tree is named by its
 # connection and database index.
 proc btree_from_db {db {i 0}} { return [list bt [::db::h $db] $i] }
+# btree_ismemdb BT (test3.c): is the b-tree's pager in memory?  (Over the
+# public API: a pager in memory has no file open, but neither has a
+# temporary one that has not spilled yet.)
+proc btree_ismemdb {bt} {
+  lassign $bt - h i
+  set name [expr {$i == 0 ? "main" : $i == 1 ? "temp" : ""}]
+  expr {![lindex [::srv::call hasfile $h $name] 1]}
+}
 proc btree_pager_stats {bt} {
   lassign $bt - h i
   set r [::srv::call pagerstats $h $i]
@@ -1001,7 +1037,46 @@ proc ::exec {args} {
     }
     return {}
   }
+  if {[llength $args] >= 2 && [lindex $args 0] eq [info nameofexecutable]
+   && [file isfile [lindex $args 1]] && [lindex $args end] ne "&"} {
+    return [::harness_crash_exec [lindex $args 1]]
+  }
   return [uplevel 1 [list ::harness_exec {*}$args]]
+}
+# A child testfixture running a script (crashsql's [exec testfixture
+# crash.tcl]): an interpreter with this harness and the same server, as for
+# ::harness_child_open.  Its exit, normal or by the crash VFS (crash.c),
+# loses what the crash VFS had not yet written, and leaves the disk as it
+# is while its connections are closed.  A crash, or a script error, is a
+# child that "exited abnormally"; the writecrash VFS's abort, a child killed
+# by SIGABRT.
+proc ::harness_crash_exec {script} {
+  ::srv::call crashchild 1
+  set i [interp create]
+  interp share {} $::srv::chan $i
+  $i eval [list set ::argv [list $::H(server) $::H(log) $::H(testfile)]]
+  $i eval [list set ::H(child) 1]
+  $i eval [list set ::H(crashchild) 1]
+  $i eval [list set ::H(srvchan) $::srv::chan]
+  $i eval [list source [file join $::H(dir) harness.tcl]]
+  # (Its [exit] ends the script.)
+  $i eval {
+    proc exit {{code 0}} {
+      set ::H(exited) $code
+      interp cancel -unwind -- {} "exit"
+    }
+  }
+  set rc [catch {$i eval [list source $script]} msg]
+  if {[$i eval {info exists ::H(exited)}]} {
+    set rc [expr {[$i eval {set ::H(exited)}] != 0}]
+  }
+  set crashed [lindex [::srv::call crashchild 0] 1]
+  ::harness_child_reap $i
+  interp delete $i
+  ::srv::call crashchild 2
+  if {$crashed == 2} { error "child killed: SIGABRT" }
+  if {$rc || $crashed} { error "child process exited abnormally" }
+  return {}
 }
 # [cd]: the server follows, so relative paths stay the same for it.
 rename ::cd ::harness_cd
@@ -1119,6 +1194,20 @@ proc ::harness_child_open {} {
   set ::H(childwatch,$c) {}
   return $c
 }
+# The end of a child: its statements finalized, its connections closed.
+proc ::harness_child_reap {i} {
+  $i eval {
+    unset -nocomplain ::H(dead)
+    set ::srv::depth 0
+    if {[info exists ::H(cstmts)]} {
+      foreach h $::H(cstmts) { ::srv::call finalize $h }
+      unset ::H(cstmts)
+    }
+    foreach k [array names ::db::DB *,h] {
+      catch {[lindex [split $k ,] 0] close}
+    }
+  }
+}
 proc ::harness_child_post {c} {
   if {"read" in $::H(childwatch,$c) && $::H(childout,$c) ne ""} {
     after 0 [list catch [list chan postevent $c read]]
@@ -1128,13 +1217,13 @@ proc ::harness_child_chan {i op c args} {
   switch -- $op {
     initialize { return {initialize finalize watch read write} }
     finalize {
-      $i eval {
-        foreach k [array names ::db::DB *,h] {
-          catch {[lindex [split $k ,] 0] close}
-        }
+      if {![info exists ::H(childdead,$c)]} {
+        ::harness_child_reap $i
       }
       interp delete $i
-      foreach k {childin childscript childout childwatch} { unset ::H($k,$c) }
+      foreach k {childin childscript childout childwatch childdead} {
+        unset -nocomplain ::H($k,$c)
+      }
       return {}
     }
     watch {
@@ -1148,10 +1237,18 @@ proc ::harness_child_chan {i op c args} {
       while {[set n [string first "\n" $::H(childin,$c)]] >= 0} {
         set line [string range $::H(childin,$c) 0 [expr {$n-1}]]
         set ::H(childin,$c) [string range $::H(childin,$c) [expr {$n+1}] end]
-        if {$line eq "OVER"} {
+        if {[info exists ::H(childdead,$c)]} {
+          # (Written to a child that is gone.)
+        } elseif {$line eq "OVER"} {
           set rc [catch {$i eval $::H(childscript,$c)} res]
           set ::H(childscript,$c) ""
-          append ::H(childout,$c) [encoding convertto utf-8 "[list $rc $res]\nOVER\n"]
+          if {[$i eval {info exists ::H(aborted)}]} {
+            # sqlite_abort: the child is gone, its connections with it.
+            ::harness_child_reap $i
+            set ::H(childdead,$c) 1
+          } else {
+            append ::H(childout,$c) [encoding convertto utf-8 "[list $rc $res]\nOVER\n"]
+          }
         } else {
           append ::H(childscript,$c) "$line\n"
         }
@@ -1161,6 +1258,7 @@ proc ::harness_child_chan {i op c args} {
     }
     read {
       set n [lindex $args 0]
+      if {$::H(childout,$c) eq "" && [info exists ::H(childdead,$c)]} { return "" }
       if {$::H(childout,$c) eq ""} { error EAGAIN }
       set r [string range $::H(childout,$c) 0 [expr {$n-1}]]
       set ::H(childout,$c) [string range $::H(childout,$c) $n end]

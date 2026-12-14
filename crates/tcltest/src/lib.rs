@@ -17,6 +17,8 @@
 
 #![allow(clippy::missing_panics_doc)]
 
+mod cksumvfs;
+mod crash;
 mod devsym;
 mod echo;
 mod ext;
@@ -24,9 +26,14 @@ mod fsmod;
 mod fts5;
 mod hooks;
 pub mod inflate;
+mod intarray;
 mod md5;
+mod multiplex;
+mod quota;
+mod rtreedoc;
 mod rtreegeom;
 mod schemamod;
+mod superlock;
 mod tclvar;
 mod tclvt;
 mod test1func;
@@ -122,9 +129,21 @@ struct State {
     interrupts: std::collections::HashMap<usize, sqlite3::connection::InterruptHandle>,
     /// autoinstall_test_functions was called (sqlite3_auto_extension).
     autoinstall: bool,
+    /// sqlite3_multiplex_initialize installed multiplex_control() as an
+    /// auto-extension (after the test functions if those came first).
+    mpx_autoext: bool,
+    /// sqlite3_register_cksumvfs installed verify_checksum() as an
+    /// auto-extension.
+    cksum_autoext: bool,
     /// Backups (sqlite3_backup) by id: the destination and source
     /// connections' handles and the backup.
     backups: Vec<Option<(usize, usize, sqlite3::backup::Backup)>>,
+    /// sqlite3demo_superlock locks (from 1).
+    superlocks: Vec<Option<superlock::Superlock>>,
+    /// quota_FILE handles (from 1).
+    quota_files: Vec<Option<quota::QuotaFile>>,
+    /// sqlite3_intarray_create arrays (from 1).
+    intarrays: Vec<intarray::IntArray>,
 }
 
 /// The first handle of a zombie connection.
@@ -392,14 +411,18 @@ fn with_two_dbs<R>(
 pub(crate) fn open_aux(file: &str, flags: u32) -> Result<Connection, (ErrorCode, String)> {
     let mut db = Connection::open_v2(file, OpenFlags(flags), None)?;
     let _ = sqlite3::ext::fts3::init(&mut db);
-    if let Ok(g) = sqlite3::ext::fts5::init(&mut db) {
-        sqlite3::ext::fts5::register_debug_functions(&mut db, &g);
-    }
+    let _ = sqlite3::ext::fts5::init_with(&mut db, true);
     sqlite3::ext::rtree::init(&mut db);
     sqlite3::ext::rtree::geopoly::init(&mut db);
     if STATE.with(|st| st.borrow().autoinstall) {
         testfunc::register(&mut db);
         md5::register(&mut db);
+    }
+    if STATE.with(|st| st.borrow().mpx_autoext) {
+        multiplex::register(&mut db);
+    }
+    if STATE.with(|st| st.borrow().cksum_autoext) {
+        cksumvfs::register_func(&mut db);
     }
     Ok(db)
 }
@@ -432,6 +455,59 @@ fn with_stmt<R>(
     let (dbh, mut s) = take_stmt(h)?;
     let r = with_db(dbh, lent, |db| f(&mut s, db));
     put_stmt(h, s);
+    r
+}
+
+/// The requests on a quota_FILE handle (the file is out of the state
+/// while it runs: a write may call back into TCL).
+fn quota_file_request(c: &[u8], f: &Frame) -> Frame {
+    let h = usize::try_from(num(f, 1)).unwrap_or(0);
+    let qf = STATE.with(|st| {
+        st.borrow_mut()
+            .quota_files
+            .get_mut(h)
+            .and_then(Option::take)
+    });
+    let Some(mut qf) = qf else {
+        // (A handle not open: the C code would crash.)
+        return vec![s("ok"), int(-1)];
+    };
+    let size = || usize::try_from(num(f, 2)).unwrap_or(0);
+    let r = match c {
+        b"quotafread" => vec![
+            s("ok"),
+            qf.fread(size(), usize::try_from(num(f, 3)).unwrap_or(0)),
+        ],
+        b"quotafwrite" => {
+            let buf = f.get(4).map_or(&[][..], |x| &x[..]);
+            vec![
+                s("ok"),
+                int(qf.fwrite(buf, size(), usize::try_from(num(f, 3)).unwrap_or(0)) as i64),
+            ]
+        }
+        b"quotafclose" => return vec![s("ok"), int(i64::from(qf.fclose()))],
+        b"quotafflush" => vec![s("ok"), int(i64::from(qf.fflush(num(f, 2) != 0)))],
+        b"quotafseek" => vec![
+            s("ok"),
+            int(i64::from(qf.fseek(num(f, 2), num(f, 3) as i32))),
+        ],
+        b"quotarewind" => {
+            qf.rewind();
+            vec![s("ok")]
+        }
+        b"quotaftell" => vec![s("ok"), int(qf.ftell())],
+        b"quotaferror" => vec![s("ok"), int(i64::from(qf.ferror()))],
+        b"quotaftruncate" => vec![s("ok"), int(i64::from(qf.ftruncate(num(f, 2))))],
+        b"quotafsize" => vec![s("ok"), int(qf.file_size())],
+        b"quotatruesize" => vec![s("ok"), int(qf.truesize())],
+        b"quotaavail" => vec![s("ok"), int(qf.available())],
+        _ => err_unknown(),
+    };
+    STATE.with(|st| {
+        if let Some(slot) = st.borrow_mut().quota_files.get_mut(h) {
+            *slot = Some(qf);
+        }
+    });
     r
 }
 
@@ -499,6 +575,55 @@ fn tcl_cmp(id: i64, a: &[u8], b: &[u8]) -> i32 {
     }
 }
 
+/// A destructor calling TCL (`sqlite3_create_function_v2` and
+/// `sqlite3_create_collation_v2` of test1.c): when SQLite releases what
+/// holds it, [::harness_destroy ID] runs the script kept for ID.
+struct TclDestroy(i64);
+
+impl Drop for TclDestroy {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            send(vec![
+                s("tcl"),
+                s("call"),
+                s("::harness_destroy"),
+                int(self.0),
+            ]);
+            let mut lent: Lent<'_> = None;
+            let _ = serve_until_ret(&mut lent);
+        }
+    }
+}
+
+/// The aggregate of `sqlite3_create_function_v2` with `-step` and
+/// `-final`: does nothing.
+struct Cf2Agg(#[allow(dead_code)] TclDestroy);
+
+impl sqlite3::vdbe::func::AggregateFunction for Cf2Agg {
+    fn step(&self, _: &mut sqlite3::vdbe::func::FuncContext<'_>, _: &mut [Mem]) {}
+    fn finalize(&self, _: &mut sqlite3::vdbe::func::FuncContext<'_>) {}
+}
+
+/// An OS error logged by the Unix VFS, "os_unix: (ERRNO) FUNC(PATH) -
+/// TEXT", as only "os_unix: FUNC(PATH)" (the C server cuts its messages
+/// the same way: the errno and the text depend on the system).
+fn os_log_message(msg: &[u8]) -> Vec<u8> {
+    let Some(rest) = msg.strip_prefix(b"os_unix: (") else {
+        return msg.to_vec();
+    };
+    let Some(i) = rest.windows(2).position(|w| w == b") ") else {
+        return msg.to_vec();
+    };
+    let z = &rest[i + 2..];
+    let n = z
+        .windows(4)
+        .position(|w| w == b") - ")
+        .map_or(z.len(), |e| e + 1);
+    let mut out = b"os_unix: ".to_vec();
+    out.extend_from_slice(&z[..n]);
+    out
+}
+
 /// The TCL authorizer: "auth ID CODE A1 A2 A3 A4" (NULL as ""), and the
 /// code it answers.
 fn tcl_auth(id: i64, code: i32, a: [Option<&str>; 4]) -> i32 {
@@ -543,6 +668,7 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
     let cmd = f.first().cloned().unwrap_or_default();
     let reply: Frame = match &cmd[..] {
         b"ret" | b"reterr" => return Err(f),
+        c if c != b"crashchild" && crash::stopped() => vec![s("dead")],
         b"open" => {
             initialize(); // (sqlite3_open_v2 calls sqlite3_initialize.)
             let flags = num(&f, 2) as u32;
@@ -565,10 +691,7 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                     // FTS3 (with the interfaces of a test build), and FTS5
                     // with its debugging functions (SQLITE_FTS5_DEBUG).
                     let _ = sqlite3::ext::fts3::init(&mut db);
-                    let g = sqlite3::ext::fts5::init(&mut db).ok();
-                    if let Some(g) = &g {
-                        sqlite3::ext::fts5::register_debug_functions(&mut db, g);
-                    }
+                    let _ = sqlite3::ext::fts5::init_with(&mut db, true);
                     sqlite3::ext::rtree::init(&mut db);
                     sqlite3::ext::rtree::geopoly::init(&mut db);
                     sqlite3::sql::dbpage::register(&mut db);
@@ -578,6 +701,12 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                     if st.borrow().autoinstall {
                         testfunc::register(&mut db);
                         md5::register(&mut db);
+                    }
+                    if st.borrow().mpx_autoext {
+                        multiplex::register(&mut db);
+                    }
+                    if st.borrow().cksum_autoext {
+                        cksumvfs::register_func(&mut db);
                     }
                     let mut st = st.borrow_mut();
                     let h = new_handle(&mut st);
@@ -1052,7 +1181,12 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             ok_rc(ErrorCode::OK)
         }
         b"resetautoext" => {
-            STATE.with(|st| st.borrow_mut().autoinstall = false);
+            STATE.with(|st| {
+                let mut st = st.borrow_mut();
+                st.autoinstall = false;
+                st.mpx_autoext = false;
+                st.cksum_autoext = false;
+            });
             ok_rc(ErrorCode::OK)
         }
         b"hook" => {
@@ -1253,6 +1387,10 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                         sqlite3::vdbe::sort::config_pmasz(n as u32);
                         ErrorCode::OK
                     }
+                    b"cis" => {
+                        sqlite3::open::config_covering_index_scan(n != 0);
+                        ErrorCode::OK
+                    }
                     // SINGLETHREAD, MULTITHREAD, SERIALIZED: the port's
                     // connections are safe to share in every mode.
                     _ if (1..=3).contains(&n) => ErrorCode::OK,
@@ -1315,6 +1453,8 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             let h = num(&f, 2) as usize;
             with_db(h, lent, |db| match op {
                 17 => db.m_db_flags ^= sqlite3::connection::DBFLAG_INTERNAL_FUNC,
+                // SQLITE_TESTCTRL_OPTIMIZATIONS
+                15 => db.db_opt_flags = num(&f, 3) as u32,
                 25 => {
                     let name = f.get(3).cloned().unwrap_or_default();
                     if let Some(i) = sqlite3::sql::build::find_db_name(db, &name) {
@@ -1391,6 +1531,7 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             let zdb = f.get(2).cloned().unwrap_or_default();
             let (op, arg) = (num(&f, 3) as i32, num(&f, 4));
             let mut fc = match op {
+                4 => Fc::LastErrno(0),
                 5 => Fc::SizeHint(arg),
                 6 => Fc::ChunkSize(arg as i32),
                 10 => Fc::PersistWal(arg as i32),
@@ -1398,6 +1539,7 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                 13 => Fc::PowersafeOverwrite(arg as i32),
                 16 => Fc::TempFilename(None),
                 35 => Fc::Other { op, arg: 0 },
+                40 => Fc::ExternalReader(false),
                 _ => Fc::Other {
                     op,
                     arg: i64::from(arg as i32),
@@ -1415,10 +1557,97 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                     int(i64::from(x))
                 }
                 Fc::Other { op: 35, arg } => int(arg),
+                Fc::ExternalReader(b) => int(i64::from(b)),
+                Fc::LastErrno(e) => int(i64::from(e)),
                 Fc::Other { arg, .. } => int(i64::from(arg as i32)),
                 _ => int(arg),
             };
             vec![s("ok"), int(i64::from(rc.0)), out]
+        }
+        b"abusecf" => {
+            // abuse_create_function (test_func.c), without the calls with
+            // impossible sets of callbacks.
+            let long = format!("funcxx{}", "_123456789".repeat(25));
+            let max = format!("nullx{}", "_123456789".repeat(25));
+            let nop = || {
+                sqlite3::vdbe::func::FuncImpl::Scalar(Arc::new(
+                    |_c: &mut sqlite3::vdbe::func::FuncContext<'_>,
+                     _a: &mut [sqlite3::vdbe::Mem]| {},
+                ))
+            };
+            let bad = with_db(num(&f, 1) as usize, lent, |db| {
+                let mut bad = false;
+                for (name, n) in [("tx", -2), ("tx", 32768), (long.as_str(), 1)] {
+                    if db.create_function(name, n, 1, nop(), false) != Err(ErrorCode::MISUSE) {
+                        bad = true;
+                    }
+                }
+                db.limit_api(6, 1_000_000);
+                let mx = db.limit_api(6, -1);
+                if db.create_function(&max, mx, 1, nop(), false).is_err() {
+                    bad = true;
+                }
+                bad
+            })
+            .unwrap_or(true);
+            ok_rc(ErrorCode(i32::from(bad)))
+        }
+        b"collbad" => {
+            // c_collation_test (test9.c)
+            let rc = match Connection::open_default(":memory:") {
+                Ok(mut db) => match db.create_collation("collate", 456, None) {
+                    Ok(()) => ErrorCode::OK,
+                    Err(rc) => rc,
+                },
+                Err((rc, _)) => rc,
+            };
+            ok_rc(rc)
+        }
+        b"translate" => {
+            // test_translate, as the C server does it: the text bound to a
+            // statement (taken to UTF-8), read back in the encoding wanted.
+            use sqlite3::utf::Encoding;
+            let enc = |e: i64| match e {
+                1 => Encoding::Utf8,
+                2 => Encoding::Utf16le,
+                3 => Encoding::Utf16be,
+                _ => Encoding::UTF16_NATIVE,
+            };
+            let (ef, et) = (num(&f, 1), num(&f, 2));
+            let z = f.get(3).cloned().unwrap_or_default();
+            let len = if ef == 1 {
+                z.iter().position(|&c| c == 0).unwrap_or(z.len())
+            } else {
+                z.chunks_exact(2)
+                    .position(|u| u == [0, 0])
+                    .unwrap_or(z.len() / 2)
+                    * 2
+            };
+            let mut m = sqlite3::vdbe::Mem::default();
+            m.set_str(&z[..len], Some(enc(ef)));
+            m.change_encoding(Encoding::Utf8);
+            let mut out = m
+                .value_text(enc(et))
+                .map(<[u8]>::to_vec)
+                .unwrap_or_default();
+            out.extend_from_slice(if et == 1 { &[0][..] } else { &[0, 0][..] });
+            vec![s("ok"), out]
+        }
+        b"hasfile" => {
+            let name = f.get(2).cloned().unwrap_or_default();
+            let open = with_db(num(&f, 1) as usize, lent, |db| {
+                db.with_db_file(Some(&name), |_| ()).is_some()
+            })
+            .unwrap_or(false);
+            vec![s("ok"), int(i64::from(open))]
+        }
+        b"icecube" => {
+            let rc = with_db(num(&f, 1) as usize, lent, |db| {
+                db.set_main_db_name("icecube");
+                ErrorCode::OK
+            })
+            .unwrap_or(ErrorCode::MISUSE);
+            ok_rc(rc)
         }
         b"ckpt" => {
             let (h, mode, zdb) = (num(&f, 1) as usize, num(&f, 2) as i32, text(&f, 3));
@@ -1478,6 +1707,10 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             let rc = with_stmt(h, lent, |st, db| carray_bind(st, db, idx, data, fl))
                 .unwrap_or(ErrorCode::MISUSE);
             vec![s("ok"), int(i64::from(rc.0)), s(rc.errstr())]
+        }
+        b"crashonwrite" => {
+            devsym::crash_on_write(num(&f, 1) as i32);
+            ok_rc(ErrorCode::OK)
         }
         b"devsym" => {
             devsym::register(num(&f, 1) as i32, num(&f, 2) as i32);
@@ -1622,6 +1855,302 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                 .unwrap_or(ErrorCode::MISUSE),
             )
         }
+        b"mpxinit" => {
+            // (sqlite3_vfs_find runs sqlite3_initialize.)
+            initialize();
+            let name = text(&f, 1);
+            let rc =
+                multiplex::initialize((!name.is_empty()).then_some(name.as_str()), num(&f, 2) != 0);
+            if rc == ErrorCode::OK {
+                STATE.with(|st| st.borrow_mut().mpx_autoext = true);
+            }
+            ok_rc(rc)
+        }
+        b"mpxshut" => ok_rc(multiplex::shutdown()),
+        b"intarraycreate" => {
+            let name = f.get(2).cloned().unwrap_or_default();
+            let r = with_db(num(&f, 1) as usize, lent, |db| intarray::create(db, &name))
+                .unwrap_or(Err(ErrorCode::MISUSE));
+            match r {
+                Ok(a) => {
+                    let h = STATE.with(|st| {
+                        let mut st = st.borrow_mut();
+                        if st.intarrays.is_empty() {
+                            st.intarrays
+                                .push(Arc::new(std::sync::Mutex::new(Vec::new())));
+                        }
+                        st.intarrays.push(a);
+                        st.intarrays.len() - 1
+                    });
+                    vec![s("ok"), int(h as i64), int(0)]
+                }
+                Err(rc) => vec![s("ok"), int(0), int(i64::from(rc.0))],
+            }
+        }
+        b"intarraybind" => {
+            let h = num(&f, 1) as usize;
+            let vals: Vec<i64> = (2..f.len()).map(|i| num(&f, i)).collect();
+            STATE.with(|st| {
+                if let Some(a) = st.borrow().intarrays.get(h).filter(|_| h > 0) {
+                    *a.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = vals;
+                }
+            });
+            vec![s("ok")]
+        }
+        b"crashenable" => {
+            crash::enable(num(&f, 1) != 0, num(&f, 2) != 0);
+            vec![s("ok")]
+        }
+        b"crashparams" => {
+            let file = f.get(4).map_or(&[][..], |x| &x[..]);
+            let ok = crash::params(
+                num(&f, 1) as i32,
+                num(&f, 2) as i32,
+                num(&f, 3) as i32,
+                file,
+            );
+            vec![s("ok"), int(i64::from(!ok))]
+        }
+        b"crashabort" => {
+            crash::abort();
+            vec![s("ok")]
+        }
+        b"crashnow" => {
+            crash::crash_now();
+            vec![s("ok")]
+        }
+        b"crashchild" => {
+            let op = num(&f, 1);
+            let crashed = crash::child(op);
+            if op == 0 {
+                vec![s("ok"), int(crashed)]
+            } else {
+                vec![s("ok")]
+            }
+        }
+        b"quotainit" => {
+            initialize();
+            let name = text(&f, 1);
+            ok_rc(quota::initialize(
+                (!name.is_empty()).then_some(name.as_str()),
+                num(&f, 2) != 0,
+            ))
+        }
+        b"quotashut" => ok_rc(quota::shutdown()),
+        b"quotaset" => ok_rc(quota::set(
+            f.get(1).map_or(&[][..], |x| &x[..]),
+            num(&f, 2),
+            num(&f, 3),
+        )),
+        b"quotafile" => ok_rc(quota::file(f.get(1).map_or(&[][..], |x| &x[..]))),
+        b"quotaremove" => vec![
+            s("ok"),
+            int(i64::from(
+                quota::remove(f.get(1).map_or(&[][..], |x| &x[..])).0,
+            )),
+        ],
+        b"quotadump" => {
+            let mut r = vec![s("ok")];
+            for (pat, limit, size, files) in quota::dump() {
+                r.extend([s("g"), pat, int(limit), int(size), int(files.len() as i64)]);
+                for (name, sz, nref, doc) in files {
+                    r.extend([name, int(sz), int(i64::from(nref)), int(i64::from(doc))]);
+                }
+            }
+            r
+        }
+        b"quotafopen" => {
+            let name = f.get(1).map_or(&[][..], |x| &x[..]);
+            let mode = f.get(2).map_or(&[][..], |x| &x[..]);
+            let h = match quota::fopen(name, mode) {
+                Some(qf) => STATE.with(|st| {
+                    let mut st = st.borrow_mut();
+                    if st.quota_files.is_empty() {
+                        st.quota_files.push(None);
+                    }
+                    st.quota_files.push(Some(qf));
+                    st.quota_files.len() - 1
+                }),
+                None => 0,
+            };
+            vec![s("ok"), int(h as i64)]
+        }
+        c if c.starts_with(b"quota") && c != b"quotaglob" => quota_file_request(c, &f),
+        b"cksumreg" => {
+            initialize();
+            let (rc, new) = cksumvfs::register();
+            if new {
+                STATE.with(|st| st.borrow_mut().cksum_autoext = true);
+            }
+            ok_rc(rc)
+        }
+        b"cksumunreg" => {
+            if cksumvfs::unregister() {
+                STATE.with(|st| st.borrow_mut().cksum_autoext = false);
+            }
+            ok_rc(ErrorCode::OK)
+        }
+        b"superlock" => {
+            // superlock PATH VFS BUSYID: rc handle
+            let path = text(&f, 1);
+            let vfs = text(&f, 2);
+            let r =
+                superlock::superlock(&path, (!vfs.is_empty()).then_some(vfs.as_str()), num(&f, 3));
+            match r {
+                Ok(l) => {
+                    let h = STATE.with(|st| {
+                        let mut st = st.borrow_mut();
+                        if st.superlocks.is_empty() {
+                            st.superlocks.push(None);
+                        }
+                        st.superlocks.push(Some(l));
+                        st.superlocks.len() - 1
+                    });
+                    vec![s("ok"), int(0), int(h as i64)]
+                }
+                Err(rc) => vec![s("ok"), int(i64::from(rc.0)), int(0)],
+            }
+        }
+        b"superunlock" => {
+            let h = num(&f, 1) as usize;
+            let l = STATE.with(|st| st.borrow_mut().superlocks.get_mut(h).and_then(Option::take));
+            if let Some(l) = l {
+                l.unlock();
+            }
+            vec![s("ok")]
+        }
+        b"xferbind" => {
+            // sqlite3_transfer_bindings STMT1 STMT2
+            let (h1, h2) = (num(&f, 1) as usize, num(&f, 2) as usize);
+            let rc = if h1 == h2 {
+                ErrorCode::OK
+            } else {
+                match take_stmt(h2) {
+                    Some((_, mut to)) => {
+                        let r = with_stmt(h1, lent, |from, db| {
+                            Statement::transfer_bindings(db, from, &mut to)
+                        });
+                        put_stmt(h2, to);
+                        r.unwrap_or(ErrorCode::MISUSE)
+                    }
+                    None => ErrorCode::MISUSE,
+                }
+            };
+            vec![s("ok"), int(i64::from(rc.0))]
+        }
+        b"cf2" => {
+            // sqlite3_create_function_v2 DB NAME NARG ENC FUNC STEP FINAL
+            // DESTROYID: functions that do nothing, with a destructor.
+            let h = num(&f, 1) as usize;
+            let name = text(&f, 2);
+            let (n_arg, enc) = (num(&f, 3) as i32, num(&f, 4) as u32);
+            let (func, step, fin) = (num(&f, 5) != 0, num(&f, 6) != 0, num(&f, 7) != 0);
+            let guard = TclDestroy(num(&f, 8));
+            let rc = with_db(h, lent, |db| {
+                if (func && (step || fin)) || step != fin {
+                    // C's misuse: a scalar and an aggregate, or half an
+                    // aggregate (the destructor runs at once).
+                    drop(guard);
+                    return db
+                        .create_function(&name, -2, enc, FuncImpl::None, false)
+                        .err()
+                        .unwrap_or(ErrorCode::MISUSE);
+                }
+                let imp = if func {
+                    FuncImpl::Scalar(Arc::new(
+                        move |_: &mut sqlite3::vdbe::func::FuncContext<'_>, _: &mut [Mem]| {
+                            let _ = &guard;
+                        },
+                    ))
+                } else if step {
+                    FuncImpl::Aggregate(Arc::new(Cf2Agg(guard)))
+                } else {
+                    // Deleting: nothing keeps the destructor.
+                    let r = db.create_function(&name, n_arg, enc, FuncImpl::None, false);
+                    drop(guard);
+                    return r.err().unwrap_or(ErrorCode::OK);
+                };
+                db.create_function(&name, n_arg, enc, imp, false)
+                    .err()
+                    .unwrap_or(ErrorCode::OK)
+            });
+            ok_rc(rc.unwrap_or(ErrorCode::MISUSE))
+        }
+        b"coll2" => {
+            // sqlite3_create_collation_v2 DB NAME CMPID DELID: the invalid
+            // encoding first (which must be refused), then UTF-8.
+            let h = num(&f, 1) as usize;
+            let name = text(&f, 2);
+            let (cid, did) = (num(&f, 3), num(&f, 4));
+            let msg = with_db(h, lent, |db| {
+                if db.create_collation(&name, 16, Some(tcl_coll(cid, 1))) != Err(ErrorCode::MISUSE)
+                {
+                    return b"sqlite3_create_collate_v2() failed to detect an invalid encoding"
+                        .to_vec();
+                }
+                let guard = TclDestroy(did);
+                let cmp = tcl_coll(cid, 1);
+                let _ = db.create_collation(
+                    &name,
+                    1,
+                    Some(Box::new(move |a: &[u8], b: &[u8]| {
+                        let _ = &guard;
+                        cmp(a, b)
+                    })),
+                );
+                Vec::new()
+            });
+            vec![s("ok"), msg.unwrap_or_default()]
+        }
+        b"shmlock" => {
+            // vfs_shmlock DB DBNAME EXCL UNLOCK OFFSET N
+            use sqlite3::os::ShmLockOp as L;
+            let h = num(&f, 1) as usize;
+            let zdb = f.get(2).cloned().unwrap_or_default();
+            let op = match (num(&f, 3) != 0, num(&f, 4) != 0) {
+                (false, false) => L::LockShared,
+                (true, false) => L::LockExclusive,
+                (false, true) => L::UnlockShared,
+                (true, true) => L::UnlockExclusive,
+            };
+            let (off, n) = (num(&f, 5) as usize, num(&f, 6) as usize);
+            let r = with_db(h, lent, |db| {
+                db.with_db_file(Some(&zdb), |file| match file.shm_lock(off, n, op) {
+                    Ok(()) => ErrorCode::OK,
+                    Err(e) => e,
+                })
+            })
+            .flatten();
+            match r {
+                Some(rc) => vec![s("ok"), int(1), int(i64::from(rc.0))],
+                None => vec![s("ok"), int(0), int(0)],
+            }
+        }
+        b"readmark" => {
+            // vfs_set_readmark DB DBNAME SLOT SET VALUE
+            let h = num(&f, 1) as usize;
+            let zdb = f.get(2).cloned().unwrap_or_default();
+            let off = 4 * (12 * 2 + 1 + num(&f, 3)) as usize;
+            let set = (num(&f, 4) != 0).then(|| num(&f, 5) as i32 as u32);
+            let r = with_db(h, lent, |db| {
+                db.with_db_file(Some(&zdb), |file| match file.shm_map(0, 32 * 1024, 0) {
+                    Err(e) => vec![s("ok"), s("e"), int(i64::from(e.0))],
+                    Ok(m) => match m.region {
+                        None => vec![s("ok"), s("m")],
+                        Some(r) => {
+                            use std::sync::atomic::Ordering;
+                            if let Some(v) = set {
+                                r.store_u32(off, v, Ordering::SeqCst);
+                            }
+                            let v = r.load_u32(off, Ordering::SeqCst) as i32;
+                            vec![s("ok"), s("v"), int(i64::from(v))]
+                        }
+                    },
+                })
+            })
+            .flatten();
+            r.unwrap_or_else(|| vec![s("ok"), s("x")])
+        }
         b"collate" => {
             let h = num(&f, 1) as usize;
             let name = text(&f, 2);
@@ -1688,6 +2217,20 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             ok_rc(ErrorCode::OK)
         }
         b"lastneeded" => vec![s("ok"), NEEDED.with(|n| n.borrow().clone())],
+        b"boxgeom" | b"boxquery" => {
+            let (h, id) = (num(&f, 1) as usize, num(&f, 2));
+            let geom = f[0] == b"boxgeom";
+            ok_rc(
+                with_db(h, lent, |db| {
+                    if geom {
+                        rtreedoc::register_geom(db, h, id)
+                    } else {
+                        rtreedoc::register_query(db, h, id)
+                    }
+                })
+                .unwrap_or(ErrorCode::MISUSE),
+            )
+        }
         b"rtreegeom" => {
             let h = num(&f, 1) as usize;
             let which = f.get(2).cloned().unwrap_or_default();
@@ -1893,7 +2436,7 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                             s("call"),
                             s("::harness_log"),
                             int(i64::from(rc.0)),
-                            msg.to_vec(),
+                            os_log_message(msg),
                         ],
                         None,
                         None,
@@ -2523,7 +3066,7 @@ fn blob_request(cmd: &[u8], f: &Frame, lent: &mut Lent<'_>) -> Frame {
 
 /// `sqlite3_initialize` after `sqlite3_shutdown`: the built-in VFSes are
 /// registered again.
-fn initialize() {
+pub(crate) fn initialize() {
     let was_down = STATE.with(|st| std::mem::replace(&mut st.borrow_mut().shut_down, false));
     if was_down {
         sqlite3::os::os_reinit();
@@ -2546,7 +3089,12 @@ pub fn replay(log: &[u8], paths: Vec<(Vec<u8>, Vec<u8>)>) -> ReplayResult {
     // global configuration.)
     sqlite3::os::unix::set_temp_directory(None);
     sqlite3::open::config_uri(false);
+    sqlite3::open::config_covering_index_scan(true);
     sqlite3::vdbe::sort::config_pmasz(sqlite3::connection::SORTER_PMASZ);
+    let _ = multiplex::shutdown();
+    let _ = cksumvfs::unregister();
+    quota::reset();
+    crash::reset();
     sqlite3::os::os_reinit();
     let mut entries = parse_log(log);
     let truncated = entries.last().is_some_and(|e| e.0 == b'!');

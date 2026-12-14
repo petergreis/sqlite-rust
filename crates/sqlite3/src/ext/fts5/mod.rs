@@ -403,8 +403,24 @@ pub fn api_from_db(
 /// `fts5_insttoken()`.  The returned object is the connection's
 /// `fts5_api`.
 pub fn init(db: &mut crate::connection::Connection) -> Result<Arc<Fts5Global>, ErrorCode> {
+    init_with(db, false)
+}
+
+/// [`init`], with the debugging functions of [`register_debug_functions`]
+/// too if `debug` (a C build with `SQLITE_FTS5_DEBUG`), registered in C's
+/// order (which `PRAGMA function_list` shows).
+pub fn init_with(
+    db: &mut crate::connection::Connection,
+    debug: bool,
+) -> Result<Arc<Fts5Global>, ErrorCode> {
     let g = Arc::new(Fts5Global::new());
-    let mut rc = main::register(db, &g);
+    let mut rc = main::register_module(db, &g);
+    if rc == ErrorCode::OK && debug {
+        rc = debug::register_index_debug(db);
+    }
+    if rc == ErrorCode::OK && debug {
+        rc = debug::register_expr_debug(db, &g);
+    }
     if rc == ErrorCode::OK {
         rc = auxfunc::register(db, &g);
     }
@@ -414,6 +430,9 @@ pub fn init(db: &mut crate::connection::Connection) -> Result<Arc<Fts5Global>, E
         g.create_tokenizer("trigram", Arc::new(tokenize::TrigramModule));
         g.create_tokenizer("porter", Arc::new(tokenize::PorterModule));
         rc = vocab::register(db, &g);
+    }
+    if rc == ErrorCode::OK {
+        rc = main::register(db, &g);
     }
     if rc != ErrorCode::OK {
         return Err(rc);

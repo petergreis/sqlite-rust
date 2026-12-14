@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::error::{ErrorCode, Result};
 
+pub mod kv;
 pub mod memdb;
 pub mod memjournal;
 pub(crate) mod shm_region;
@@ -658,6 +659,13 @@ pub fn os_init() {
         for (i, v) in builtin_vfses().into_iter().enumerate() {
             register_locked(&mut list, v, i == 0);
         }
+        // sqlite3KvvfsInit (SQLITE_OS_KV_OPTIONAL)
+        #[cfg(all(unix, feature = "kvvfs"))]
+        register_locked(
+            &mut list,
+            Arc::new(kv::KvVfs::new(Arc::new(kv::FileStore))),
+            false,
+        );
         // sqlite3MemdbInit: the memdb VFS, over the default one.
         if let Some(orig) = list.first().cloned() {
             let m: Arc<dyn Vfs> = Arc::new(memdb::MemdbVfs::new(orig));

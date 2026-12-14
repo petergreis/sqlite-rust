@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use crate::connection::opt;
 use crate::util::logest::log_est;
 use crate::vdbe::opcodes::op;
 use crate::vdbe::program::P4;
@@ -998,13 +999,17 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
         }
         return rc;
     }
-    if p.b_has_exists {
+    if p.b_has_exists && p.db.opt_enabled(opt::EXISTS_TO_JOIN) {
         exists_to_join(p, s, &mut Vec::new(), &mut 0);
     }
-    if s.where_.as_deref().is_some_and(|w| w.op == tk::AND) {
+    if s.where_.as_deref().is_some_and(|w| w.op == tk::AND)
+        && p.db.opt_enabled(opt::PROPAGATE_CONST)
+    {
         propagate_constants(p, s);
     }
-    count_of_view_optimization(p, s);
+    if p.db.opt_enabled(opt::QUERY_FLATTENER | opt::COUNT_OF_VIEW) {
+        count_of_view_optimization(p, s);
+    }
     if code_from_subqueries(p, s) {
         p.explain_pop();
         return true;
@@ -1030,6 +1035,7 @@ fn select_code_body(p: &mut Parse, s: &mut Select, dest: &mut SelectDest, has_ne
         let el = s.e_list.as_deref_mut().expect("a result set");
         if copy_sort_order(el, order_by.as_deref())
             && expr_list_compare(Some(el), order_by.as_deref(), -1) == 0
+            && p.db.opt_enabled(opt::GROUP_BY_ORDER)
         {
             s.sel_flags &= !sf::DISTINCT;
             let mut gb = el.clone();
@@ -1258,7 +1264,7 @@ fn multi_select(p: &mut Parse, s: &mut Select, out: &mut SelectDest, has_next: b
             rc = p.n_err > 0;
         } else if s.order_by.is_some() {
             return multi_select_by_merge(p, s, out, has_next);
-        } else if s.op != tk::ALL && !union_with_limit_one(s) {
+        } else if s.op != tk::ALL && !union_with_limit_one(p.db, s) {
             let mut one = super::expr::expr_int32(1);
             one.n_height = 1;
             let mut l = super::expr::list_append(None, Some(one));
@@ -1322,7 +1328,7 @@ fn multi_select(p: &mut Parse, s: &mut Select, out: &mut SelectDest, has_next: b
 }
 
 /// `unionWithLimitOne`
-fn union_with_limit_one(s: &Select) -> bool {
+fn union_with_limit_one(db: &crate::connection::Connection, s: &Select) -> bool {
     if s.op != tk::UNION {
         return false;
     }
@@ -1333,6 +1339,7 @@ fn union_with_limit_one(s: &Select) -> bool {
         return false;
     }
     expr_is_integer(l.left.as_deref().expect("a limit")) == Some(1)
+        && db.opt_enabled(opt::UNION_LIMIT)
 }
 
 /// `multiSelectValues`: `None` if the VALUES has a window function (C's
@@ -1612,7 +1619,7 @@ fn multi_select_by_merge(
         key_dup = Some(Arc::new(k));
     }
     let mut n_select = 1;
-    if o == tk::ALL || o == tk::UNION {
+    if (o == tk::ALL || o == tk::UNION) && p.db.opt_enabled(opt::BALANCED_MERGE) {
         let mut cur: &Select = s;
         while let Some(pr) = cur.prior.as_deref() {
             if cur.op != o {
@@ -1643,7 +1650,7 @@ fn multi_select_by_merge(
     }
     compute_limit_registers(p, s, label_end);
     let (reg_limit_a, reg_limit_b);
-    if s.i_limit != 0 && (o == tk::ALL || union_with_limit_one(s)) {
+    if s.i_limit != 0 && (o == tk::ALL || union_with_limit_one(p.db, s)) {
         p.n_mem += 1;
         reg_limit_a = p.n_mem;
         p.n_mem += 1;
@@ -1810,7 +1817,7 @@ const OPFLAG_PERMUTE: u16 = 0x01;
 /// BY to `sqlite3WhereBegin`).
 fn min_max_query(p: &Parse, f: &Expr) -> (u16, Option<Box<ExprList>>) {
     let Some(l) = f.list() else { return (0, None) };
-    if l.a.len() != 1 || f.has(ep::WIN_FUNC) {
+    if l.a.len() != 1 || f.has(ep::WIN_FUNC) || !p.db.opt_enabled(opt::MIN_MAX_OPT) {
         return (0, None);
     }
     let name = f.token.as_deref().unwrap_or_default();
@@ -2362,7 +2369,10 @@ fn code_aggregate(
         if !p.idx_epr.is_empty() {
             super::agg::convert_indexed_expr_ref_to_column(p, ai);
         }
-        if order_by_grp && (group_by_sort || wi.as_ref().is_some_and(|w| w.sorted)) {
+        if order_by_grp
+            && p.db.opt_enabled(opt::GROUP_BY_ORDER)
+            && (group_by_sort || wi.as_ref().is_some_and(|w| w.sorted))
+        {
             *order_by = None;
             sort.has_order_by = false;
             p.vdbe().change_to_noop(sort.addr_sort_index);
@@ -2983,6 +2993,7 @@ fn simplify_join_at(p: &mut Parse, s: &mut Select, i: usize) {
                 i_cursor,
                 jointype & jt::LTORJ != 0,
             )
+            && p.db.opt_enabled(opt::SIMPLIFY_JOIN)
         {
             if jointype & jt::LEFT != 0 {
                 let it = &mut s.src.as_mut().expect("a FROM clause").a[i];
@@ -3265,6 +3276,7 @@ fn subquery_prep(p: &mut Parse, s: &mut Select, _dest: &SelectDest) -> bool {
             && sub.limit.is_none()
             && sub.sel_flags & (sf::ORDER_BY_REQD | sf::RECURSIVE) == 0
             && outer_flags & sf::ORDER_BY_REQD == 0
+            && p.db.opt_enabled(opt::OMIT_ORDER_BY)
         {
             sub.order_by = None;
         }
@@ -3437,6 +3449,9 @@ fn subst_select(p: &mut Parse, x: &mut Subst, s: &mut Select, do_prior: bool) {
 /// True if it did.
 #[allow(clippy::too_many_lines)]
 fn flatten_subquery(p: &mut Parse, s: &mut Select, i_from: usize, is_agg: bool) -> bool {
+    if !p.db.opt_enabled(opt::QUERY_FLATTENER) {
+        return false;
+    }
     let n_src = s.src.as_ref().map_or(0, |x| x.a.len());
     let n_select = p.n_select;
     let mut use_map = false;
@@ -3528,7 +3543,7 @@ fn flatten_subquery(p: &mut Parse, s: &mut Select, i_from: usize, is_agg: bool) 
                 return false;
             }
             if n_src > 1 {
-                if n_select > 500 {
+                if n_select > 500 || !p.db.opt_enabled(opt::FLTTN_UNION_ALL) {
                     return false;
                 }
                 use_map = true;
@@ -3676,7 +3691,12 @@ fn flatten_subquery(p: &mut Parse, s: &mut Select, i_from: usize, is_agg: bool) 
 }
 
 /// `fromClauseTermCanBeCoroutine`
-fn from_clause_term_can_be_coroutine(src: &SrcList, i: usize, sel_flags: u32) -> bool {
+fn from_clause_term_can_be_coroutine(
+    db: &crate::connection::Connection,
+    src: &SrcList,
+    i: usize,
+    sel_flags: u32,
+) -> bool {
     let it = &src.a[i];
     if it.fg.is_cte {
         if let Some(c) = &it.cte_use {
@@ -3687,6 +3707,9 @@ fn from_clause_term_can_be_coroutine(src: &SrcList, i: usize, sel_flags: u32) ->
         }
     }
     if src.a[0].fg.jointype & jt::LTORJ != 0 {
+        return false;
+    }
+    if !db.opt_enabled(opt::COROUTINES) {
         return false;
     }
     if is_self_join_view(src, i, i + 1, src.a.len()).is_some() {
@@ -3861,15 +3884,17 @@ fn code_from_subqueries(p: &mut Parse, s: &mut Select) -> bool {
                     let c = c.lock();
                     c.e_m10d != m10d::YES && c.n_use < 2
                 });
-            if ok && s.where_.is_some() {
+            if ok && s.where_.is_some() && p.db.opt_enabled(opt::PUSH_DOWN) {
                 push_down_where_terms(p, s, i);
             }
         }
-        disable_unused_subquery_result_columns(
-            &mut s.src.as_deref_mut().expect("a FROM clause").a[i],
-        );
+        if p.db.opt_enabled(opt::NULL_UNUSED_COLS) {
+            disable_unused_subquery_result_columns(
+                &mut s.src.as_deref_mut().expect("a FROM clause").a[i],
+            );
+        }
         let src = s.src.as_deref_mut().expect("a FROM clause");
-        let coroutine = from_clause_term_can_be_coroutine(src, i, sel_flags);
+        let coroutine = from_clause_term_can_be_coroutine(p.db, src, i, sel_flags);
         let name = super::select::src_item_name(&src.a[i]);
         let name = crate::util::bstr::bstr(&name).to_string();
         let cte = if src.a[i].fg.is_cte {

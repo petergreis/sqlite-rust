@@ -61,7 +61,11 @@ impl Circle {
 }
 
 /// `circle_geom`
-fn circle_geom(p: &mut RtreeQueryInfo, coord: &[f64]) -> Result<bool, ErrorCode> {
+fn circle_geom(
+    _db: &mut Connection,
+    p: &mut RtreeQueryInfo,
+    coord: &[f64],
+) -> Result<bool, ErrorCode> {
     let (xmin, xmax, ymin, ymax) = (coord[0], coord[1], coord[2], coord[3]);
     if p.user.is_none() {
         if coord.len() != 4 {
@@ -94,7 +98,7 @@ fn atof(z: &[u8]) -> f64 {
 }
 
 /// `circle_query_func`
-fn circle_query(p: &mut RtreeQueryInfo) -> Result<(), ErrorCode> {
+fn circle_query(_db: &mut Connection, p: &mut RtreeQueryInfo) -> Result<(), ErrorCode> {
     let (xmin, xmax, ymin, ymax) = (p.coords[0], p.coords[1], p.coords[2], p.coords[3]);
     if p.user.is_none() {
         if p.n_coord != 4 {
@@ -191,7 +195,7 @@ fn circle_query(p: &mut RtreeQueryInfo) -> Result<(), ErrorCode> {
 }
 
 /// `bfs_query_func`
-fn bfs_query(p: &mut RtreeQueryInfo) -> Result<(), ErrorCode> {
+fn bfs_query(_db: &mut Connection, p: &mut RtreeQueryInfo) -> Result<(), ErrorCode> {
     if p.params.len() != 4 {
         return Err(ErrorCode::ERROR);
     }
@@ -222,7 +226,7 @@ struct Cube {
 }
 
 /// `cube_geom`
-fn cube_geom(p: &mut RtreeQueryInfo, a: &[f64]) -> Result<bool, ErrorCode> {
+fn cube_geom(_db: &mut Connection, p: &mut RtreeQueryInfo, a: &[f64]) -> Result<bool, ErrorCode> {
     if p.user.is_none() {
         let q = &p.params;
         if q.len() != 6 || a.len() != 6 || q[3] <= 0.0 || q[4] <= 0.0 || q[5] <= 0.0 {

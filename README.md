@@ -9,7 +9,7 @@ against it, is under way.**  The SQL engine, the b-tree, the pager and WAL,
 the Unix VFS, the Windows VFS (tested on Windows by CI, `.github/workflows/windows.yml`), JSON, FTS3/FTS4, FTS5, R-Tree, Geopoly, `dbstat`,
 `sqlite_dbpage`, `bytecode()` and `carray()` are ported.  The files the
 port writes are byte-identical to C's, and it shares
-live databases with C SQLite processes.  About 760,000 test cases of
+live databases with C SQLite processes.  About 804,000 test cases of
 SQLite's own TCL suite (with its FTS3, R-Tree and FTS5 tests) run through a C
 build and this port of the same test server, and every reply is compared.  For 21,500 statements taken from SQLite's
 tests, the port generates the same bytecode as C.
@@ -39,7 +39,8 @@ crates/sqlite3/             the library (no unsafe)
   src/bitvec.rs             bitvec.c
   src/random.rs             random.c
   src/parse/                tokenize.c, complete.c, keywords, token codes
-  src/os/                   os.c (VFS traits), os_unix.c, memjournal.c
+  src/os/                   os.c (VFS traits), os_unix.c, os_win.c, os_kv.c,
+                            memjournal.c, memdb.c
   src/log.rs                sqlite3_log
   src/pcache.rs             pcache.c + pcache1.c
   src/pager.rs              pager.c
