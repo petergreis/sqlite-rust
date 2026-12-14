@@ -48,7 +48,7 @@ fn op_line(out: &Out, label: &str, uri: &str, flags: u32) {
         Ok(db) => {
             let f = db.db_filename(Some("main")).unwrap_or_default();
             let f = String::from_utf8_lossy(&f).into_owned();
-            let base = f.rsplit('/').next().unwrap_or("").to_string();
+            let base = f.rsplit(['/', '\\']).next().unwrap_or("").to_string();
             let p = db
                 .db_uri_parameter(Some("main"), "p")
                 .map_or("-".to_string(), |v| {

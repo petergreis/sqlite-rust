@@ -1577,7 +1577,6 @@ fn touch_register(p: &mut Parse, i_reg: i32) {
 /// PRAGMA foreign_key_check: report each row of `[z_db.]z_right` (or of
 /// every table of database `i_db`) whose foreign key has no parent row.
 fn foreign_key_check(p: &mut Parse, i_db: usize, z_right: Option<&[u8]>, z_db: Option<&[u8]>) {
-    use super::schema::Table;
     let reg_result = p.n_mem + 1;
     p.n_mem += 4;
     p.n_mem += 1;
@@ -1720,7 +1719,7 @@ fn integrity_check(
     mx_err: i32,
     obj_tab: Option<&super::schema::Table>,
 ) {
-    use super::schema::{coltype, Table};
+    use super::schema::coltype;
     use crate::vdbe::mem::aff;
     p.n_mem = 6;
     p.vdbe().add_op2(op::INTEGER, mx_err - 1, 1);

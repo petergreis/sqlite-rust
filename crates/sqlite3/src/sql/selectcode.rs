@@ -2979,7 +2979,6 @@ fn unset_join_expr(e: Option<&mut Expr>, i_table: i32, nullable: bool) {
 /// FROM term: a LEFT JOIN whose right table the WHERE clause needs to be
 /// non-NULL is an inner join.
 fn simplify_join_at(p: &mut Parse, s: &mut Select, i: usize) {
-    use super::ast::jt;
     let n = s.src.as_ref().map_or(0, |x| x.a.len());
     {
         let (jointype, i_cursor) = {

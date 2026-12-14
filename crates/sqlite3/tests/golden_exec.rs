@@ -40,10 +40,29 @@ fn hex(z: &[u8]) -> String {
 }
 
 /// `exec_golden.c`'s `hexText`: [`hex`] with the working directory's path
-/// written "@W".
+/// written "@W".  (On Windows, the separators of a path in the working
+/// directory are written as on Unix, where the golden file was made.)
 fn hex_text(z: &[u8], work: &[u8]) -> String {
     if work.is_empty() {
         return hex(z);
+    }
+    if cfg!(windows) && z.windows(work.len()).any(|w| w == work) {
+        let mut out = Vec::with_capacity(z.len());
+        let mut i = 0;
+        while i < z.len() {
+            if z[i..].starts_with(work) {
+                out.extend_from_slice(b"@W");
+                i += work.len();
+                while i < z.len() && !z[i].is_ascii_whitespace() && z[i] != b'\'' {
+                    out.push(if z[i] == b'\\' { b'/' } else { z[i] });
+                    i += 1;
+                }
+            } else {
+                out.push(z[i]);
+                i += 1;
+            }
+        }
+        return hex(&out);
     }
     let mut out = Vec::with_capacity(z.len());
     let mut i = 0;
@@ -188,6 +207,21 @@ fn results_match_c() {
             n_skip_stmt += 1;
             continue;
         }
+        // Windows cannot delete a file that another handle has open (C's
+        // winOpen does not share deletion either): a script that attaches
+        // one database twice, the first in PERSIST mode holding its journal
+        // open, fails there where Unix (the golden file) does not.
+        if cfg!(windows)
+            && got != want
+            && db.as_ref().is_some_and(|d| d.extended_errcode().0 == 2570)
+        {
+            *skipped
+                .entry("Windows: a journal open by another handle cannot be deleted".into())
+                .or_insert(0) += 1;
+            skipping = true;
+            n_skip_stmt += 1;
+            continue;
+        }
         n += 1;
         if got != want {
             n_bad += 1;
@@ -197,7 +231,13 @@ fn results_match_c() {
                 let _ = std::fs::write(format!("{d}/{n_bad}.port"), got.join("\n"));
             }
             if n_bad <= show {
-                eprintln!("--- {script}: {}", String::from_utf8_lossy(&sql).trim());
+                let d = db.as_ref().expect("a connection");
+                eprintln!(
+                    "--- {script}: {} (extended code {}, system error {})",
+                    String::from_utf8_lossy(&sql).trim(),
+                    d.extended_errcode().0,
+                    d.sys_errno
+                );
                 for (k, w) in want.iter().enumerate() {
                     let g = got.get(k).map_or("", String::as_str);
                     if g != w {

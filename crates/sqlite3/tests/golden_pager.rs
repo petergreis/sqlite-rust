@@ -34,8 +34,28 @@ fn fnv(a: &[u8]) -> u64 {
 fn file_state(label: &str, p: &Path) -> String {
     match std::fs::read(p) {
         Ok(a) => format!(" {label}={}:{:016x}", a.len(), fnv(&a)),
+        // Windows: another handle holds an exclusive lock on bytes of the
+        // file (the WAL index's locks are in the -shm file itself), and
+        // reads across them fail.  C's harness ran on Unix, where locks
+        // are advisory.
+        Err(e) if e.raw_os_error() == Some(33) => format!(" {label}=locked"),
         Err(_) => format!(" {label}=-"),
     }
+}
+
+/// The state line equals C's, but for files the port could not read
+/// because they were locked (Windows), whose contents are not compared.
+fn same_state(got: &str, want: &str) -> bool {
+    if got == want {
+        return true;
+    }
+    let (g, w): (Vec<&str>, Vec<&str>) = (got.split(' ').collect(), want.split(' ').collect());
+    g.len() == w.len()
+        && g.iter().zip(&w).all(|(a, b)| {
+            a == b
+                || a.strip_suffix("=locked")
+                    .is_some_and(|l| b.split_once('=').is_some_and(|(k, v)| k == l && v != "-"))
+        })
 }
 
 struct Files {
@@ -331,10 +351,10 @@ fn pager_matches_c() {
                 copy_file(&f.w, &f.cw);
                 let _ = std::fs::remove_file(&f.cs);
                 let got = crash_check(&f, sz, jm == journal_mode::WAL, no_psow);
-                m.check(got == want_state, || {
+                m.check(same_state(&got, want_state), || {
                     format!("line {}: {line}\n   rust: crash\t{got}", ln + 1)
                 });
-                if got != want_state {
+                if !same_state(&got, want_state) {
                     diverged = true;
                 }
                 continue;
@@ -361,7 +381,7 @@ fn pager_matches_c() {
             o => panic!("unknown op {o}"),
         }
         let st = state(&f, p.as_ref(), rc);
-        let ok = res == want_res && st == want_state;
+        let ok = res == want_res && same_state(&st, want_state);
         m.check(ok, || {
             format!("line {}: {line}\n   rust: {res}\t{st}", ln + 1)
         });

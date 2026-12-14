@@ -33,6 +33,24 @@ fn run(db: &mut Connection, out: &mut Vec<String>, sql: &str) {
     }
 }
 
+/// Equal, but for the last bits of a number: the math functions come from
+/// the platform's math library (C's do too), and those differ in the last
+/// place between glibc versions, macOS and Windows.
+fn same(got: &str, want: &str) -> bool {
+    if got == want {
+        return true;
+    }
+    let (g, w): (Vec<&str>, Vec<&str>) = (got.split('|').collect(), want.split('|').collect());
+    g.len() == w.len()
+        && g.iter().zip(&w).all(|(a, b)| {
+            a == b
+                || match (a.parse::<f64>(), b.parse::<f64>()) {
+                    (Ok(x), Ok(y)) => (x - y).abs() <= 8.0 * f64::EPSILON * x.abs().max(y.abs()),
+                    _ => false,
+                }
+        })
+}
+
 #[test]
 fn math_and_percentile_functions() {
     let mut out = vec!["## math.sql".to_string()];
@@ -45,7 +63,7 @@ fn math_and_percentile_functions() {
     }
     let want: Vec<&str> = include_str!("data/api_math.expected").lines().collect();
     for (i, (g, w)) in out.iter().zip(want.iter()).enumerate() {
-        assert_eq!(g, w, "line {}", i + 1);
+        assert!(same(g, w), "line {}\n   got: {g}\n  want: {w}", i + 1);
     }
     assert_eq!(out.len(), want.len());
 }

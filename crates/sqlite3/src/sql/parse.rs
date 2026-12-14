@@ -260,7 +260,7 @@ pub struct Parse<'a> {
 
 /// The part of the parse context a nested parse starts afresh and gives
 /// back (C's `PARSE_TAIL`, from `sLastToken` on).
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ParseTail {
     sql: std::rc::Rc<[u8]>,
     s_last_token: Token,

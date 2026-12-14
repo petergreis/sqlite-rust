@@ -47,7 +47,6 @@ fn locate(p: &mut Parse, item: &SrcItem) -> Option<(usize, Table)> {
 
 /// `isAlterableTable`: system tables may not be altered.  True on error.
 fn is_alterable_table(p: &mut Parse, tab: &Table) -> bool {
-    use super::schema::tf;
     if strnicmp(Some(&tab.name), Some(b"sqlite_"), 7) == 0
         || tab.tab_flags & tf::EPONYMOUS != 0
         || (tab.tab_flags & tf::SHADOW != 0 && super::vtab::read_only_shadow_tables(p.db))
