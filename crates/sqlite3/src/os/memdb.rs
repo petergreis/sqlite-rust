@@ -43,6 +43,9 @@ pub struct MemStore {
     n_rd_lock: i32,
     /// `nWrLock`
     n_wr_lock: i32,
+    /// `nMmap`: pages given out by `fetch` (the store does not grow while
+    /// there are any).
+    n_mmap: i32,
     /// `zFName`: the name of a shared store.
     name: Option<Vec<u8>>,
 }
@@ -71,6 +74,7 @@ fn new_store(name: Option<Vec<u8>>) -> MemStore {
         flags: DESERIALIZE_RESIZEABLE | DESERIALIZE_FREEONCLOSE,
         n_rd_lock: 0,
         n_wr_lock: 0,
+        n_mmap: 0,
         name,
     }
 }
@@ -91,7 +95,7 @@ impl MemStore {
 
     /// `memdbEnlarge`: make room for `new_sz` bytes.
     fn enlarge(&mut self, new_sz: i64) -> Result<()> {
-        if self.flags & DESERIALIZE_RESIZEABLE == 0 || new_sz > self.sz_max {
+        if self.flags & DESERIALIZE_RESIZEABLE == 0 || self.n_mmap > 0 || new_sz > self.sz_max {
             return Err(ErrorCode::FULL);
         }
         self.sz_alloc = (new_sz * 2).min(self.sz_max);
@@ -247,6 +251,24 @@ impl VfsFile for MemFile {
                 | IoCap::SAFE_APPEND.0
                 | IoCap::SEQUENTIAL.0,
         )
+    }
+
+    /// `memdbFetch`: the page, from a store that cannot grow.
+    fn fetch(&mut self, offset: i64, amt: usize) -> Result<Option<Vec<u8>>> {
+        let mut p = lock(&self.store);
+        let end = offset + amt as i64;
+        if end > p.data.len() as i64 || p.flags & DESERIALIZE_RESIZEABLE != 0 {
+            return Ok(None);
+        }
+        p.n_mmap += 1;
+        Ok(Some(p.data[offset as usize..end as usize].to_vec()))
+    }
+
+    /// `memdbUnfetch` (which counts down also when asked to drop the
+    /// mapping, as C does).
+    fn unfetch(&mut self, _offset: i64, _page: bool) -> Result<()> {
+        lock(&self.store).n_mmap -= 1;
+        Ok(())
     }
 
     fn memdb_store(&self) -> Option<StoreRef> {

@@ -265,8 +265,8 @@ meant for another thread.
 ## What differs from C
 
 * Some C features are not ported: loadable extensions
-  (`sqlite3_load_extension`), the shared cache, memory-mapped I/O,
-  application-supplied allocators and mutexes, and the lookaside
+  (`sqlite3_load_extension`), the shared cache, memory-mapped I/O on
+  Windows (on Unix it is there, as `PRAGMA mmap_size`), application-supplied allocators and mutexes, and the lookaside
   allocator.  For the lookaside allocator, `sqlite3_db_status` reports 0.
 * Upstream bugs found during the port are fixed here.  `upstream/` has a
   report for the SQLite developers.

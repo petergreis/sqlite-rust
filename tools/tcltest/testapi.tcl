@@ -1905,6 +1905,19 @@ proc sqlite3_intarray_bind {args} {
   ::srv::call intarraybind $h {*}$vals
   return {}
 }
+# sqlite3_mmap_warm DB ?DBNAME? (test1.c, ext/misc/mmapwarm.c)
+proc sqlite3_mmap_warm {args} {
+  if {[llength $args] != 1 && [llength $args] != 2} {
+    return -code error "wrong # args: should be \"sqlite3_mmap_warm DB ?DBNAME?\""
+  }
+  set h [::db::h [lindex $args 0]]
+  if {[llength $args] == 2} {
+    set r [::srv::call mmapwarm $h [::srv::u8 [lindex $args 1]]]
+  } else {
+    set r [::srv::call mmapwarm $h]
+  }
+  ::harness_errname [lindex $r 1]
+}
 # abuse_create_function DB (test_func.c), c_collation_test (test9.c).
 proc abuse_create_function {db} {
   if {[lindex [::srv::call abusecf [::db::h $db]] 1]} {

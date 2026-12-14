@@ -61,7 +61,8 @@ pub mod flags {
     pub const NEED_SYNC: u16 = 0x008;
     /// Do not write the content to disk.
     pub const DONT_WRITE: u16 = 0x010;
-    /// A memory-mapped page (unused: no mmap in this port).
+    /// A memory-mapped page (not in the cache: see
+    /// [`PageCache::mmap_acquire`](super::PageCache::mmap_acquire)).
     pub const MMAP: u16 = 0x020;
     /// Appended to the WAL file.
     pub const WAL_APPEND: u16 = 0x040;
@@ -168,6 +169,9 @@ pub struct PageCache<E> {
     /// The LRU list: head is most recently unpinned.
     lru_head: Option<u32>,
     lru_tail: Option<u32>,
+    /// `pMmapFreelist` (kept by the pager in C): slots of memory-mapped
+    /// pages given back, for reuse (LIFO).
+    mmap_free: Vec<u32>,
     // PGroup
     g_max_page: u32,
     g_min_page: u32,
@@ -208,6 +212,7 @@ impl<E: Default> PageCache<E> {
             n_page: 0,
             lru_head: None,
             lru_tail: None,
+            mmap_free: Vec::new(),
             g_max_page: 0,
             g_min_page: 0,
             g_mx_pinned: 10,
@@ -252,6 +257,7 @@ impl<E: Default> PageCache<E> {
         self.enforce_max_page();
         self.slots.clear();
         self.vacant.clear();
+        self.mmap_free.clear();
         self.bulk_free.clear();
         self.bulk_charge = None;
         self.hash.clear();
@@ -429,6 +435,37 @@ impl<E: Default> PageCache<E> {
                 self.manage_dirty_list(i, DIRTYLIST_FRONT);
             }
         }
+    }
+
+    /// `pagerAcquireMapPage`: a page object for page `pgno` of a memory
+    /// mapping, outside the cache (not in its hash table, LRU or dirty
+    /// list, nor in its reference count), with one reference and the
+    /// content `data`.  Its extra data starts as new (C zeroes its first 8
+    /// bytes, which the b-tree reads first).
+    pub fn mmap_acquire(&mut self, pgno: Pgno, data: &[u8]) -> PageId {
+        let i = match self.mmap_free.pop() {
+            Some(i) => i,
+            None => self.new_slot(false, None),
+        };
+        let p = &mut self.slots[i as usize].page;
+        p.data.clear();
+        p.data.extend_from_slice(data);
+        p.data.resize(self.sz_page.max(data.len()), 0);
+        p.extra = E::default();
+        p.pager_init = true;
+        p.pgno = pgno;
+        p.flags = flags::MMAP;
+        p.n_ref = 1;
+        PageId(i)
+    }
+
+    /// `pagerReleaseMapPage`: give back a page of
+    /// [`mmap_acquire`](Self::mmap_acquire).
+    pub fn mmap_release(&mut self, id: PageId) {
+        let p = &mut self.slots[id.0 as usize].page;
+        debug_assert!(p.flags == flags::MMAP && p.n_ref == 1);
+        p.n_ref = 0;
+        self.mmap_free.push(id.0);
     }
 
     /// `sqlite3PcacheRef`: add a reference to a referenced page.

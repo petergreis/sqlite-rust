@@ -13,8 +13,14 @@
 //!
 //! The dot-file, `flock()`, AFP, NFS and proxy locking styles that C
 //! offers on some platforms or with `SQLITE_ENABLE_LOCKING_STYLE` are not
-//! ported, and neither is memory-mapped I/O on the database file
-//! (`mmap_size`; reads and writes always use `pread`/`pwrite`).
+//! ported.
+//!
+//! Memory-mapped I/O (`mmap_size`) is as in C: a read-only `MAP_SHARED`
+//! mapping of the start of the database file, made when the pager first
+//! fetches a page (`unixFetch`) and grown with the file, serves reads and
+//! fetched pages; writes always use `pwrite`.  A fetched page is copied out
+//! of the mapping (the pager never writes it, and no one else changes it
+//! while it is referenced), so the mapping is never borrowed.
 //!
 //! # POSIX locks and the inode table
 //!
@@ -903,6 +909,10 @@ fn shm_regions_per_map() -> usize {
 // unixFile
 // ---------------------------------------------------------------------------
 
+/// `SQLITE_MAX_MMAP_SIZE` (Linux and macOS, 64-bit): the most of a file
+/// that is memory-mapped (`sqlite3GlobalConfig.mxMmap`).
+const MAX_MMAP_SIZE: i64 = 0x7fff_0000;
+
 /// An open file of the Unix VFS (`unixFile`).
 #[derive(Debug)]
 pub struct UnixFile {
@@ -922,7 +932,15 @@ pub struct UnixFile {
     /// `pPreallocatedUnused->flags`: set for main database files, whose
     /// descriptor may be parked on close.
     reuse_flags: Option<OpenFlags>,
+    /// `mmapSizeMax`: the limit set with `SQLITE_FCNTL_MMAP_SIZE`.
     mmap_size_max: i64,
+    /// `mmapSize`: the usable size of `map`.
+    mmap_size: i64,
+    /// `pMapRegion` (its length is `mmapSizeActual`): a read-only
+    /// `MAP_SHARED` mapping of the start of the file.
+    map: Option<SharedMapping>,
+    /// `nFetchOut`: references on the mapping given out by `fetch`.
+    n_fetch_out: i32,
     shm: Option<ShmConn>,
     /// `lockingContext` of `dotlockIoMethods`: the lock directory.
     dotlock: Option<Vec<u8>>,
@@ -971,6 +989,9 @@ impl UnixFile {
             device_characteristics: IoCap(0),
             reuse_flags,
             mmap_size_max: 0,
+            mmap_size: 0,
+            map: None,
+            n_fetch_out: 0,
             shm: None,
             dotlock: None,
             shm_ok: true,
@@ -1283,6 +1304,86 @@ impl UnixFile {
                 }
             }
         }
+        if self.mmap_size_max > 0 && n_byte > self.mmap_size {
+            if self.sz_chunk <= 0 {
+                if let Err(e) = self.fd().and_then(|f| f.set_len(n_byte.max(0) as u64)) {
+                    self.last_errno = os_errno(&e);
+                    return Err(log_error(
+                        ErrorCode::IOERR_TRUNCATE,
+                        "ftruncate",
+                        self.path_bytes(),
+                        self.last_errno,
+                    ));
+                }
+            }
+            return self.map_file(n_byte);
+        }
+        Ok(())
+    }
+
+    /// `unixUnmapfile`
+    fn unmap_file(&mut self) {
+        debug_assert_eq!(self.n_fetch_out, 0);
+        self.map = None;
+        self.mmap_size = 0;
+    }
+
+    /// `unixRemapfile`: map the first `n_new` bytes afresh (C may extend
+    /// the old mapping in place, which comes to the same).  On failure the
+    /// error is logged and memory-mapped I/O is turned off for the file.
+    fn remap_file(&mut self, n_new: i64) {
+        debug_assert!(self.n_fetch_out == 0 && n_new > self.mmap_size && n_new > 0);
+        let pgsz = sqlite3_os_sys::page_size() as i64;
+        // (The name C logs: "mremap" if it tried to grow the old mapping.)
+        let func = if self.map.is_some() && (self.mmap_size & !(pgsz - 1)) > 0 {
+            "mremap"
+        } else {
+            "mmap"
+        };
+        self.map = None;
+        let r = self
+            .fd()
+            .and_then(|f| SharedMapping::map(f, 0, n_new as usize, false));
+        match r {
+            Ok(m) => {
+                self.map = Some(m);
+                self.mmap_size = n_new;
+            }
+            Err(e) => {
+                self.mmap_size = 0;
+                let _ = log_error(ErrorCode::OK, func, self.path_bytes(), os_errno(&e));
+                self.mmap_size_max = 0;
+            }
+        }
+    }
+
+    /// `unixMapfile`: map the first `n_map` bytes (the whole file if
+    /// negative), up to the limit; nothing while references are out.
+    fn map_file(&mut self, n_map: i64) -> Result<()> {
+        if self.n_fetch_out > 0 {
+            return Ok(());
+        }
+        let mut n = n_map;
+        if n < 0 {
+            n = match self.fd().and_then(File::metadata) {
+                Ok(md) => md.len() as i64,
+                Err(_) => return Err(ErrorCode::IOERR_FSTAT),
+            };
+        }
+        if n > self.mmap_size_max {
+            n = self.mmap_size_max;
+        }
+        if n != self.mmap_size {
+            if n > self.mmap_size {
+                self.remap_file(n);
+            } else if n == 0 {
+                self.unmap_file();
+            } else {
+                // (C would remap to the smaller size; a shorter view of the
+                // same mapping is the same.)
+                self.mmap_size = n;
+            }
+        }
         Ok(())
     }
 
@@ -1363,7 +1464,13 @@ impl UnixFile {
             n = ((n + c - 1) / c) * c;
         }
         match self.fd().and_then(|f| f.set_len(n.max(0) as u64)) {
-            Ok(()) => Ok(()),
+            Ok(()) => {
+                // Data past the new end is read with read() from now on.
+                if n < self.mmap_size {
+                    self.mmap_size = n;
+                }
+                Ok(())
+            }
             Err(e) => {
                 self.last_errno = os_errno(&e);
                 Err(log_error(
@@ -1423,6 +1530,20 @@ impl VfsFile for UnixFile {
     /// `unixRead`
     fn read(&mut self, buf: &mut [u8], offset: i64) -> Result<()> {
         debug_assert!(offset >= 0 && !buf.is_empty());
+        // As much as the memory mapping covers is copied from it.
+        let mut buf = buf;
+        let mut offset = offset;
+        if offset < self.mmap_size {
+            if let Some(m) = &self.map {
+                let n = ((self.mmap_size - offset) as usize).min(buf.len());
+                m.read_bytes(offset as usize, &mut buf[..n]);
+                if n == buf.len() {
+                    return Ok(());
+                }
+                buf = &mut buf[n..];
+                offset += n as i64;
+            }
+        }
         match self.read_some(buf, offset) {
             Ok(n) if n == buf.len() => Ok(()),
             Ok(n) => {
@@ -1706,12 +1827,14 @@ impl VfsFile for UnixFile {
                 Ok(())
             }
             FileControl::MmapSize(n) => {
-                // Memory-mapped I/O is not ported: remember the limit so
-                // queries see it, but always use read()/write().
-                let new = *n;
+                let new = (*n).min(MAX_MMAP_SIZE);
                 *n = self.mmap_size_max;
-                if new >= 0 {
+                if new >= 0 && new != self.mmap_size_max && self.n_fetch_out == 0 {
                     self.mmap_size_max = new;
+                    if self.mmap_size > 0 {
+                        self.unmap_file();
+                        return self.map_file(-1);
+                    }
                 }
                 Ok(())
             }
@@ -1851,6 +1974,41 @@ impl VfsFile for UnixFile {
         self.shm_disconnect(delete);
         Ok(())
     }
+
+    /// `unixFetch`: the page from the mapping (made first if there is
+    /// none), if the mapping covers it and 256 bytes more.
+    fn fetch(&mut self, offset: i64, amt: usize) -> Result<Option<Vec<u8>>> {
+        // (C keeps 256 bytes of mapped memory after a page: a corrupt
+        // database may make it read a little past the page.)
+        const EOF_BUFFER: i64 = 256;
+        if self.mmap_size_max <= 0 {
+            return Ok(None);
+        }
+        if self.map.is_none() {
+            self.map_file(-1)?;
+        }
+        if self.mmap_size >= offset + amt as i64 + EOF_BUFFER {
+            if let Some(m) = &self.map {
+                let mut v = vec![0u8; amt];
+                m.read_bytes(offset as usize, &mut v);
+                self.n_fetch_out += 1;
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `unixUnfetch`
+    fn unfetch(&mut self, _offset: i64, page: bool) -> Result<()> {
+        if page {
+            self.n_fetch_out -= 1;
+        } else {
+            debug_assert_eq!(self.n_fetch_out, 0);
+            self.unmap_file();
+        }
+        debug_assert!(self.n_fetch_out >= 0);
+        Ok(())
+    }
 }
 
 impl UnixFile {
@@ -1952,6 +2110,9 @@ fn map_regions(
 impl Drop for UnixFile {
     /// `unixClose` / `nolockClose`
     fn drop(&mut self) {
+        // (closeUnixFile)
+        self.n_fetch_out = 0;
+        self.unmap_file();
         if self.shm.is_some() {
             self.shm_disconnect(false);
         }

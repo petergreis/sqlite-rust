@@ -8,7 +8,7 @@
 //! Windows) and hand out a `SharedMemory` for access.
 
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
 
 /// A live, page-aligned shared mapping of `len` bytes.  Does not own the
 /// mapping: the platform type that contains it unmaps it.
@@ -71,7 +71,8 @@ impl SharedMemory {
     }
 
     /// A reference to the atomic `T` at `byte_offset`.  Only called with
-    /// atomic integer types, after [`Self::check`].
+    /// atomic integer types, after [`Self::check`] (or, for `AtomicU64`,
+    /// [`Self::check8`] with the address 8-byte aligned).
     fn atomic<T>(&self, byte_offset: usize) -> &T {
         // SAFETY: `check` was called by every caller, so `byte_offset` is
         // within the mapping and the result stays inside the same
@@ -79,7 +80,8 @@ impl SharedMemory {
         let p = unsafe { self.ptr.as_ptr().add(byte_offset) };
         // SAFETY: `p` is in bounds of the live mapping and aligned for T (the
         // base is at least 4-byte aligned and `check` required the offset to be a
-        // multiple of size_of::<T>()).  T is an atomic integer type, which
+        // multiple of size_of::<T>(); `check8`'s callers checked the
+        // address itself).  T is an atomic integer type, which
         // has the layout of the integer and may alias memory that other
         // processes access atomically.  The reference lives no longer than
         // &self, and the owner unmaps only after dropping this value.
@@ -151,12 +153,33 @@ impl SharedMemory {
     /// # Panics
     /// If the range is out of bounds.
     pub fn read_bytes(&self, byte_offset: usize, out: &mut [u8]) {
-        for (i, b) in out.iter_mut().enumerate() {
-            self.check(byte_offset + i, 1, false);
-            *b = self
-                .atomic::<AtomicU8>(byte_offset + i)
-                .load(Ordering::Relaxed);
+        let mut i = 0;
+        let base = self.ptr.as_ptr() as usize;
+        while i < out.len() {
+            let off = byte_offset + i;
+            // (Whole aligned words at once: a page of a memory-mapped
+            // database is copied this way.)
+            if (base + off) % 8 == 0 && out.len() - i >= 8 {
+                self.check8(off);
+                let w = self.atomic::<AtomicU64>(off).load(Ordering::Relaxed);
+                out[i..i + 8].copy_from_slice(&w.to_ne_bytes());
+                i += 8;
+            } else {
+                self.check(off, 1, false);
+                out[i] = self.atomic::<AtomicU8>(off).load(Ordering::Relaxed);
+                i += 1;
+            }
         }
+    }
+
+    /// [`Self::check`] for an 8-byte load whose address (not just offset)
+    /// is 8-byte aligned.
+    fn check8(&self, byte_offset: usize) {
+        assert!(
+            byte_offset.checked_add(8).is_some_and(|e| e <= self.len),
+            "shared-memory access of 8 bytes at {byte_offset} is out of bounds (len {})",
+            self.len
+        );
     }
 
     /// Copy bytes into the mapping, one relaxed atomic byte store each.

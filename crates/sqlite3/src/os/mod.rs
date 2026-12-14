@@ -568,6 +568,23 @@ pub trait VfsFile: Send {
         Ok(())
     }
 
+    /// `xFetch`: the `amt` bytes at `offset` from a memory mapping of the
+    /// file, or `None` if there is no mapping covering them (the caller
+    /// then reads the page).  A `Some` is a reference on the mapping, to be
+    /// given back with [`unfetch`](Self::unfetch); while any is out the
+    /// mapping is not changed.  (C returns a pointer into the mapping; the
+    /// page is read-only and no one writes it while it is referenced, so a
+    /// copy is the same.)
+    fn fetch(&mut self, _offset: i64, _amt: usize) -> Result<Option<Vec<u8>>> {
+        Ok(None)
+    }
+    /// `xUnfetch`: give back a reference from [`fetch`](Self::fetch) (`page`
+    /// true), or (`page` false, with none out) drop the mapping, which may
+    /// no longer match the file.
+    fn unfetch(&mut self, _offset: i64, _page: bool) -> Result<()> {
+        Ok(())
+    }
+
     /// Is this an in-memory journal ([`memjournal::MemJournal`] that has
     /// not spilled to disk)?  (`sqlite3JournalIsInMemory`.)
     fn is_in_memory_journal(&self) -> bool {

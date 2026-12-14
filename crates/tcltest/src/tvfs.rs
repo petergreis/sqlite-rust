@@ -715,6 +715,16 @@ impl VfsFile for TvfsFile {
         self.real.io_version().min(self.iversion)
     }
 
+    /// `tvfsFetch`
+    fn fetch(&mut self, offset: i64, amt: usize) -> Result<Option<Vec<u8>>> {
+        self.real.fetch(offset, amt)
+    }
+
+    /// `tvfsUnfetch`
+    fn unfetch(&mut self, offset: i64, page: bool) -> Result<()> {
+        self.real.unfetch(offset, page)
+    }
+
     fn has_shm(&self) -> bool {
         self.shm_ok && (!self.fullshm || self.real.has_shm())
     }

@@ -100,7 +100,7 @@ converted TCL test cases.
 | C source | Lines | Rust | Status | Notes |
 |---|---:|---|---|---|
 | `os.c`, `os.h`, VFS parts of `sqlite.h` | 447 + 213 | `os/mod.rs`, `os/shm_region.rs` | ✅ | `Vfs` and `VfsFile` traits, typed open/sync/lock/IOCAP flags, typed file controls, the VFS registry (`sqlite3_vfs_find/register/unregister`, same ordering rules), `sqlite3OsOpen`'s flag mask, `sqlite3OsRandomness` with the PRNG-seed override, URI parameters (`sqlite3_uri_parameter/boolean/int64`, `getSafetyLevel`). |
-| `os_unix.c` | 8589 | `os/unix.rs` | ✅ | The `unix`, `unix-none` and `unix-excl` VFSes: the POSIX lock state machine with per-inode sharing between connections, deferred closing and reuse of descriptors, `-shm` WAL index (dead-man switch, region mapping, slot locks, heap memory for `unix-excl`), `open` with C's read-only fallback and journal permissions/ownership, `O_TMPFILE` temp files on Linux, delete with directory sync, `access`, `full_pathname` with symlink resolution, temp names, randomness, sleep, time.  Not ported: the dot-file/flock/AFP/NFS/proxy locking styles and memory-mapped I/O (see "Deliberate differences"). |
+| `os_unix.c` | 8589 | `os/unix.rs` | ✅ | The `unix`, `unix-none` and `unix-excl` VFSes: the POSIX lock state machine with per-inode sharing between connections, deferred closing and reuse of descriptors, `-shm` WAL index (dead-man switch, region mapping, slot locks, heap memory for `unix-excl`), `open` with C's read-only fallback and journal permissions/ownership, `O_TMPFILE` temp files on Linux, delete with directory sync, `access`, `full_pathname` with symlink resolution, temp names, randomness, sleep, time, and memory-mapped I/O (`unixFetch`/`unixUnfetch`: a read-only `MAP_SHARED` mapping of the database file, up to `mmap_size`, made at the first fetch, grown with the file and kept while pages are out; reads come from it).  Not ported: the dot-file/flock/AFP/NFS/proxy locking styles (see "Deliberate differences"). |
 | `memjournal.c` | 440 | `os/memjournal.rs` | ✅ | In-memory journal with spill-to-file, as an enum that switches from memory to a real file. |
 | (`sqlite3_log`) | | `log.rs` | ✅ | The log hook, needed by the VFS's warnings. |
 | `os_win.c` | 5370 | `os/win.rs`, `os-sys/src/win.rs` | ✅ | The `win32`, `win32-longpath`, `win32-none` and `win32-longpath-none` VFSes: the `LockFileEx` lock state machine (with the three tries at the PENDING byte), the anti-virus retry loop (`winRetryIoerr`, `SQLITE_FCNTL_WIN32_AV_RETRY`), `CreateFileW` with the share modes, `exclusive=` URI and read-only fallback, delete-on-close temp files and `winGetTempname`, `winDelete`/`winAccess` with retries, `winFullPathname` with `sqlite3_data_directory`, the `-shm` WAL index (one node per file per process, the DMS protocol with the zero-the-header fallback when the file is still mapped, `CreateFileMappingW` views at allocation-granularity boundaries, per-connection lock handles, and the shared-handle locking for UNC paths and network drives), randomness, sleep, time, `localtime` (`_localtime64_s`).  The logic is written against a `WinApi` trait (one method per Win32 call) and unit-tested on every platform against a simulated Win32 file system; the real calls are in `os-sys` and are tested on Windows by CI (`.github/workflows/windows.yml`: the VFS unit tests and `tests/os_win.rs`, with real files, locks, temp files, WAL and local time).  Not ported: memory-mapped I/O, `WIN32_GET/SET_HANDLE`, the ANSI/Win9x/WinCE/WinRT/Cygwin paths. |
@@ -1953,6 +1953,7 @@ Running them found these differences in the port, now fixed:
     their destructors), `sqlite3_transfer_bindings`, `file_control_test`,
     `file_control_external_reader`, `vfs_shmlock`, `vfs_set_readmark`,
     `sqlite3_delete_database`, `sqlite_abort` (in a child testfixture),
+    `sqlite3_mmap_warm` (`ext/misc/mmapwarm.c`),
     `test_translate` and `binarize` (`test5.c`), `strftime` (with TCL's
     clock: it is only the test's expected value), `btree_ismemdb`,
     `dbconfig_maindbname_icecube`, `file_control_lasterrno_test`,
@@ -1994,7 +1995,7 @@ Running them found these differences in the port, now fixed:
     (`sqlite3_memdebug_dump`, `memleak_check`, `sqlite3_malloc`,
     `c_realloc_test`: the port does not allocate as C does),
     `c_misuse_test` (calls on a closed connection: no such thing in the
-    port; it and `c_realloc_test` do nothing, so that `misc7` goes on), `mmap_warm` (no memory-mapped I/O),
+    port; it and `c_realloc_test` do nothing, so that `misc7` goes on),
     `pcache_stats` (`pcache1`'s own counters), `btree_open` (the b-tree
     without a connection), the `*array_addr` commands of `tabfunc01`
     (`carray()` of a raw memory address), `load_testfixture_extensions`
@@ -2052,7 +2053,7 @@ Besides the cut logs of the suite, the whole log of each of the 116 files
 that inject I/O errors was replayed: 111 match to their end.  The others
 stop where the shared cache (`pagerfault-36`, left out on purpose), the
 order of a live backup's writes (`backup_ioerr`, see "Deliberate
-differences") or memory-mapped I/O (`mmap1`, `mmapfault`) comes in, and
+differences") comes in, and
 `corruptC` stops where C's own results are not fixed: on some corrupt
 files C's answer depends on what memory it is given held before.  In
 the latest recording it parts from the port at frame 698,551, where
@@ -2062,7 +2063,7 @@ gives 57 when fresh allocations are zeroes and 55 when they are filled
 with other bytes; valgrind and ASan report nothing.  (An earlier
 recording parted at frame 1,161,747, another such place.)  This is not
 a difference of the port, and the capped log replays to its end.
-All logs of the suite but six replay to their end:
+All logs of the suite but three replay to their end:
 
 * `dbstatus` and `lookaside`: the port has no lookaside allocator and does
   not measure memory per connection, so `sqlite3_db_status` gives zero
@@ -2070,10 +2071,9 @@ All logs of the suite but six replay to their end:
 * `walvfs`: a VFS script runs SQL on the connection whose call it is in,
   and the port's connection is borrowed for the whole call (a `&mut`), so
   it cannot be entered again from inside it.
-* `mmap1`, `mmap3` and `mmapfault`: memory-mapped I/O is not ported, so
-  `PRAGMA mmap_size` changes the limit even while a statement holds mapped
-  pages (which C refuses), the cache statistics differ, and a small cache
-  spills at another write.
+
+(`mmap1`, `mmap3` and `mmapfault` did not either until memory-mapped I/O
+was ported.)
 
 They are listed in `known_differences.txt`.  The C library is the
 reference, not the tests' expected results: where the harness differs
@@ -2306,9 +2306,11 @@ the reason, at the top of the generated file.
     NFS, proxy, named semaphores) are not ported.  On macOS, C's default
     `unix` VFS picks a style per file system; for local disks that is the
     POSIX style ported here, but NFS mounts would get C's NFS variant.
-  * No memory-mapped database I/O (`PRAGMA mmap_size` is remembered but
-    reads and writes always use `pread`/`pwrite`).  C's default is also
-    no mmap (`mmap_size=0`).
+  * Memory-mapped I/O (`PRAGMA mmap_size`, off by default as in C) maps
+    the database file read-only with `MAP_SHARED`, as C does; a page the
+    pager fetches is copied out of the mapping rather than borrowed (it is
+    read-only, and no one changes it while it is referenced), so the
+    mapping never outlives a borrow.  On Windows it is not ported yet.
   * `SQLITE_FCNTL_SIZE_HINT` extends files by writing a byte per block,
     the fallback C uses when built without `posix_fallocate`.
   * The `SimulateIOError` hooks of C's test builds are not ported; I/O
@@ -2322,7 +2324,9 @@ the reason, at the top of the generated file.
     page-cache buffer (`SQLITE_CONFIG_PAGECACHE`) are not supported: the
     built-in cache is always used, in its default one-group-per-cache
     mode.  Memory accounting follows C's allocation sizes.
-  * No memory-mapped page reads (`getPageMMap`), no atomic-write or
+  * Memory-mapped pages (`getPageMMap`) live outside the page cache, as
+    in C, in slots of the cache's arena kept on their own free list.  No
+    atomic-write or
     batch-atomic-write commit paths (both off in default builds), no WAL
     snapshots (`SQLITE_ENABLE_SNAPSHOT`) and no blocking WAL locks
     (`SQLITE_ENABLE_SETLK_TIMEOUT`).

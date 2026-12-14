@@ -829,6 +829,9 @@ static int handle(Frame *f){
       rc = sqlite3_file_control(db, zDb, op, (void*)&x);
       fr_str(&o,"ok"); fr_int(&o,rc); fr_int(&o,x);
     }
+  }else if(!strcmp(c,"mmapwarm")){    /* mmapwarm DB ?DBNAME?: sqlite3_mmap_warm */
+    extern int sqlite3_mmap_warm(sqlite3*, const char*);
+    reply_rc(sqlite3_mmap_warm(getdb(f,1), f->n>2 ? f->z[2] : 0)); return 1;
   }else if(!strcmp(c,"abusecf")){     /* abusecf DB: abuse_create_function (test_func.c) */
     /* (The calls with impossible sets of callbacks are left out: the
     ** port's functions cannot be given them.)  0 if all went as expected. */

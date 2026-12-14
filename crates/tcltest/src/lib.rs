@@ -1564,6 +1564,15 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             };
             vec![s("ok"), int(i64::from(rc.0)), out]
         }
+        b"mmapwarm" => {
+            // sqlite3_mmap_warm DB ?DBNAME? (ext/misc/mmapwarm.c)
+            let zdb = (f.len() > 2).then(|| text(&f, 2));
+            let rc = with_db(num(&f, 1) as usize, lent, |db| {
+                ext::mmapwarm::mmap_warm(db, zdb.as_deref())
+            })
+            .unwrap_or(ErrorCode::MISUSE);
+            ok_rc(rc)
+        }
         b"abusecf" => {
             // abuse_create_function (test_func.c), without the calls with
             // impossible sets of callbacks.

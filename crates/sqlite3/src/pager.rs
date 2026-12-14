@@ -20,8 +20,11 @@
 //!   (the b-tree's `MemPage`).
 //! * Results are `Result<_, ErrorCode>` instead of `int` codes.
 //! * The busy handler and the page re-initialiser are closures.
-//! * Not ported: memory-mapped I/O (`getPageMMap`), the atomic-write and
-//!   batch-atomic-write optimizations (off in default builds).
+//! * Memory-mapped I/O (`getPageMMap`): a page fetched from the VFS's
+//!   mapping lives outside the cache (with the [`flags::MMAP`](pg::MMAP)
+//!   flag), as C's do, and holds a copy of the mapped bytes.
+//! * Not ported: the atomic-write and batch-atomic-write optimizations
+//!   (off in default builds).
 //! * The `sqlite3_backup` objects reading the pager are [`BackupLink`]s:
 //!   a page written while a backup runs is queued for it
 //!   (`sqlite3BackupUpdate`), to be copied at its next step.
@@ -376,6 +379,10 @@ pub struct Pager<E: Default + Send + 'static = ()> {
     pcache: PageCache<E>,
     wal: Option<Wal>,
     sz_mmap: i64,
+    /// `bUseFetch`: pages may come from the VFS's memory mapping.
+    use_fetch: bool,
+    /// `nMmapOut`: memory-mapped pages referenced.
+    n_mmap_out: i32,
     closed: bool,
 }
 
@@ -773,6 +780,7 @@ impl<E: Default + Send + 'static> Pager<E> {
             } else {
                 self.e_state = if is_open(&self.jfd) { OPEN } else { READER };
             }
+            self.unmap_if_fetching();
             self.err_code = ErrorCode::OK;
         }
         self.journal_off = 0;
@@ -1329,10 +1337,12 @@ impl<E: Default + Send + 'static> Pager<E> {
             Ok(false) => Ok(()),
             Ok(true) => {
                 self.reset();
+                self.unmap_if_fetching();
                 Ok(())
             }
             Err(e) => {
                 self.reset();
+                self.unmap_if_fetching();
                 Err(e)
             }
         }
@@ -1449,12 +1459,73 @@ impl<E: Default + Send + 'static> Pager<E> {
         self.pcache.set_spill_size(mx_page)
     }
 
-    /// `pagerFixMaplimit`: memory-mapped I/O is not ported, but the limit
-    /// is passed on to the VFS as C does.
+    /// `pagerFixMaplimit`: use memory-mapped pages if the limit is above
+    /// 0 (and the file can map), and tell the VFS the limit.
     fn fix_maplimit(&mut self) {
         let sz = self.sz_mmap;
         if let Some(f) = self.fd.as_deref_mut().filter(|f| f.io_version() >= 3) {
+            self.use_fetch = sz > 0;
             crate::os::os_file_control_hint(f, &mut FileControl::MmapSize(sz));
+        }
+    }
+
+    /// `sqlite3OsUnfetch(fd, 0, 0)` if pages may be mapped: drop the
+    /// mapping, which may no longer match the file.
+    fn unmap_if_fetching(&mut self) {
+        if self.use_fetch {
+            if let Some(f) = self.fd.as_deref_mut() {
+                let _ = f.unfetch(0, false);
+            }
+        }
+    }
+
+    /// `getPageMMap`: a page from the memory mapping where that is allowed
+    /// (not page 1; with no write transaction, or for reading only; not in
+    /// the WAL), else as [`get_page_normal`](Self::get_page_normal).
+    fn get_page_mmap(&mut self, pgno: Pgno, flags: u32) -> Result<PageId> {
+        let mmap_ok = pgno > 1 && (self.e_state == READER || flags & GET_READONLY != 0);
+        if pgno <= 1 && pgno == 0 {
+            return Err(ErrorCode::CORRUPT);
+        }
+        let mut i_frame = 0;
+        if mmap_ok && self.use_wal() {
+            let fd = self.fd.as_deref_mut().expect("db open");
+            i_frame = self.wal.as_mut().expect("wal").find_frame(fd, pgno)?;
+        }
+        if mmap_ok && i_frame == 0 {
+            let ps = self.page_size as usize;
+            let offset = i64::from(pgno - 1) * self.page_size;
+            let fd = self.fd.as_deref_mut().expect("db open");
+            if let Some(data) = fd.fetch(offset, ps)? {
+                let mut pg = None;
+                if self.e_state > READER || self.temp_file {
+                    pg = self.lookup(pgno);
+                }
+                match pg {
+                    Some(id) => {
+                        let fd = self.fd.as_deref_mut().expect("db open");
+                        let _ = fd.unfetch(offset, true);
+                        return Ok(id);
+                    }
+                    None => {
+                        // pagerAcquireMapPage
+                        self.n_mmap_out += 1;
+                        return Ok(self.pcache.mmap_acquire(pgno, &data));
+                    }
+                }
+            }
+        }
+        self.get_page_normal(pgno, flags)
+    }
+
+    /// `pagerReleaseMapPage`
+    fn release_map_page(&mut self, id: PageId) {
+        let pgno = self.pcache.page(id).pgno();
+        self.n_mmap_out -= 1;
+        self.pcache.mmap_release(id);
+        let offset = i64::from(pgno - 1) * self.page_size;
+        if let Some(f) = self.fd.as_deref_mut() {
+            let _ = f.unfetch(offset, true);
         }
     }
 
@@ -2028,6 +2099,8 @@ impl<E: Default + Send + 'static> Pager<E> {
             pcache: PageCache::open(512, 8, true).map_err(|_| ErrorCode::NOMEM)?,
             wal: None,
             sz_mmap: 0,
+            use_fetch: false,
+            n_mmap_out: 0,
             closed: false,
         };
 
@@ -2245,6 +2318,9 @@ impl<E: Default + Send + 'static> Pager<E> {
                 }
                 if self.db_file_vers != vers {
                     self.reset();
+                    // The file may have been truncated and extended again
+                    // since: the mapping may not match it.
+                    self.unmap_if_fetching();
                 }
             }
             self.open_wal_if_present()?;
@@ -2270,6 +2346,9 @@ impl<E: Default + Send + 'static> Pager<E> {
     pub fn get(&mut self, pgno: Pgno, flags: u32) -> Result<PageId> {
         if !self.err_code.is_ok() {
             return Err(self.err_code);
+        }
+        if self.use_fetch {
+            return self.get_page_mmap(pgno, flags);
         }
         self.get_page_normal(pgno, flags)
     }
@@ -2360,7 +2439,11 @@ impl<E: Default + Send + 'static> Pager<E> {
 
     /// `sqlite3PagerUnref`: drop a reference.
     pub fn unref(&mut self, id: PageId) {
-        self.pcache.release(id);
+        if self.pcache.page(id).flags() & pg::MMAP != 0 {
+            self.release_map_page(id);
+        } else {
+            self.pcache.release(id);
+        }
     }
 
     /// `sqlite3PagerUnrefPageOne`: drop the reference to page 1, ending the

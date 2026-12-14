@@ -13,6 +13,7 @@ mod explain;
 mod fileio;
 mod fuzzer;
 mod ieee754;
+pub(crate) mod mmapwarm;
 mod nextchar;
 pub(crate) mod normalize;
 mod prefixes;

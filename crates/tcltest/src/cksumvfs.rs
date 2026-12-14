@@ -166,6 +166,22 @@ impl VfsFile for CksmFile {
         3
     }
 
+    /// `cksmFetch`: no mapped pages while checksums are computed.
+    fn fetch(&mut self, offset: i64, amt: usize) -> Result<Option<Vec<u8>>> {
+        if self.compute || self.orig.io_version() <= 2 {
+            return Ok(None);
+        }
+        self.orig.fetch(offset, amt)
+    }
+
+    /// `cksmUnfetch`
+    fn unfetch(&mut self, offset: i64, page: bool) -> Result<()> {
+        if self.compute || self.orig.io_version() <= 2 {
+            return Ok(());
+        }
+        self.orig.unfetch(offset, page)
+    }
+
     fn has_shm(&self) -> bool {
         self.orig.has_shm()
     }
