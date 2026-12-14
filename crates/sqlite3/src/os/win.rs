@@ -26,9 +26,9 @@
 //!
 //! # Differences from C
 //!
-//! * Memory-mapped I/O on the database file (`mmap_size`) is not ported,
-//!   as on Unix: the limit is remembered but reads and writes always use
-//!   `ReadFile`/`WriteFile`.
+//! * Memory-mapped I/O (`mmap_size`) is as in C, a read-only view of the
+//!   start of the file (`winMapfile`), except that a fetched page is a
+//!   copy of the mapped bytes, as on Unix.
 //! * `SQLITE_FCNTL_WIN32_GET_HANDLE` and `_SET_HANDLE` are not offered
 //!   (a raw handle cannot cross the safe API).  `SQLITE_FCNTL_WIN32_AV_RETRY`
 //!   is [`FileControl::Other`] with opcode 9 and the two integers packed
@@ -720,6 +720,9 @@ impl<A: WinApi> WinVfs<A> {
             name: name.cloned().unwrap_or_else(|| FileName::new(path)),
             sz_chunk: 0,
             mmap_size_max: 0,
+            mmap_size: 0,
+            map: None,
+            n_fetch_out: 0,
         };
         Ok((Box::new(file), flags))
     }
@@ -903,8 +906,14 @@ pub struct WinFile<A: WinApi> {
     name: FileName,
     /// `szChunk`
     sz_chunk: i32,
-    /// `mmapSizeMax` (remembered only)
+    /// `mmapSizeMax`: the limit set with `SQLITE_FCNTL_MMAP_SIZE`.
     mmap_size_max: i64,
+    /// `mmapSize`: the size of `map`.
+    mmap_size: i64,
+    /// `hMap` and `pMapRegion`: a read-only view of the start of the file.
+    map: Option<ShmRegion>,
+    /// `nFetchOut`: references on the mapping given out by `fetch`.
+    n_fetch_out: i32,
 }
 
 impl<A: WinApi> std::fmt::Debug for WinFile<A> {
@@ -963,17 +972,24 @@ impl<A: WinApi> WinFile<A> {
         }
     }
 
-    /// `winTruncate` without the simulated error.
+    /// `winTruncate` without the simulated error: the mapping is dropped
+    /// while the file is cut, then made again.
     fn truncate_file(&mut self, size: i64) -> Result<()> {
         let mut n = size;
         if self.sz_chunk > 0 {
             let c = i64::from(self.sz_chunk);
             n = ((n + c - 1) / c) * c;
         }
+        let old_mmap_size = if self.map.is_some() {
+            self.mmap_size
+        } else {
+            0
+        };
+        self.unmap_file();
         let r = self
             .handle()
             .and_then(|h| self.api().set_end_of_file(h, n.max(0) as u64));
-        match r {
+        let r = match r {
             Err(e) if e != ERROR_USER_MAPPED_FILE => {
                 self.last_errno = e;
                 Err(self
@@ -981,7 +997,63 @@ impl<A: WinApi> WinFile<A> {
                     .log_error(ErrorCode::IOERR_TRUNCATE, e, "winTruncate2", self.path()))
             }
             _ => Ok(()),
+        };
+        if r.is_ok() && old_mmap_size > 0 {
+            let _ = if old_mmap_size > n {
+                self.map_file(-1)
+            } else {
+                self.map_file(old_mmap_size)
+            };
         }
+        r
+    }
+
+    /// `winUnmapfile`
+    fn unmap_file(&mut self) {
+        self.map = None;
+        self.mmap_size = 0;
+    }
+
+    /// `winMapfile`: map the first `n_byte` bytes (the whole file if
+    /// negative), up to the limit and in whole pages; nothing while
+    /// references are out.  A failure to map is logged, and the file is
+    /// then read with `ReadFile`.
+    fn map_file(&mut self, n_byte: i64) -> Result<()> {
+        // (`winSysInfo.dwPageSize`: 4 KiB on every Windows platform.)
+        const PAGE: i64 = 4096;
+        if self.n_fetch_out > 0 {
+            return Ok(());
+        }
+        let mut n = n_byte;
+        if n < 0 {
+            n = match self.file_size() {
+                Ok(n) => n,
+                Err(_) => return Err(ErrorCode::IOERR_FSTAT),
+            };
+        }
+        n = n.min(self.mmap_size_max) & !(PAGE - 1);
+        if n == 0 && self.mmap_size > 0 {
+            self.unmap_file();
+        }
+        if n != self.mmap_size {
+            self.unmap_file();
+            match self
+                .handle()
+                .and_then(|h| self.api().map_view(h, 0, n as usize, false))
+            {
+                Ok(r) => {
+                    self.map = Some(r);
+                    self.mmap_size = n;
+                }
+                Err(e) => {
+                    self.last_errno = e;
+                    let _ = self
+                        .os
+                        .log_error(ErrorCode::IOERR_MMAP, e, "winMapfile1", self.path());
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `winFileSize` without the simulated error.
@@ -1149,6 +1221,20 @@ impl<A: WinApi> VfsFile for WinFile<A> {
         if simulate::io_error() {
             return Err(ErrorCode::IOERR_READ);
         }
+        // As much as the memory mapping covers is copied from it.
+        let mut buf = buf;
+        let mut offset = offset;
+        if offset < self.mmap_size {
+            if let Some(m) = &self.map {
+                let n = ((self.mmap_size - offset) as usize).min(buf.len());
+                m.read_bytes(offset as usize, &mut buf[..n]);
+                if n == buf.len() {
+                    return Ok(());
+                }
+                buf = &mut buf[n..];
+                offset += n as i64;
+            }
+        }
         let mut n_retry = 0;
         let n_read = loop {
             match self
@@ -1232,8 +1318,12 @@ impl<A: WinApi> VfsFile for WinFile<A> {
         Ok(())
     }
 
-    /// `winTruncate`
+    /// `winTruncate`: nothing while mapped pages are out (truncating would
+    /// mean unmapping them).
     fn truncate(&mut self, size: i64) -> Result<()> {
+        if self.n_fetch_out > 0 {
+            return Ok(());
+        }
         if simulate::io_error() {
             return Err(ErrorCode::IOERR_TRUNCATE);
         }
@@ -1492,11 +1582,15 @@ impl<A: WinApi> VfsFile for WinFile<A> {
                 Ok(())
             }
             FileControl::MmapSize(n) => {
-                // Memory-mapped I/O is not ported: remember the limit only.
-                let new = *n;
+                // (SQLITE_MAX_MMAP_SIZE)
+                let new = (*n).min(0x7fff_0000);
                 *n = self.mmap_size_max;
-                if new >= 0 {
+                if new >= 0 && new != self.mmap_size_max && self.n_fetch_out == 0 {
                     self.mmap_size_max = new;
+                    if self.mmap_size > 0 {
+                        self.unmap_file();
+                        return self.map_file(-1);
+                    }
                 }
                 Ok(())
             }
@@ -1685,6 +1779,37 @@ impl<A: WinApi> VfsFile for WinFile<A> {
         self.close_shared_memory(delete);
         Ok(())
     }
+
+    /// `winFetch`: the page from the mapping (made first if there is
+    /// none), if the mapping covers it and 256 bytes more.
+    fn fetch(&mut self, offset: i64, amt: usize) -> Result<Option<Vec<u8>>> {
+        const EOF_BUFFER: i64 = 256;
+        if self.mmap_size_max <= 0 {
+            return Ok(None);
+        }
+        if self.map.is_none() {
+            self.map_file(-1)?;
+        }
+        if self.mmap_size >= offset + amt as i64 + EOF_BUFFER {
+            if let Some(m) = &self.map {
+                let mut v = vec![0u8; amt];
+                m.read_bytes(offset as usize, &mut v);
+                self.n_fetch_out += 1;
+                return Ok(Some(v));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `winUnfetch`
+    fn unfetch(&mut self, _offset: i64, page: bool) -> Result<()> {
+        if page {
+            self.n_fetch_out -= 1;
+        } else {
+            self.unmap_file();
+        }
+        Ok(())
+    }
 }
 
 impl<A: WinApi> Drop for WinFile<A> {
@@ -1692,6 +1817,8 @@ impl<A: WinApi> Drop for WinFile<A> {
     fn drop(&mut self) {
         debug_assert!(self.shm.is_none());
         self.close_shared_memory(false);
+        self.n_fetch_out = 0;
+        self.unmap_file();
         let Some(h) = self.h.take() else {
             return;
         };

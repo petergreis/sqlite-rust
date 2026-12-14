@@ -153,3 +153,35 @@ fn localtime_works() {
     );
     assert_eq!(r, ["1"]);
 }
+
+#[test]
+fn sql_memory_mapped() {
+    let d = scratch("mmap");
+    let path = utf8(&d.join("m.db"));
+    let mut db = Connection::open(&path, RWC).unwrap();
+    let mut db2 = Connection::open(&path, RWC).unwrap();
+    for c in [&mut db, &mut db2] {
+        exec(c, "PRAGMA mmap_size=268435456").unwrap();
+    }
+    assert_eq!(query(&mut db, "PRAGMA mmap_size"), ["268435456"]);
+    exec(
+        &mut db,
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b);
+         WITH s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<2000)
+         INSERT INTO t SELECT i, printf('%.*c', 300 + i % 200, 'x') FROM s;",
+    )
+    .unwrap();
+    assert_eq!(query(&mut db2, "SELECT count(*) FROM t"), ["2000"]);
+    exec(&mut db2, "DELETE FROM t WHERE a > 500").unwrap();
+    assert_eq!(query(&mut db, "SELECT count(*) FROM t"), ["500"]);
+    // VACUUM shrinks the file while the other connection has it mapped.
+    exec(&mut db, "VACUUM").unwrap();
+    assert_eq!(query(&mut db2, "SELECT count(*) FROM t"), ["500"]);
+    assert_eq!(query(&mut db2, "PRAGMA integrity_check"), ["ok"]);
+    assert_eq!(query(&mut db, "PRAGMA journal_mode=WAL"), ["wal"]);
+    exec(&mut db, "INSERT INTO t VALUES(5000, 'w')").unwrap();
+    assert_eq!(query(&mut db2, "SELECT count(*) FROM t"), ["501"]);
+    assert_eq!(db2.close(), ErrorCode::OK);
+    assert_eq!(db.close(), ErrorCode::OK);
+    std::fs::remove_dir_all(d).unwrap();
+}

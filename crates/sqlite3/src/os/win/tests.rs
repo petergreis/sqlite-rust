@@ -1014,3 +1014,82 @@ fn vfs_names_and_limits() {
     f.file_control(&mut fc).unwrap();
     assert_eq!(fc, FileControl::VfsName(Some("t".into())));
 }
+
+/// The same workload, mapped or not.
+fn mmap_workload(vfs: &str, path: &str, mmap: i64) -> Vec<String> {
+    let mut db = open_db(path, vfs);
+    let mut other = open_db(path, vfs);
+    let mut out = Vec::new();
+    for d in [&mut db, &mut other] {
+        exec(d, &format!("PRAGMA mmap_size={mmap}")).unwrap();
+    }
+    out.extend(query(&mut db, "PRAGMA mmap_size"));
+    exec(
+        &mut db,
+        "CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT);
+         WITH s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<1000)
+         INSERT INTO t SELECT i, printf('%.*c', 300 + i % 200, 'x') FROM s;",
+    )
+    .unwrap();
+    out.extend(query(&mut other, "SELECT count(*), sum(length(b)) FROM t"));
+    exec(
+        &mut other,
+        "DELETE FROM t WHERE a > 600; UPDATE t SET b = 'y' WHERE a < 50",
+    )
+    .unwrap();
+    out.extend(query(&mut db, "SELECT count(*), sum(length(b)) FROM t"));
+    exec(&mut db, "DELETE FROM t WHERE a > 100; VACUUM").unwrap();
+    out.extend(query(&mut other, "SELECT count(*), sum(length(b)) FROM t"));
+    out.extend(query(&mut other, "PRAGMA integrity_check"));
+    assert_eq!(db.close(), ErrorCode::OK);
+    assert_eq!(other.close(), ErrorCode::OK);
+    out
+}
+
+#[test]
+fn sql_memory_mapped() {
+    let (fs, _os, vfs) = setup();
+    let plain = mmap_workload(&vfs, "C:\\work\\m0.db", 0);
+    let mapped = mmap_workload(&vfs, "C:\\work\\m1.db", 1 << 30);
+    assert_eq!(plain[0], "0");
+    assert_eq!(mapped[0], "1073741824");
+    assert_eq!(plain[1..], mapped[1..]);
+    assert_eq!(fs.open_handles(), 0);
+}
+
+#[test]
+fn fetch_follows_the_limit() {
+    let (_fs, os, _vfs) = setup();
+    let mut f = vfs_file(&os, "C:\\work\\f.db", MAIN_RW);
+    f.write(&vec![7u8; 10000], 0).unwrap();
+    // No limit: nothing is mapped.
+    assert_eq!(f.fetch(0, 1024).unwrap(), None);
+    let mut fc = FileControl::MmapSize(5000);
+    f.file_control(&mut fc).unwrap();
+    // The mapping is the limit in whole pages, 4096 bytes: a page fits
+    // with 256 bytes to spare only below 3840.
+    assert_eq!(f.fetch(0, 1024).unwrap(), Some(vec![7u8; 1024]));
+    assert_eq!(f.fetch(3072, 1024).unwrap(), None);
+    // While a page is out, the limit stays, and truncating does nothing.
+    let mut fc = FileControl::MmapSize(8192);
+    f.file_control(&mut fc).unwrap();
+    assert_eq!(fc, FileControl::MmapSize(5000));
+    f.truncate(100).unwrap();
+    assert_eq!(f.file_size().unwrap(), 10000);
+    f.unfetch(0, true).unwrap();
+    let mut fc = FileControl::MmapSize(8192);
+    f.file_control(&mut fc).unwrap();
+    // Writes show through the mapping; reads come from it.
+    f.write(&[1, 2, 3], 100).unwrap();
+    let mut b = [0u8; 4];
+    f.read(&mut b, 99).unwrap();
+    assert_eq!(b, [7, 1, 2, 3]);
+    assert_eq!(f.fetch(4096, 1024).unwrap(), Some(vec![7u8; 1024]));
+    f.unfetch(4096, true).unwrap();
+    // Truncating remaps to what is left.
+    f.truncate(6000).unwrap();
+    assert_eq!(f.file_size().unwrap(), 6000);
+    assert_eq!(f.fetch(4096, 1024).unwrap(), None);
+    assert_eq!(f.fetch(1024, 1024).unwrap(), Some(vec![7u8; 1024]));
+    f.unfetch(1024, true).unwrap();
+}
