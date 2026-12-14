@@ -2276,6 +2276,25 @@ converters.  A converter turns each `do_test` that calls a C test helper
 into a row of a Rust table, and lists every test it could not convert with
 the reason, at the top of the generated file.
 
+## The C and Swift interfaces
+
+`crates/capi` builds the port as a C library (`libsqlite3_capi`, static and
+shared) with SQLite's own interface: `include/sqlite3.h` is generated from
+upstream's header by `tools/capi/make_header.py` and declares exactly the
+115 functions the crate exports (opening and closing, `exec` and
+`get_table`, prepared statements, errors, changes, busy handling,
+interrupts, hooks, scalar, aggregate and window functions, collations,
+backup, memory).  `tests/c/capi_test.c` exercises them and must print what
+it prints with C SQLite (`tests/data/capi.expected`).  It is the second
+crate allowed `unsafe` (raw pointers at the C boundary); panics never
+unwind into C.  Differences: the threading model is C's
+`SQLITE_THREADSAFE=2`; bound data is always copied; a failed prepare's
+`*pzTail` is the end of the text.  See `crates/capi/README.md`.
+
+`swift/` is a SwiftPM package over it: `Database`, `Statement`, `Value`,
+`Row`, `SQLiteError`, transactions, and SQL functions, aggregates and
+collations written in Swift; its tests run on macOS in CI.
+
 ## Deliberate differences from C
 
 * **Memory accounting** covers SQLite's own buffers (`MemBuf`/`Charge`),

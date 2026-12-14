@@ -30,6 +30,8 @@ jobs:
           cargo test -p sqlite3 --release --test os_win
       - name: Full sqlite3 test suite
         run: cargo test -p sqlite3 --release --no-fail-fast
+      - name: C interface (sqlite3_capi.dll and .lib)
+        run: cargo clippy -p sqlite3-capi --all-targets --release -- -D warnings
 
   # Type-check the Windows-only code on Linux too.
   win-check:

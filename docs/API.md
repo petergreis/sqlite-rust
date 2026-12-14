@@ -8,6 +8,10 @@ function it ports.  For what each call does, SQLite's documentation
 (<https://sqlite.org/c3ref/funclist.html>) applies.  See
 [GETTING_STARTED.md](../GETTING_STARTED.md) for a tour.
 
+To call the port from C with these same C names, use the C library in
+`crates/capi` (`include/sqlite3.h`, `libsqlite3_capi`): it covers the core
+of this list, as `crates/capi/README.md` describes.
+
 ## Types
 
 | C | Rust |

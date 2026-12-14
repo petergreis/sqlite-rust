@@ -1,0 +1,30 @@
+[package]
+name = "sqlite3-capi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "The C interface of the SQLite port: sqlite3.h, as a static and a shared library"
+
+[lib]
+# libsqlite3_capi.a / libsqlite3_capi.so / libsqlite3_capi.dylib /
+# sqlite3_capi.lib / sqlite3_capi.dll
+name = "sqlite3_capi"
+path = "src/lib.rs"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+# The second crate allowed `unsafe` (after os-sys): a C interface is raw
+# pointers and `extern "C"` functions.  Every unsafe block says why it is
+# sound, and no unsafe code reaches the library itself.
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"
+missing_safety_doc = "allow"
+not_unsafe_ptr_arg_deref = "allow"
+
+[dependencies]
+port = { package = "sqlite3", path = "../sqlite3", version = "0.1" }
+libc = "0.2"

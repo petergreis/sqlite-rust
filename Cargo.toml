@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/sqlite3", "crates/os-sys", "crates/tcltest"]
+members = ["crates/sqlite3", "crates/os-sys", "crates/tcltest", "crates/capi"]
 
 [workspace.package]
 version = "0.1.0"

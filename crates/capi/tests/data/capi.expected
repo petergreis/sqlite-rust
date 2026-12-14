@@ -1,0 +1,147 @@
+version 3.54.1 3054001 1
+complete 1 0
+errstr database is locked / another row available / disk I/O error
+open missing -> 14 14 [unable to open database file]
+close -> 0
+open -> 0 autocommit=1 readonly=0 -1
+filename ends with a.db: 1
+exec [CREATE TABLE t(a INTEGER PRIMARY KEY, b TEXT, c REAL, d BLOB)] -> 0
+exec [INSERT INTO t(b,c,d) VALUES('one', 1.5, x'00ff'), ('two', NULL, NULL)] -> 0
+changes 2 total 2 last rowid 2
+  row: a=1 b=one c=1.5 d=
+  row: a=2 b=two c=NULL d=NULL
+exec [SELECT * FROM t ORDER BY a] -> 0
+exec [SELECT nosuch FROM t] -> 1 no such column: nosuch
+exec [INSERT INTO t(a) VALUES(1)] -> 19 UNIQUE constraint failed: t.a
+errcode 19 extended 1555 offset -1
+exec [INSERT INTO t(a) VALUES(1)] -> 1555 UNIQUE constraint failed: t.a
+query [SELECT a, b, c, d, a+0.5, NULL FROM t ORDER BY a; SELECT 2] prepare -> 0 tail=[ SELECT 2]
+  col 0: a INTEGER
+  col 1: b TEXT
+  col 2: c REAL
+  col 3: d BLOB
+  col 4: a+0.5 -
+  col 5: NULL -
+  row: i:1 t:one(3) f:1.5 b:00ff f:1.5 null
+  row: i:2 t:two(3) null null f:2.5 null
+  step -> 101, finalize -> 0
+query [SELECT * FROM nosuch] prepare -> 1 tail=[]
+  errmsg: no such table: nosuch
+query [SELECT 1 +] prepare -> 1 tail=[]
+  errmsg: incomplete input
+query [   ] prepare -> 0 tail=[]
+prepare insert -> 0 params=3 names=?1,:c,@d index(:c)=2 index(@x)=0
+readonly=0 busy=0 sql=[INSERT INTO t(b,c,d) VALUES(?1, :c, @d)]
+next_stmt is it: 1
+insert 0 -> 101 rowid 3
+insert 1 -> 101 rowid 4
+expanded: INSERT INTO t(b,c,d) VALUES('row-2', NULL, 1099511627776)
+insert 2 -> 101 rowid 5
+bind out of range -> 25
+after clear: step -> 101
+db_handle: 1
+finalize -> 0
+query [SELECT a, b, typeof(c), c, hex(d) FROM t ORDER BY a] prepare -> 0 tail=[]
+  col 0: a INTEGER
+  col 1: b TEXT
+  col 2: typeof(c) -
+  col 3: c REAL
+  col 4: hex(d) -
+  row: i:1 t:one(3) t:real(4) f:1.5 t:00FF(4)
+  row: i:2 t:two(3) t:null(4) null t:(0)
+  row: i:3 t:row-0(5) t:real(4) f:7 t:010203(6)
+  row: i:4 t:row-1(5) t:real(4) f:2.25 t:00000000(8)
+  row: i:5 t:row-2(5) t:null(4) null t:31303939353131363237373736(26)
+  row: i:6 null t:null(4) null t:(0)
+  step -> 101, finalize -> 0
+get_table -> 0 3x2: a b 1 one 2 two 3 row-0
+get_table bad -> 1 [no such table: nosuch]
+create half -> 0
+create tag -> 0
+create sumsq -> 0
+create bad -> 21
+query [SELECT half(5), half(NULL), tag(1, 'x', NULL, 2.5), hex(blobby())] prepare -> 0 tail=[]
+  col 0: half(5) -
+  col 1: half(NULL) -
+  col 2: tag(1, 'x', NULL, 2.5) -
+  col 3: hex(blobby()) -
+  row: f:2.5 null t:T|1:1|x:1|NULL:0|2.5:3(22) t:010203FE(8)
+  step -> 101, finalize -> 0
+query [SELECT fail()] prepare -> 0 tail=[]
+  col 0: fail() -
+  step -> 1, finalize -> 1 (failFunc says no)
+query [SELECT sumsq(a), sumsq(c) FROM t] prepare -> 0 tail=[]
+  col 0: sumsq(a) -
+  col 1: sumsq(c) -
+  row: f:91 f:56.3125
+  step -> 101, finalize -> 0
+query [SELECT a, sumsq(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM t] prepare -> 0 tail=[]
+  col 0: a INTEGER
+  col 1: sumsq(a) OVER (ORDER BY a ROWS BETWEEN 1 PRECEDING AND CURRENT ROW) -
+  row: i:1 f:1
+  row: i:2 f:5
+  row: i:3 f:13
+  row: i:4 f:25
+  row: i:5 f:41
+  row: i:6 f:61
+  step -> 101, finalize -> 0
+query [SELECT sumsq(a) FROM t WHERE 0] prepare -> 0 tail=[]
+  col 0: sumsq(a) -
+  row: null
+  step -> 101, finalize -> 0
+delete tag -> 0 destroyed=1
+query [SELECT tag(1)] prepare -> 1 tail=[]
+  errmsg: no such function: tag
+create collation -> 0
+query [SELECT b FROM t ORDER BY b COLLATE bylen] prepare -> 0 tail=[]
+  col 0: b TEXT
+  row: null
+  row: t:two(3)
+  row: t:one(3)
+  row: t:row-2(5)
+  row: t:row-1(5)
+  row: t:row-0(5)
+  step -> 101, finalize -> 0
+query [SELECT 'abc' = 'ABC' COLLATE nosuch] prepare -> 257 tail=[]
+  errmsg: no such collation sequence: nosuch
+  update op=23 main.t rowid=1
+exec [UPDATE t SET b='uno' WHERE a=1] -> 0
+  update op=9 main.t rowid=2
+exec [BEGIN; DELETE FROM t WHERE a=2; ROLLBACK] -> 0
+  update op=18 main.t rowid=7
+exec [INSERT INTO t(b) VALUES('vetoed')] -> 531 constraint failed
+commits=1 rollbacks=2
+query [SELECT count(*) FROM t] prepare -> 0 tail=[]
+  col 0: count(*) -
+  row: i:6
+  step -> 101, finalize -> 0
+exec [BEGIN EXCLUSIVE] -> 0
+exec [SELECT count(*) FROM t] -> 5 database is locked
+busy calls 3
+exec [SELECT count(*) FROM t] -> 5 database is locked
+exec [COMMIT] -> 0
+  row: count(*)=6
+exec [SELECT count(*) FROM t] -> 0
+backup init 1
+backup step(1) -> 0 remaining=1 pagecount=2
+backup step(-1) -> 101 remaining=0
+backup finish -> 0
+query [SELECT count(*), sum(a) FROM t] prepare -> 0 tail=[]
+  col 0: count(*) -
+  col 1: sum(a) -
+  row: i:6 i:21
+  step -> 101, finalize -> 0
+backup to itself 0 [source and destination must be distinct]
+interrupted 1
+  row: count(*)=6
+exec [SELECT count(*) FROM t] -> 0
+  row: count(*)=6
+exec [SELECT count(*) FROM t] -> 0
+close with stmt -> 5 [unable to close due to unfinalized statements or unfinished backups]
+close_v2 with stmt -> 0
+step on zombie -> 100
+finalize last -> 0
+close db2 -> 0
+destroyed 3
+malloc 1 1
+done

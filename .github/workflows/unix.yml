@@ -1,6 +1,7 @@
 # The port on Unix: the gates of every change (format, clippy, docs), the
-# whole test suite, the key-value VFS, and the replay of the TCL suite's
-# logs recorded with the C library.
+# whole test suite (with the C interface, crates/capi, tested from C), the
+# key-value VFS, the replay of the TCL suite's logs recorded with the C
+# library, and on macOS the Swift package (swift/).
 name: unix
 
 on:
@@ -53,6 +54,11 @@ jobs:
         run: cargo clippy --workspace --all-targets --release -- -D warnings
       - name: Tests
         run: cargo test --release --no-fail-fast --workspace --exclude tcltest
+      - name: Swift package (over the C interface)
+        run: |
+          ./swift/build-lib.sh
+          cd swift
+          swift test -Xlinker -L"$PWD/lib"
 
   # The oldest Rust the workspace says it supports (rust-version).
   msrv:

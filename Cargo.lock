@@ -16,6 +16,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlite3-capi"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "sqlite3",
+]
+
+[[package]]
 name = "sqlite3-os-sys"
 version = "0.1.0"
 dependencies = [

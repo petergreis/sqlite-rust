@@ -3,11 +3,15 @@
 An idiomatic Rust port of SQLite 3.54.1, in progress.  The C source it is
 ported from is in `../sqlite-src-3540100`.
 
-**Status: the library is complete for Unix (phases 1 to 8 of
-[PORTING.md](PORTING.md)); Phase 9, running SQLite's TCL test suite
-against it, is under way.**  The SQL engine, the b-tree, the pager and WAL,
-the Unix VFS, the Windows VFS (tested on Windows by CI, `.github/workflows/windows.yml`), JSON, FTS3/FTS4, FTS5, R-Tree, Geopoly, `dbstat`,
-`sqlite_dbpage`, `bytecode()` and `carray()` are ported.  The files the
+**Status: the library is complete on Unix and Windows (phases 1 to 8 of
+[PORTING.md](PORTING.md)); in Phase 9, SQLite's TCL test suite, all but
+three of the 1,373 recorded test logs replay to their end** (the three are
+listed, with the reasons, in PORTING.md).  The SQL engine, the b-tree, the
+pager and WAL, memory-mapped I/O, the Unix, Windows and key-value
+(`kvvfs`) VFSes, JSON, FTS3/FTS4, FTS5, R-Tree, Geopoly, `dbstat`,
+`sqlite_dbpage`, `bytecode()` and `carray()` are ported.  It can also be
+used from C, as a drop-in `sqlite3.h` library ([crates/capi](crates/capi/README.md)),
+and from Swift ([swift/](swift/README.md)).  The files the
 port writes are byte-identical to C's, and it shares
 live databases with C SQLite processes.  About 804,000 test cases of
 SQLite's own TCL suite (with its FTS3, R-Tree and FTS5 tests) run through a C
@@ -17,10 +21,13 @@ tests, the port generates the same bytecode as C.
 New users: start with **[GETTING_STARTED.md](GETTING_STARTED.md)**
 (installing, and the main calls), then
 [docs/API.md](docs/API.md) (each C function and its Rust counterpart) and
-the reference (`cargo doc --no-deps -p sqlite3 --open`).
+the reference (`cargo doc --no-deps -p sqlite3 --open`).  From C, see
+[crates/capi/README.md](crates/capi/README.md); from Swift,
+[swift/README.md](swift/README.md).
 
-Comparing with C turned up bugs in SQLite 3.54.1; they are fixed here, and
-`upstream/` has a report and patch for the SQLite developers.  See
+Comparing with C turned up bugs in SQLite 3.54.1; they are fixed here
+(PORTING.md, "Upstream bugs found"), and `upstream/` has a report and
+patch for the SQLite developers for the `printf.c` one.  See
 [PORTING.md](PORTING.md) for the plan, the status of each C file, and the
 deliberate differences from C.
 
@@ -28,7 +35,7 @@ deliberate differences from C.
 
 ```
 Cargo.toml                  workspace
-crates/os-sys/              the only unsafe code: fcntl locks, mmap, fsync
+crates/os-sys/              unsafe system calls: fcntl locks, mmap, fsync (Win32 on Windows)
 crates/sqlite3/             the library (no unsafe)
   examples/quickstart.rs    a tour of the API (GETTING_STARTED.md)
   src/util/                 util.c: numbers, varints, strings, LogEst
@@ -59,15 +66,22 @@ crates/sqlite3/             the library (no unsafe)
   tests/os_win.rs           Windows VFS on real Windows (runs on Windows only)
   tests/pager_interop.rs    pager/WAL sharing real databases with C SQLite
   tests/data/               golden data (generated)
+crates/capi/                the C interface: include/sqlite3.h, libsqlite3_capi (.a/.so/.dylib)
+  tests/c/capi_test.c       a C program checked against C SQLite's output
 crates/tcltest/             the TCL suite's test server on the port, and its replay test
+  known_differences.txt     the logs that do not replay to their end, and why
+  machine_dependent.txt     logs that read the recording machine (used by CI)
+swift/                      the Swift package (SQLitePort) over the C interface
 tools/tcltest/              the TCL harness and the C test server (tools/tcltest/README.md)
 tools/golden/               harnesses that produce tests/data from the C code
 tools/codegen/              generates parse/token.rs, parse/keywords.rs, error.rs, vdbe/opcodes.rs
 tools/tcl2rust/             converts TCL test files into Rust test tables
-upstream/                   report and patch for the SQLite bug found
+tools/capi/                 generates crates/capi/include/sqlite3.h; records the C test's output
+upstream/                   report and patch for the printf.c bug, for the SQLite developers
 GETTING_STARTED.md          installing and using the library
 docs/API.md                 the C API and its Rust counterparts
 PORTING.md                  roadmap and status
+.github/workflows/          CI: unix.yml (Linux, macOS with Swift, Rust 1.75), windows.yml
 ```
 
 ## Building and testing
@@ -76,23 +90,34 @@ PORTING.md                  roadmap and status
 cargo test --release  # all tests (about 10 minutes, most of it the TCL suite)
 cargo clippy --all-targets
 cargo doc --open
+cargo build --release -p sqlite3-capi            # the C library
+cd swift && ./build-lib.sh && swift test -Xlinker -L"$PWD/lib"   # Swift (macOS)
 ```
 
-The `sqlite3` crate has no `unsafe` and depends only on `os-sys`.  All
-`unsafe` code is in `crates/os-sys`, which depends only on `libc`; each
-unsafe block there has a `// SAFETY:` comment, enforced by clippy.  Needs
-Rust 1.75 or later.  The interop tests use `python3` (its built-in
-`sqlite3` module is C SQLite) and are skipped if it is missing.
+The `sqlite3` crate has no `unsafe` and depends only on `os-sys`.
+`unsafe` code is in two crates only: `crates/os-sys` (the system calls;
+it depends only on `libc`, or `windows-sys` on Windows) and
+`crates/capi` (the C interface's raw pointers).  Each unsafe block there
+has a `// SAFETY:` comment, enforced by clippy.  Needs Rust 1.75 or later
+(checked by CI).  The interop tests use `python3` (its built-in `sqlite3`
+module is C SQLite) and are skipped if it is missing; the C interface's
+test needs a C compiler.
+
+CI (`.github/workflows/`) runs format, clippy, docs and every test on
+Linux, the tests and the Swift package on macOS, a build with Rust 1.75,
+and the library's tests on Windows.
 
 ## Regenerating generated files
 
-Both scripts need a C compiler and Python 3, and take the path to the
-SQLite source tree:
+These need a C compiler and Python 3, and take the path to the SQLite
+source tree (or, for `tools/capi`, a directory with the amalgamation):
 
 ```
 tools/golden/run.sh  ../sqlite-src-3540100   # tests/data/*.txt
 tools/golden/run_amalgamation.sh ../sqlite-src-3540100   # pcache, pager, btree*, vdbe_*.txt
 tools/codegen/run.sh ../sqlite-src-3540100   # src/parse/token.rs, keywords.rs, src/error.rs, src/vdbe/opcodes.rs
+tools/capi/make_header.py <dir with sqlite3.h> crates/capi   # crates/capi/include/sqlite3.h
+tools/capi/record.sh <amalgamation dir>      # crates/capi/tests/data/capi.expected
 cd tools/tcl2rust && python3 printf_test.py \
     ../../../sqlite-src-3540100/test/printf.test \
     ../../crates/sqlite3/tests/generated/printf_cases.rs

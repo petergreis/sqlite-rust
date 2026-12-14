@@ -1,0 +1,5 @@
+module CSQLitePort [system] {
+    header "shim.h"
+    link "sqlite3_capi"
+    export *
+}

@@ -19,6 +19,9 @@ A runnable version of every example is in
   Windows (`.github/workflows/windows.yml`).  The
   tests that compare with C SQLite in another process are Unix-only, as is
   the TCL-suite harness (`crates/tcltest`).
+* From C or Swift: `crates/capi` builds the port as a library with
+  SQLite's own `sqlite3.h` interface (see `crates/capi/README.md`), and
+  `swift/` is a Swift package over it (`swift/README.md`).
 * No C compiler and no C SQLite are needed.  The library is all Rust.  Its
   one dependency, `crates/os-sys`, holds the few system calls that need
   `unsafe` (file locks, `mmap` for the WAL index, `fsync`; on Windows the
