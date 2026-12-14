@@ -10,15 +10,25 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-#[cfg(unix)]
-use sqlite3_os_sys::shm::SharedMapping;
+use sqlite3_os_sys::shared_mem::SharedMemory;
+
+/// A platform mapping of shared memory (`mmap` on Unix, a file view on
+/// Windows), unmapped when dropped.
+pub(crate) type Mapping = Box<dyn MappedMemory>;
+
+/// What a [`Mapping`] is: shared memory, unmapped on drop.
+pub(crate) trait MappedMemory:
+    std::ops::Deref<Target = SharedMemory> + Send + Sync + std::fmt::Debug
+{
+}
+
+impl<T: std::ops::Deref<Target = SharedMemory> + Send + Sync + std::fmt::Debug> MappedMemory for T {}
 
 /// The memory behind one or more regions.
 #[derive(Debug)]
 pub(crate) enum ShmMemory {
     /// A mapping of the `-shm` file.
-    #[cfg(unix)]
-    Mapped(SharedMapping),
+    Mapped(Mapping),
     /// Process-private memory, as `u32` words (native byte order).
     Heap(Box<[AtomicU32]>),
 }
@@ -59,6 +69,12 @@ impl ShmRegion {
         self.len == 0
     }
 
+    /// How many handles share this memory (for a simulated VFS that must
+    /// know whether a region is still mapped).
+    pub fn handle_count(&self) -> usize {
+        Arc::strong_count(&self.mem)
+    }
+
     /// Do two handles refer to the same memory?
     pub fn same_memory(&self, other: &ShmRegion) -> bool {
         Arc::ptr_eq(&self.mem, &other.mem) && self.base == other.base
@@ -81,7 +97,6 @@ impl ShmRegion {
     pub fn load_u32(&self, off: usize, order: Ordering) -> u32 {
         let abs = self.at(off, 4);
         match &*self.mem {
-            #[cfg(unix)]
             ShmMemory::Mapped(m) => m.load_u32(abs, order),
             ShmMemory::Heap(w) => Self::word(w, abs).load(order),
         }
@@ -91,7 +106,6 @@ impl ShmRegion {
     pub fn store_u32(&self, off: usize, v: u32, order: Ordering) {
         let abs = self.at(off, 4);
         match &*self.mem {
-            #[cfg(unix)]
             ShmMemory::Mapped(m) => m.store_u32(abs, v, order),
             ShmMemory::Heap(w) => Self::word(w, abs).store(v, order),
         }
@@ -101,7 +115,6 @@ impl ShmRegion {
     pub fn compare_exchange_u32(&self, off: usize, current: u32, new: u32) -> Result<u32, u32> {
         let abs = self.at(off, 4);
         match &*self.mem {
-            #[cfg(unix)]
             ShmMemory::Mapped(m) => m.compare_exchange_u32(abs, current, new),
             ShmMemory::Heap(w) => Self::word(w, abs).compare_exchange(
                 current,
@@ -126,7 +139,6 @@ impl ShmRegion {
     pub fn load_u16(&self, off: usize, order: Ordering) -> u16 {
         let abs = self.at(off, 2);
         match &*self.mem {
-            #[cfg(unix)]
             ShmMemory::Mapped(m) => m.load_u16(abs, order),
             ShmMemory::Heap(w) => (Self::word(w, abs).load(order) >> Self::half_shift(abs)) as u16,
         }
@@ -136,7 +148,6 @@ impl ShmRegion {
     pub fn store_u16(&self, off: usize, v: u16, order: Ordering) {
         let abs = self.at(off, 2);
         match &*self.mem {
-            #[cfg(unix)]
             ShmMemory::Mapped(m) => m.store_u16(abs, v, order),
             ShmMemory::Heap(w) => {
                 let sh = Self::half_shift(abs);
@@ -156,7 +167,6 @@ impl ShmRegion {
         let abs = self.at(off, 1);
         self.at(off + out.len() - 1, 1);
         match &*self.mem {
-            #[cfg(unix)]
             ShmMemory::Mapped(m) => m.read_bytes(abs, out),
             ShmMemory::Heap(w) => {
                 for (i, b) in out.iter_mut().enumerate() {
@@ -176,7 +186,6 @@ impl ShmRegion {
         let abs = self.at(off, 1);
         self.at(off + data.len() - 1, 1);
         match &*self.mem {
-            #[cfg(unix)]
             ShmMemory::Mapped(m) => m.write_bytes(abs, data),
             ShmMemory::Heap(w) => {
                 for (i, &b) in data.iter().enumerate() {

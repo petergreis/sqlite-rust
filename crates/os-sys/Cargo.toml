@@ -23,3 +23,35 @@ multiple_unsafe_ops_per_block = "deny"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# `win-check` compiles the Windows code on other platforms, for
+# type-checking it (`cargo clippy --features win-check`); it cannot be run
+# there.
+[features]
+win-check = ["dep:windows-sys"]
+
+[dependencies]
+windows-sys = { version = "0.52", optional = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Performance",
+] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Performance",
+] }

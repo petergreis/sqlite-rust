@@ -13,10 +13,14 @@ A runnable version of every example is in
 ## Requirements
 
 * Rust 1.75 or later (`rustup update stable`).
-* Linux or macOS.  The Unix VFS is ported; the Windows VFS is not yet.
+* Linux or macOS.  The Windows VFS is ported too, but it has only been
+  tested against a simulated Windows file system so far: treat Windows as
+  experimental until the Windows CI job (`.github/workflows/windows.yml`)
+  passes.
 * No C compiler and no C SQLite are needed.  The library is all Rust.  Its
   one dependency, `crates/os-sys`, holds the few system calls that need
-  `unsafe` (file locks, `mmap` for the WAL index, `fsync`) and uses `libc`.
+  `unsafe` (file locks, `mmap` for the WAL index, `fsync`; on Windows the
+  Win32 equivalents) and uses `libc` (on Windows `windows-sys`).
 
 ## Installing
 
@@ -214,6 +218,8 @@ sqlite3::ext::fts5::init(&mut db).expect("fts5"); // FTS5 full-text search
 sqlite3::ext::rtree::init(&mut db);           // R-Tree
 sqlite3::ext::rtree::geopoly::init(&mut db);  // Geopoly
 sqlite3::sql::dbstat::register(&mut db);      // the dbstat table
+sqlite3::sql::dbpage::register(&mut db);      // the sqlite_dbpage table
+sqlite3::sql::bytecode_vtab::register(&mut db); // bytecode() and tables_used()
 ```
 
 ## More of the API
@@ -258,7 +264,7 @@ meant for another thread.
 
 ## What differs from C
 
-* Some C features are not ported: the Windows VFS, loadable extensions
+* Some C features are not ported: loadable extensions
   (`sqlite3_load_extension`), the shared cache, memory-mapped I/O,
   application-supplied allocators and mutexes, and the lookaside
   allocator.  For the lookaside allocator, `sqlite3_db_status` reports 0.

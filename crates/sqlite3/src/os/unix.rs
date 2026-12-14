@@ -344,31 +344,12 @@ fn find_create_file_mode(name: &FileName, flags: OpenFlags) -> Result<(u32, u32,
     }
 }
 
-static TEMP_DIRECTORY: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+pub use super::{set_temp_directory, temp_directory};
 static TEMPDIR_MUTEX: Mutex<()> = Mutex::new(());
-
-/// `sqlite3_temp_directory`: the directory for temporary files, tried
-/// before `$SQLITE_TMPDIR`, `$TMPDIR`, `/var/tmp`, `/usr/tmp`, `/tmp`, `.`.
-pub fn set_temp_directory(dir: Option<Vec<u8>>) {
-    *TEMP_DIRECTORY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = dir;
-}
-
-/// `sqlite3_temp_directory` as set (`None`: not set).
-pub fn temp_directory() -> Option<Vec<u8>> {
-    TEMP_DIRECTORY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone()
-}
 
 /// `unixTempFileDir`
 fn temp_file_dir() -> Option<Vec<u8>> {
-    let configured = TEMP_DIRECTORY
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .clone();
+    let configured = temp_directory();
     let env = |k: &str| std::env::var_os(k).map(|v| v.as_bytes().to_vec());
     let candidates = [
         configured,
@@ -1943,7 +1924,7 @@ fn map_regions(
             Some(f) => {
                 let off = (region_size * st.regions.len()) as u64;
                 match SharedMapping::map(f, off, n_map, !st.readonly) {
-                    Ok(m) => ShmMemory::Mapped(m),
+                    Ok(m) => ShmMemory::Mapped(Box::new(m)),
                     Err(e) => {
                         return Err(log_error(
                             ErrorCode::IOERR_SHMMAP,

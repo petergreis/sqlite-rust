@@ -1100,7 +1100,7 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
         }
         typ::TEMP_STORE_DIRECTORY => match zr {
             None => {
-                let d = crate::os::unix::temp_directory();
+                let d = crate::os::temp_directory();
                 return_single_text(p, d.as_deref());
             }
             Some(z) => {
@@ -1118,7 +1118,7 @@ pub fn pragma(p: &mut Parse, id1: &Token, id2: &Token, value: Option<&Token>, mi
                 if p.db.temp_store <= 1 {
                     invalidate_temp_storage(p);
                 }
-                crate::os::unix::set_temp_directory((!z.is_empty()).then(|| z.to_vec()));
+                crate::os::set_temp_directory((!z.is_empty()).then(|| z.to_vec()));
             }
         },
         typ::OPTIMIZE => optimize(p, i_db, z_db.is_some(), zr),

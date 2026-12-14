@@ -23,8 +23,10 @@
 //! Everything here is safe to call.  The rest of the port uses this crate
 //! instead of `unsafe`.
 //!
-//! Only Unix is supported so far.  The Windows equivalents (`LockFileEx`,
-//! `CreateFileMapping`) will be added with the Windows VFS.
+//! On Windows, `win` wraps the Win32 calls of `os_win.c` instead
+//! (`CreateFileW`, `LockFileEx`, `CreateFileMappingW`, ...); the VFS logic
+//! that uses them lives in the main crate, where it is tested against a
+//! simulated Win32 API on every platform.
 
 #![cfg_attr(not(unix), allow(unused))]
 
@@ -32,12 +34,14 @@
 pub mod fs;
 #[cfg(unix)]
 pub mod lock;
+pub mod shared_mem;
 #[cfg(unix)]
 pub mod shm;
 #[cfg(unix)]
 pub mod sync;
-#[cfg(unix)]
 pub mod time;
+#[cfg(any(windows, feature = "win-check"))]
+pub mod win;
 
 /// Byte offsets of the database-file locks, from `os.h`.
 ///

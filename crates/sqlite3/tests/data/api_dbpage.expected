@@ -1,0 +1,288 @@
+## dbpage.sql
+> PRAGMA page_size=1024
+> CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT)
+> WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM s WHERE i<40) INSERT INTO t1 SELECT i, printf('%.*c', 100+i, 'x') FROM s
+> CREATE INDEX t1b ON t1(b)
+> SELECT pgno, length(data), hex(substr(data, 1, 32)), schema FROM sqlite_dbpage ORDER BY pgno
+1|1024|53514C69746520666F726D61742033000400010100402020000000000000000E|main
+2|1024|050000000503E7000000000803FB03F603F103EC03E7008C0000000000000000|main
+3|1024|0D00000008008C000395032902BC024E01DF016F00FE008C0000000000000000|main
+4|1024|0D00000008004C00038D031902A4022E01B7013F00C6004C0000000000000000|main
+5|1024|0D00000007008E0003850309028C020E018F010F008E00000000000000000000|main
+6|1024|0D00000007005600037D02F9027401EE016700DF005600000000000000000000|main
+7|1024|0D00000007002500037602EB025F01D2014400B5002500000000000000000000|main
+8|1024|0D00000003024A00036F02DD024A000000000000000000000000000000000000|main
+9|1024|020000000401EC000000000E03880307027D01EC00FF008D001A720481670178|main
+10|1024|0A00000009001A000396032A02BD024F01E0017000FF008D001A720481670178|main
+11|1024|0A00000008003C00038B0315029E022601AD013300B8003C0000000000000000|main
+12|1024|0A000000070075000382030302830201017E00FA007500000000000000000000|main
+13|1024|0A0000000600C700037902F1026801DE015300C7003A00000000000000000000|main
+14|1024|0A00000006009D00037202E3025301C20130009D000000000000000000000000|main
+> SELECT pgno, hex(substr(data, 1, 16)) FROM sqlite_dbpage WHERE pgno=3
+3|0D00000008008C000395032902BC024E
+> SELECT count(*) FROM sqlite_dbpage WHERE pgno=0
+0
+> SELECT count(*) FROM sqlite_dbpage WHERE pgno=1000
+0
+> SELECT pgno FROM sqlite_dbpage ORDER BY pgno DESC LIMIT 3
+14
+13
+12
+> SELECT pgno FROM sqlite_dbpage('main') WHERE pgno<4
+1
+2
+3
+> SELECT pgno FROM sqlite_dbpage('nosuch')
+> SELECT rowid, pgno FROM sqlite_dbpage WHERE rowid=2
+2|2
+> ATTACH ':memory:' AS aux
+> CREATE TABLE aux.t2(x)
+> INSERT INTO aux.t2 VALUES(1),(2),(3)
+> CREATE TABLE aux.t3(x)
+> CREATE TABLE aux.t4(x)
+> CREATE TABLE aux.t5(x)
+> DROP TABLE aux.t5
+> SELECT pgno, schema, hex(substr(data, 101, 8)) FROM sqlite_dbpage('aux')
+1|aux|0D000000030F9400
+2|aux|0000000000000000
+3|aux|0000000000000000
+4|aux|0000000000000000
+5|aux|0000000000000000
+> SELECT pgno, schema FROM sqlite_dbpage WHERE schema='aux'
+1|aux
+2|aux
+3|aux
+4|aux
+5|aux
+> SELECT count(*) FROM sqlite_dbpage WHERE schema='main'
+14
+> SELECT count(*) FROM sqlite_dbpage s, pragma_database_list d WHERE s.schema=d.name
+19
+> CREATE TABLE copy AS SELECT pgno, data FROM sqlite_dbpage
+> UPDATE sqlite_dbpage SET data=(SELECT data FROM sqlite_dbpage WHERE pgno=3) WHERE pgno=4
+> SELECT hex(substr(data, 1, 16)) FROM sqlite_dbpage WHERE pgno=4
+0D00000008008C000395032902BC024E
+> PRAGMA integrity_check
+*** in database main ***
+Tree 2 page 2 cell 0: Rowid 8 out of order
+> UPDATE sqlite_dbpage SET data=(SELECT data FROM copy WHERE pgno=4) WHERE pgno=4
+> PRAGMA integrity_check
+ok
+> SELECT count(*) FROM t1
+40
+> INSERT INTO sqlite_dbpage(pgno, data) VALUES(5, zeroblob(10))
+ERR 1 bad page value
+> INSERT INTO sqlite_dbpage(pgno, data) VALUES(0, zeroblob(1024))
+ERR 1 bad page number
+> INSERT INTO sqlite_dbpage(pgno, data, schema) VALUES(2, zeroblob(1024), 'nosuch')
+ERR 1 no such schema
+> DELETE FROM sqlite_dbpage WHERE pgno=2
+ERR 1 cannot delete
+> UPDATE sqlite_dbpage SET pgno=pgno+1 WHERE pgno=2
+> SELECT max(pgno) FROM sqlite_dbpage
+32
+> SELECT max(pgno) FROM sqlite_dbpage('aux')
+5
+> BEGIN
+> INSERT INTO sqlite_dbpage(pgno, data, schema) VALUES(5, NULL, 'aux')
+> COMMIT
+> SELECT max(pgno) FROM sqlite_dbpage('aux')
+ERR 11 database disk image is malformed
+> PRAGMA aux.page_count
+ERR 11 database disk image is malformed
+> BEGIN
+> INSERT INTO sqlite_dbpage(pgno, data, schema) VALUES(4, NULL, 'aux')
+ERR 1 failed to open transaction
+> ROLLBACK
+> SELECT max(pgno) FROM sqlite_dbpage('aux')
+ERR 11 database disk image is malformed
+> SAVEPOINT a
+> INSERT INTO sqlite_dbpage(pgno, data, schema) VALUES(3, NULL, 'aux')
+ERR 1 failed to open transaction
+> ROLLBACK TO a
+> RELEASE a
+> SELECT max(pgno) FROM sqlite_dbpage('aux')
+ERR 11 database disk image is malformed
+> INSERT INTO sqlite_dbpage(pgno, data) SELECT pgno, data FROM copy WHERE pgno<=3
+ERR 1 failed to open transaction
+> SELECT hex(substr(data, 1, 16)) FROM sqlite_dbpage WHERE pgno=3
+ERR 11 database disk image is malformed
+> PRAGMA writable_schema=ON
+> CREATE VIRTUAL TABLE temp.dp USING sqlite_dbpage
+> SELECT pgno FROM temp.dp WHERE pgno=1
+1
+> CREATE TRIGGER tr AFTER INSERT ON t1 BEGIN SELECT * FROM sqlite_dbpage; END
+> CREATE VIEW v AS SELECT * FROM sqlite_dbpage
+> SELECT count(*) FROM v
+ERR 1 unsafe use of virtual table "sqlite_dbpage"
+## bytecode.sql
+> CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c)
+> CREATE INDEX t1b ON t1(b)
+> CREATE TABLE t2(x, y)
+> CREATE TRIGGER tr1 AFTER INSERT ON t1 BEGIN INSERT INTO t2 VALUES(new.a, new.b); END
+> SELECT addr, opcode, p1, p2, p3, p4, p5, comment, subprog, nexec, ncycle FROM bytecode('SELECT 1')
+0|Init|0|4|0|NULL|0|NULL|NULL|0|0
+1|Integer|1|1|0|NULL|0|NULL|NULL|0|0
+2|ResultRow|1|1|0|NULL|0|NULL|NULL|0|0
+3|Halt|0|0|0|NULL|0|NULL|NULL|0|0
+4|Goto|0|1|0|NULL|0|NULL|NULL|0|0
+> SELECT * FROM bytecode('SELECT b FROM t1 WHERE b>?')
+0|Init|0|10|0|NULL|0|NULL|NULL|0|0
+1|OpenRead|1|3|0|k(2,,)|0|NULL|NULL|0|0
+2|Variable|1|1|0|NULL|0|NULL|NULL|0|0
+3|IsNull|1|9|0|NULL|0|NULL|NULL|0|0
+4|Affinity|1|1|0|B|0|NULL|NULL|0|0
+5|SeekGT|1|9|1|1|0|NULL|NULL|0|0
+6|Column|1|0|2|NULL|0|NULL|NULL|0|0
+7|ResultRow|2|1|0|NULL|0|NULL|NULL|0|0
+8|Next|1|6|0|NULL|0|NULL|NULL|0|0
+9|Halt|0|0|0|NULL|0|NULL|NULL|0|0
+10|Transaction|0|0|4|0|1|NULL|NULL|0|0
+11|Goto|0|1|0|NULL|0|NULL|NULL|0|0
+> SELECT addr, opcode, p4, subprog FROM bytecode('INSERT INTO t1(b) VALUES(''x'')')
+0|Init|NULL|NULL
+1|OpenWrite|3|NULL
+2|OpenWrite|k(2,,)|NULL
+3|SoftNull|NULL|NULL
+4|String8|x|NULL
+5|NewRowid|NULL|NULL
+6|Affinity|DB|NULL
+7|SCopy|NULL|NULL
+8|IntCopy|NULL|NULL
+9|MakeRecord|NULL|NULL
+10|MakeRecord|NULL|NULL
+11|IdxInsert|2|NULL
+12|Insert|t1|NULL
+13|Program|program|NULL
+14|Halt|NULL|NULL
+15|Transaction|0|NULL
+16|Null|NULL|NULL
+17|Goto|NULL|NULL
+0|Init|-- TRIGGER tr1|TRIGGER tr1
+1|Trace|-- INSERT INTO t2 VALUES(new.a, new.b)|TRIGGER tr1
+2|OpenWrite|2|TRIGGER tr1
+3|Param|NULL|TRIGGER tr1
+4|Param|NULL|TRIGGER tr1
+5|NewRowid|NULL|TRIGGER tr1
+6|MakeRecord|NULL|TRIGGER tr1
+7|Insert|t2|TRIGGER tr1
+8|ResetCount|NULL|TRIGGER tr1
+9|Halt|NULL|TRIGGER tr1
+> SELECT addr, opcode, p4, subprog FROM bytecode('INSERT INTO t1(b) VALUES(''x'')') WHERE subprog IS NULL
+0|Init|NULL|NULL
+1|OpenWrite|3|NULL
+2|OpenWrite|k(2,,)|NULL
+3|SoftNull|NULL|NULL
+4|String8|x|NULL
+5|NewRowid|NULL|NULL
+6|Affinity|DB|NULL
+7|SCopy|NULL|NULL
+8|IntCopy|NULL|NULL
+9|MakeRecord|NULL|NULL
+10|MakeRecord|NULL|NULL
+11|IdxInsert|2|NULL
+12|Insert|t1|NULL
+13|Program|program|NULL
+14|Halt|NULL|NULL
+15|Transaction|0|NULL
+16|Null|NULL|NULL
+17|Goto|NULL|NULL
+> SELECT count(*), count(DISTINCT subprog) FROM bytecode('INSERT INTO t1(b) VALUES(''x'')')
+28|1
+> SELECT rowid, addr FROM bytecode('SELECT 1') LIMIT 3
+1|0
+2|1
+3|2
+> SELECT * FROM tables_used('SELECT * FROM t1, t2 WHERE b=y')
+table|main|t2|0|NULL
+table|main|t1|0|NULL
+index|main|t1b|0|NULL
+> SELECT * FROM tables_used('INSERT INTO t1(b) VALUES(1)')
+table|main|t1|1|NULL
+index|main|t1b|1|NULL
+table|main|t2|1|TRIGGER tr1
+> SELECT * FROM tables_used('INSERT INTO t1(b) VALUES(1)') WHERE subprog IS NULL
+table|main|t1|1|NULL
+index|main|t1b|1|NULL
+> SELECT * FROM tables_used('SELECT b FROM t1 WHERE b=1')
+index|main|t1b|0|NULL
+> SELECT * FROM tables_used('SELECT * FROM sqlite_schema')
+table|main|sqlite_master|0|NULL
+> SELECT * FROM bytecode('SELECT * FROM nosuch')
+ERR 1 argument to bytecode() is not a valid SQL statement
+> SELECT * FROM bytecode(NULL)
+ERR 1 argument to bytecode() is not a valid SQL statement
+> SELECT * FROM bytecode(12)
+ERR 1 argument to bytecode() is not a valid SQL statement
+> SELECT * FROM bytecode
+ERR 1 no query solution
+> SELECT * FROM tables_used
+ERR 1 no query solution
+> CREATE VIRTUAL TABLE b USING bytecode
+ERR 1 no such module: bytecode
+> SELECT opcode FROM bytecode('') LIMIT 1
+ERR 1 argument to bytecode() is not a valid SQL statement
+> SELECT opcode, p4 FROM bytecode('PRAGMA integrity_check') WHERE p4 IS NOT NULL
+IntegrityCk|[4,2,3,1]
+String8|*** in database main ***
+
+String8|wrong # of entries in index 
+String8|t1b
+OpenRead|2
+OpenRead|3
+OpenRead|k(2,,)
+IsType|5
+String8|NUMERIC value in t1.b
+Found|2
+IFindKey|t1b
+String8|index t1b stores an imprecise floating-point value for row 
+String8|row 
+String8| missing from index 
+String8|t1b
+String8|rowid not at end-of-record for row 
+String8| of index 
+OpenRead|5
+IsType|5
+String8|NUMERIC value in sqlite_master.type
+IsType|5
+String8|NUMERIC value in sqlite_master.name
+IsType|5
+String8|NUMERIC value in sqlite_master.tbl_name
+IsType|5
+Affinity|C
+IsType|5
+String8|TEXT value in sqlite_master.rootpage
+IsType|5
+String8|NUMERIC value in sqlite_master.sql
+IntegrityCk|[1]
+String8|*** in database temp ***
+
+String8|wrong # of entries in index 
+OpenRead|5
+IsType|5
+String8|NUMERIC value in sqlite_temp_master.type
+IsType|5
+String8|NUMERIC value in sqlite_temp_master.name
+IsType|5
+String8|NUMERIC value in sqlite_temp_master.tbl_name
+IsType|5
+Affinity|C
+IsType|5
+String8|TEXT value in sqlite_temp_master.rootpage
+IsType|5
+String8|NUMERIC value in sqlite_temp_master.sql
+String8|ok
+String8|database disk image is malformed
+Transaction|1
+Transaction|1
+> SELECT addr, opcode FROM bytecode('SELECT 1; SELECT 2')
+0|Init
+1|Integer
+2|ResultRow
+3|Halt
+4|Goto
+> WITH s(q) AS (VALUES('SELECT 1'),('SELECT 2')) SELECT q, count(*) FROM s, bytecode(s.q) GROUP BY q
+SELECT 1|5
+SELECT 2|5
+> SELECT x.opcode, y.name FROM bytecode('SELECT * FROM t1') x, tables_used('SELECT * FROM t1') y WHERE x.opcode='OpenRead'
+OpenRead|t1

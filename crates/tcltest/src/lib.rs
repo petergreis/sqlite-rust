@@ -571,7 +571,9 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
                     }
                     sqlite3::ext::rtree::init(&mut db);
                     sqlite3::ext::rtree::geopoly::init(&mut db);
+                    sqlite3::sql::dbpage::register(&mut db);
                     sqlite3::sql::dbstat::register(&mut db);
+                    sqlite3::sql::bytecode_vtab::register(&mut db);
                     // The auto-extension (autoinstall_test_functions).
                     if st.borrow().autoinstall {
                         testfunc::register(&mut db);

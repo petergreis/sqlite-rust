@@ -14,11 +14,13 @@ path = "src/lib.rs"
 [features]
 # Simulated I/O errors for the TCL tests (os::simulate).
 simulate-io-errors = []
+# Compile the Windows-only code on other platforms, to type-check it.
+win-check = ["sqlite3-os-sys/win-check"]
 
 [lints]
 workspace = true
 
-[target.'cfg(unix)'.dependencies]
+[dependencies]
 sqlite3-os-sys = { path = "../os-sys", version = "0.1" }
 
 [dev-dependencies]

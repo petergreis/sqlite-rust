@@ -1,0 +1,43 @@
+# The Windows VFS (crates/sqlite3/src/os/win.rs, crates/os-sys/src/win.rs).
+#
+# Its logic is unit-tested on every platform against a simulated Win32 API,
+# but the real Win32 calls can only be compiled and run on Windows, here.
+name: windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy (sqlite3, os-sys)
+        run: cargo clippy -p sqlite3 -p sqlite3-os-sys --all-targets --release -- -D warnings
+      - name: os-sys tests
+        run: cargo test -p sqlite3-os-sys --release
+      - name: Windows VFS (simulated and real)
+        run: |
+          cargo test -p sqlite3 --release --lib os::
+          cargo test -p sqlite3 --release --test os_win
+      # The rest of the suite was written on Unix; failures here are
+      # portability work still to do, so they do not fail the job yet.
+      - name: Full sqlite3 test suite (informational)
+        continue-on-error: true
+        run: cargo test -p sqlite3 --release --no-fail-fast
+
+  # Type-check the Windows-only code on Linux too.
+  win-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - run: cargo clippy -p sqlite3 -p sqlite3-os-sys --features sqlite3/win-check,sqlite3-os-sys/win-check --all-targets -- -D warnings
+      - run: cargo test -p sqlite3 --release --lib os::win

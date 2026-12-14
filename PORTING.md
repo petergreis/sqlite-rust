@@ -103,7 +103,7 @@ converted TCL test cases.
 | `os_unix.c` | 8589 | `os/unix.rs` | ✅ | The `unix`, `unix-none` and `unix-excl` VFSes: the POSIX lock state machine with per-inode sharing between connections, deferred closing and reuse of descriptors, `-shm` WAL index (dead-man switch, region mapping, slot locks, heap memory for `unix-excl`), `open` with C's read-only fallback and journal permissions/ownership, `O_TMPFILE` temp files on Linux, delete with directory sync, `access`, `full_pathname` with symlink resolution, temp names, randomness, sleep, time.  Not ported: the dot-file/flock/AFP/NFS/proxy locking styles and memory-mapped I/O (see "Deliberate differences"). |
 | `memjournal.c` | 440 | `os/memjournal.rs` | ✅ | In-memory journal with spill-to-file, as an enum that switches from memory to a real file. |
 | (`sqlite3_log`) | | `log.rs` | ✅ | The log hook, needed by the VFS's warnings. |
-| `os_win.c` | 5370 | | ⬜ | Windows VFS. |
+| `os_win.c` | 5370 | `os/win.rs`, `os-sys/src/win.rs` | 🟨 | The `win32`, `win32-longpath`, `win32-none` and `win32-longpath-none` VFSes: the `LockFileEx` lock state machine (with the three tries at the PENDING byte), the anti-virus retry loop (`winRetryIoerr`, `SQLITE_FCNTL_WIN32_AV_RETRY`), `CreateFileW` with the share modes, `exclusive=` URI and read-only fallback, delete-on-close temp files and `winGetTempname`, `winDelete`/`winAccess` with retries, `winFullPathname` with `sqlite3_data_directory`, the `-shm` WAL index (one node per file per process, the DMS protocol with the zero-the-header fallback when the file is still mapped, `CreateFileMappingW` views at allocation-granularity boundaries, per-connection lock handles, and the shared-handle locking for UNC paths and network drives), randomness, sleep, time, `localtime` (`_localtime64_s`).  The logic is written against a `WinApi` trait (one method per Win32 call) and unit-tested on every platform against a simulated Win32 file system; the real calls are in `os-sys` and **have only been type-checked, not run**: they need Windows (see `.github/workflows/windows.yml`).  Not ported: memory-mapped I/O, `WIN32_GET/SET_HANDLE`, the ANSI/Win9x/WinCE/WinRT/Cygwin paths. |
 | `memdb.c` | 937 | `os/memdb.rs`, `serialize.rs` | ✅ | The memdb VFS (private and `/`-named shared stores, its locks, `SQLITE_FCNTL_SIZE_LIMIT`), `sqlite3_serialize` and `sqlite3_deserialize` (Phase 7). |
 | `os_kv.c` | 1097 | | ⬜ | Key-value VFS for WASM; low priority. |
 
@@ -201,7 +201,7 @@ integrity check, and the rest.
 | `btree.c`: integrity check, incremental blob I/O, row transfer, the rest | `btree/check.rs`, `btree/write.rs`, `btree/mod.rs` | ✅ | `sqlite3BtreeIntegrityCheck` (messages word for word), `PutData` and incremental-blob cursors (with their invalidation), `TransferRow` and `BTREE_PREFORMAT` inserts, `SQLITE_DIRECT_OVERFLOW_READ`, `SetVersion`, `NewDb`, `SecureDelete`, `Checkpoint`, `MaxPageCount`, `ClearCache` and the small accessors. |
 | `btree.c`: shared cache (`LockTable`, `SchemaLocked`, `Sharable`) | | ➖ | Not ported (proposed; see open decision 5): each connection has its own b-tree.  The connection layer (Phase 7) answers these as a C build without shared cache does. |
 | `btmutex.c` | | ➖ | Only needed for shared cache. |
-| `dbpage.c` | | ⬜ | Virtual table. |
+| `dbpage.c` | 505 | `sql/dbpage.rs` | ✅ | The `sqlite_dbpage` virtual table, read and written (page writes, truncation by inserting NULL, `schema=`); registered with `sql::dbpage::register`.  Tested by `tests/api_dbpage.rs` against `tools/golden/api_dbpage.c` and by the TCL suite (`dbpage`, `dbpagefault`, `resetdb`, `corruptK`, ...). |
 | `dbstat.c` | 906 | `sql/dbstat.rs` | ✅ | The `dbstat` virtual table (Phase 9); registered with `sql::dbstat::register`. |
 
 How the structures map:
@@ -374,7 +374,7 @@ Phase 8).
 | `vdbesort.c` | `vdbe/sort.rs` | ✅ | The single-threaded external merge sort: records kept in memory up to C's threshold (the main database's cache size, at least `szPma` pages, with C's per-record accounting), sorted with C's bottom-up merge sort and spilled to a temporary file as PMAs; at rewind an in-memory sort or a merge through a tree of merge engines of at most 16 inputs, built as `vdbeSorterMergeTreeBuild` builds it; `sqlite3VdbeSorterCompare`. |
 | `vdbeblob.c` | `vdbe/blob.rs` | ✅ | Step 4b: `Blob` (`sqlite3_blob`): `open` builds and runs C's six-instruction program (transaction, table lock, cursor, seek, a read of one column past the end to parse the header, result row) and borrows its cursor; `read`, `write` (through `sqlite3BtreePayloadChecked` and `sqlite3BtreePutData`), `reopen` (backing the program up to its seek), `bytes`, `close`; the schema-change retry; invalidation by changes to the row (`SQLITE_ABORT`).  Finding the table and column by name and refusing views, virtual tables, tables without rowid or with generated columns and unwritable columns need the schema: until Phase 6 the caller passes what that finds (`BlobTable`). |
 | `vdbetrace.c` | `vdbe/trace.rs` | ✅ | `sqlite3VdbeExpandSql` (`Statement::expanded_sql`, the legacy trace hook), with `sqlite3_trace_v2`, `sqlite3_trace` and `sqlite3_profile` (Phase 7). |
-| `vdbevtab.c` | | ⬜ | With virtual tables (Phase 8). |
+| `vdbevtab.c` | `sql/bytecode_vtab.rs` | ✅ | The `bytecode()` and `tables_used()` table-valued functions (with `sqlite3VdbeNextOpcode`'s tables-used mode in `Lister::next_opcode_mode`); registered with `sql::bytecode_vtab::register`.  A statement is given as SQL text only: C's "stmt-pointer" has no counterpart in this API.  The comment column is NULL, as without `SQLITE_ENABLE_EXPLAIN_COMMENTS`.  Tested by `tests/api_dbpage.rs`. |
 
 Checks for step 1:
 
@@ -1776,7 +1776,8 @@ port (`tools/tcltest/README.md`):
 The recording covers the 1,198 files of `test/` (all but `bigsort.test`)
 the 27 R-Tree and Geopoly files of `ext/rtree` and the 148 FTS5 files of
 `ext/fts5/test` (1,373 logs), with the C library built with FTS3, FTS4,
-FTS5, R-Tree and Geopoly as the port has them (the FTS3 and FTS4 tests are
+FTS5, R-Tree, Geopoly, `dbstat`, `sqlite_dbpage` and `bytecode()` as the
+port has them (the FTS3 and FTS4 tests are
 in `test/`).  The harness has
 the database commands of `tclsqlite.c` (with the authorizer, backup,
 restore, serialize and deserialize) and, from `test1.c`, the statement API
@@ -1981,10 +1982,15 @@ that inject I/O errors was replayed: 111 match to their end.  The others
 stop where the shared cache (`pagerfault-36`, left out on purpose), the
 order of a live backup's writes (`backup_ioerr`, see "Deliberate
 differences") or memory-mapped I/O (`mmap1`, `mmapfault`) comes in, and
-`corruptC` matches 1,161,747 of its 1,575,020 frames: there, after a
-rollback on a corrupt file, C's integrity check starts its report at
-another row than the port's (and than C's own on a new connection).  Still
-open.
+`corruptC` stops where C's own results are not fixed: on some corrupt
+files C's answer depends on what memory it is given held before.  In
+the latest recording it parts from the port at frame 698,551, where
+`SELECT count(*) FROM t1 WHERE x>13` gives 57 in C and 55 in the port.
+The same file in a new C process gives 55, and with `MALLOC_PERTURB_` C
+gives 57 when fresh allocations are zeroes and 55 when they are filled
+with other bytes; valgrind and ASan report nothing.  (An earlier
+recording parted at frame 1,161,747, another such place.)  This is not
+a difference of the port, and the capped log replays to its end.
 All logs of the suite but six replay to their end:
 
 * `dbstatus` and `lookaside`: the port has no lookaside allocator and does
@@ -2414,7 +2420,9 @@ if a fix no longer applies, which flags when upstream has changed the code.
    and one unsafe operation per block.  The main `sqlite3` crate keeps
    `unsafe` forbidden.  Tests start separate processes and check locks in
    both directions against C SQLite (through Python's `sqlite3` module).
-   Windows equivalents come with the Windows VFS.
+   On Windows the crate wraps the Win32 calls (`windows-sys`) the same
+   way; its `win-check` feature compiles them on other platforms so they
+   can at least be type-checked there.
 2. ~~Parser generation.~~  **Decided (2026-12-08):** neither a Rust
    template for Lemon nor tables ported once by hand: `run.sh` runs C's own
    Lemon on `parse.y` and `mkparser.py` copies the tables from the

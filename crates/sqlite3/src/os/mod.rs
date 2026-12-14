@@ -34,6 +34,7 @@ pub(crate) mod shm_region;
 pub mod simulate;
 #[cfg(unix)]
 pub mod unix;
+pub mod win;
 
 pub use shm_region::ShmRegion;
 
@@ -327,6 +328,43 @@ pub fn bytes_to_path(b: &[u8]) -> &std::path::Path {
     std::path::Path::new(std::ffi::OsStr::from_bytes(b))
 }
 
+static TEMP_DIRECTORY: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+static DATA_DIRECTORY: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+/// `sqlite3_temp_directory`: the directory for temporary files, tried
+/// first by the VFSes (on Unix before `$SQLITE_TMPDIR`, `$TMPDIR`,
+/// `/var/tmp`, `/usr/tmp`, `/tmp`, `.`; on Windows before `GetTempPathW`).
+pub fn set_temp_directory(dir: Option<Vec<u8>>) {
+    *TEMP_DIRECTORY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = dir;
+}
+
+/// `sqlite3_temp_directory` as set (`None`: not set).
+pub fn temp_directory() -> Option<Vec<u8>> {
+    TEMP_DIRECTORY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+/// `sqlite3_data_directory`: on Windows, relative database names are
+/// taken relative to this directory instead of the current one
+/// (`sqlite3_win32_set_directory(SQLITE_WIN32_DATA_DIRECTORY_TYPE, ..)`).
+pub fn set_data_directory(dir: Option<Vec<u8>>) {
+    *DATA_DIRECTORY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = dir;
+}
+
+/// `sqlite3_data_directory` as set.
+pub fn data_directory() -> Option<Vec<u8>> {
+    DATA_DIRECTORY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
 /// `getSafetyLevel(z, omitFull, dflt)` from `pragma.c`.
 pub fn get_safety_level(z: &[u8], omit_full: bool, dflt: u8) -> u8 {
     use crate::util::ctype::is_digit;
@@ -602,13 +640,22 @@ fn vfs_list() -> std::sync::MutexGuard<'static, Vec<Arc<dyn Vfs>>> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The platform's VFSes, default first.
+fn builtin_vfses() -> Vec<Arc<dyn Vfs>> {
+    #[cfg(unix)]
+    return unix::builtin_vfses().into();
+    #[cfg(all(windows, not(unix)))]
+    return win::builtin_vfses().into();
+    #[cfg(not(any(unix, windows)))]
+    return Vec::new();
+}
+
 /// `sqlite3_os_init`: register the built-in VFSes.  Runs once; called
 /// automatically by the registry functions.
 pub fn os_init() {
     OS_INIT.call_once(|| {
         let mut list = vfs_list();
-        #[cfg(unix)]
-        for (i, v) in unix::builtin_vfses().into_iter().enumerate() {
+        for (i, v) in builtin_vfses().into_iter().enumerate() {
             register_locked(&mut list, v, i == 0);
         }
         // sqlite3MemdbInit: the memdb VFS, over the default one.
@@ -626,8 +673,7 @@ pub fn os_init() {
 pub fn os_reinit() {
     os_init();
     let mut list = vfs_list();
-    #[cfg(unix)]
-    for (i, v) in unix::builtin_vfses().into_iter().enumerate() {
+    for (i, v) in builtin_vfses().into_iter().enumerate() {
         let v = list
             .iter()
             .find(|x| x.name() == v.name())
@@ -756,7 +802,12 @@ pub fn localtime(t: i64) -> Option<sqlite3_os_sys::time::LocalTime> {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match alt {
         Some(f) => f(t),
+        #[cfg(unix)]
         None => sqlite3_os_sys::time::localtime(t),
+        #[cfg(all(windows, not(unix)))]
+        None => sqlite3_os_sys::win::localtime(t),
+        #[cfg(not(any(unix, windows)))]
+        None => gmtime(t),
     }
 }
 
@@ -805,6 +856,17 @@ pub fn test_current_time() -> Option<i64> {
 #[cfg(unix)]
 pub fn read_dir_raw(path: &std::path::Path) -> std::io::Result<Vec<Vec<u8>>> {
     sqlite3_os_sys::fs::read_dir_raw(path)
+}
+
+/// The names in directory `path`, as UTF-8 (with `.` and `..`, as
+/// `readdir` lists them on Unix).
+#[cfg(not(unix))]
+pub fn read_dir_raw(path: &std::path::Path) -> std::io::Result<Vec<Vec<u8>>> {
+    let mut v = vec![b".".to_vec(), b"..".to_vec()];
+    for e in std::fs::read_dir(path)? {
+        v.push(e?.file_name().to_string_lossy().into_owned().into_bytes());
+    }
+    Ok(v)
 }
 
 #[cfg(test)]

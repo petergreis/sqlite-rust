@@ -163,6 +163,8 @@ Conventions:
 | R-Tree (`SQLITE_ENABLE_RTREE`) | `ext::rtree::init(&mut db)`; `Connection::rtree_geometry_callback`, `Connection::rtree_query_callback` |
 | Geopoly (`SQLITE_ENABLE_GEOPOLY`) | `ext::rtree::geopoly::init(&mut db)` |
 | `dbstat` (`SQLITE_ENABLE_DBSTAT_VTAB`) | `sql::dbstat::register(&mut db)` |
+| `sqlite_dbpage` (`SQLITE_ENABLE_DBPAGE_VTAB`) | `sql::dbpage::register(&mut db)` |
+| `bytecode()`, `tables_used()` (`SQLITE_ENABLE_BYTECODE_VTAB`) | `sql::bytecode_vtab::register(&mut db)` |
 | JSON, `carray()` | built in |
 
 ## Not available
@@ -174,6 +176,7 @@ Conventions:
   `sqlite3_enable_shared_cache`, `sqlite3_unlock_notify`, snapshots,
   `sqlite3_get_table`, `sqlite3_next_stmt`, `sqlite3_stmt_scanstatus`.
 * `sqlite3_free`, `sqlite3_malloc` and friends: Rust owns the memory.
-* The Windows VFS.
+* The Windows VFS is ported but has not been run on Windows yet (see
+  PORTING.md).
 
 [PORTING.md](../PORTING.md) has the full status of the port.

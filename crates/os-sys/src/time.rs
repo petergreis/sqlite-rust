@@ -21,6 +21,7 @@ pub struct LocalTime {
 
 /// `localtime_r(&t, &tm)`: the local time of `t` seconds since 1970, or
 /// `None` if the system cannot say (`osLocaltime` failing).
+#[cfg(unix)]
 pub fn localtime(t: i64) -> Option<LocalTime> {
     let t: libc::time_t = libc::time_t::try_from(t).ok()?;
     // SAFETY: a zeroed `struct tm` is a valid value of the C struct (all
@@ -42,7 +43,7 @@ pub fn localtime(t: i64) -> Option<LocalTime> {
     })
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     #[test]
     fn epoch_is_1970_or_1969() {

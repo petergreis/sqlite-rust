@@ -6,8 +6,10 @@ ported from is in `../sqlite-src-3540100`.
 **Status: the library is complete for Unix (phases 1 to 8 of
 [PORTING.md](PORTING.md)); Phase 9, running SQLite's TCL test suite
 against it, is under way.**  The SQL engine, the b-tree, the pager and WAL,
-the Unix VFS, JSON, FTS3/FTS4, FTS5, R-Tree, Geopoly, `dbstat` and `carray()` are
-ported.  The files the port writes are byte-identical to C's, and it shares
+the Unix VFS, the Windows VFS (tested so far only against a simulated
+Win32 API; see `.github/workflows/windows.yml`), JSON, FTS3/FTS4, FTS5, R-Tree, Geopoly, `dbstat`,
+`sqlite_dbpage`, `bytecode()` and `carray()` are ported.  The files the
+port writes are byte-identical to C's, and it shares
 live databases with C SQLite processes.  About 760,000 test cases of
 SQLite's own TCL suite (with its FTS3, R-Tree and FTS5 tests) run through a C
 build and this port of the same test server, and every reply is compared.  For 21,500 statements taken from SQLite's
@@ -53,6 +55,8 @@ crates/sqlite3/             the library (no unsafe)
   tests/golden_*.rs         compare with output from the C functions
   tests/tcl_*.rs            ports of test/*.test
   tests/os_unix.rs          Unix VFS, incl. locking against C SQLite
+  src/os/win.rs, win/tests.rs   Windows VFS, tested against a simulated Win32 API
+  tests/os_win.rs           Windows VFS on real Windows (CI only)
   tests/pager_interop.rs    pager/WAL sharing real databases with C SQLite
   tests/data/               golden data (generated)
 crates/tcltest/             the TCL suite's test server on the port, and its replay test
