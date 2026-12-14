@@ -9,7 +9,7 @@
 use std::sync::Arc;
 
 use super::mem::{flags as mf, Mem};
-use super::record::{serial_get, serial_type_len, KeyInfo};
+use super::record::{serial_get_into, serial_type_len, KeyInfo};
 use crate::btree::{Btree, CursorId};
 use crate::connection::Db;
 use crate::error::{ErrorCode, Result};
@@ -112,9 +112,14 @@ pub struct VdbeCursor {
     pub cache_status: u32,
     /// `payloadSize`
     pub payload_size: u32,
-    /// `aRow`/`szRow`: the record bytes available without reading
-    /// overflow pages (`None` when the header itself overflows).
-    pub row: Option<Vec<u8>>,
+    /// `szRow`: how many bytes of the record are available without
+    /// reading overflow pages (`None` when the header itself overflows).
+    /// As C's `aRow`, they are read in place: from the cursor's page, or a
+    /// pseudo-cursor's register.
+    pub row_len: Option<u32>,
+    /// Where those bytes are, for a b-tree cursor: the page and the offset
+    /// of the payload on it.
+    pub row_at: (Option<crate::pcache::PageId>, u32),
     /// `iHdrOffset`
     pub i_hdr_offset: u32,
     /// `nHdrParsed`
@@ -152,12 +157,32 @@ impl VdbeCursor {
             mask_used: 0,
             cache_status: CACHE_STALE,
             payload_size: 0,
-            row: None,
+            row_len: None,
+            row_at: (None, 0),
             i_hdr_offset: 0,
             n_hdr_parsed: 0,
             a_type: vec![0; n_field],
             a_offset: vec![0; n_field + 1],
         }
+    }
+
+    /// [`VdbeCursor::new`] reusing the header arrays of a closed cursor
+    /// from `pool` (C allocates cursors in a register, reusing its memory).
+    pub fn pooled(
+        pool: &mut Vec<(Vec<u32>, Vec<u32>)>,
+        kind: CurKind,
+        n_field: usize,
+    ) -> VdbeCursor {
+        let mut c = VdbeCursor::new(kind, 0);
+        let (mut t, mut o) = pool.pop().unwrap_or_default();
+        t.clear();
+        t.resize(n_field, 0);
+        o.clear();
+        o.resize(n_field + 1, 0);
+        c.n_field = n_field;
+        c.a_type = t;
+        c.a_offset = o;
+        c
     }
 
     /// The b-tree cursor, for a b-tree cursor.
@@ -243,14 +268,38 @@ pub struct ColumnArgs<'a> {
     pub limit: i64,
 }
 
-/// `OP_Column` for cursor `c`: returns the column's value.  `pseudo_row`
-/// is the record in a pseudo-cursor's register.
+/// The record bytes on hand (C's `aRow`): a pseudo-cursor's register, or
+/// the local payload on the cursor's page.
+fn row_bytes<'a>(
+    c: &VdbeCursor,
+    bt: &'a mut Option<&mut Btree>,
+    pseudo_row: Option<&'a [u8]>,
+) -> &'a [u8] {
+    match (c.kind, pseudo_row, c.row_at.0) {
+        (CurKind::Pseudo, Some(r), _) => r,
+        (_, _, Some(page)) => {
+            let start = c.row_at.1 as usize;
+            let len = c.row_len.unwrap_or(0) as usize;
+            &bt.as_deref_mut().expect("a b-tree cursor").page_bytes(page)[start..start + len]
+        }
+        _ => {
+            let (_, cur) = c.bt_cursor().expect("a b-tree cursor");
+            bt.as_deref_mut()
+                .expect("a b-tree cursor")
+                .payload_fetch(cur)
+        }
+    }
+}
+
+/// `OP_Column` for cursor `c`: puts the column's value in `out` (reusing
+/// its buffer).  `pseudo_row` is the record in a pseudo-cursor's register.
 pub fn column(
     c: &mut VdbeCursor,
     mut bt: Option<&mut Btree>,
     pseudo_row: Option<&[u8]>,
     a: &ColumnArgs<'_>,
-) -> std::result::Result<Mem, ColumnErr> {
+    out: &mut Mem,
+) -> std::result::Result<(), ColumnErr> {
     let p2 = a.p2;
     // A record just loaded whose header is all in the local payload: C
     // jumps straight into the header loop (op_column_read_header), which
@@ -265,9 +314,12 @@ pub fn column(
                 match (c.kind, pseudo_row) {
                     (CurKind::Pseudo, Some(r)) if c.seek_result > 0 => {
                         c.payload_size = r.len() as u32;
-                        c.row = Some(r.to_vec());
+                        c.row_len = Some(r.len() as u32);
                     }
-                    _ => return Ok(Mem::null()),
+                    _ => {
+                        out.reset();
+                        return Ok(());
+                    }
                 }
             } else {
                 let bt = bt.as_deref_mut().expect("a b-tree cursor");
@@ -278,27 +330,32 @@ pub fn column(
                     handle_moved_cursor(c, bt)?;
                     continue 'restart;
                 }
-                c.payload_size = bt.payload_size(cur);
-                c.row = Some(bt.payload_fetch(cur).to_vec());
-                hdr_varint = Some(bt.payload_header_varint(cur));
+                let (size, local, hdr, page, start) = bt.row_load(cur);
+                c.payload_size = size;
+                c.row_len = Some(local);
+                c.row_at = (Some(page), start);
+                hdr_varint = Some(hdr);
             }
             c.cache_status = a.cache_ctr;
-            let row = c.row.as_ref().expect("just set");
+            let row_len = c.row_len.expect("just set");
             let (hdr, n) = match hdr_varint {
                 Some(v) => v,
-                None if row.first().copied().unwrap_or(0) < 0x80 => {
-                    (u32::from(row.first().copied().unwrap_or(0)), 1)
-                }
                 None => {
-                    let (v, n) = crate::util::varint::get_varint32(row);
-                    (v, n as u32)
+                    // (A pseudo-cursor's record.)
+                    let row = pseudo_row.unwrap_or(&[]);
+                    if row.first().copied().unwrap_or(0) < 0x80 {
+                        (u32::from(row.first().copied().unwrap_or(0)), 1)
+                    } else {
+                        let (v, n) = crate::util::varint::get_varint32(row);
+                        (v, n as u32)
+                    }
                 }
             };
             c.a_offset[0] = hdr;
             c.i_hdr_offset = n;
             c.n_hdr_parsed = 0;
-            if (row.len() as u32) < hdr {
-                c.row = None;
+            if row_len < hdr {
+                c.row_len = None;
                 if hdr > 98307 || hdr > c.payload_size {
                     return Err(ColumnErr::Corrupt);
                 }
@@ -319,14 +376,13 @@ pub fn column(
         if c.i_hdr_offset < c.a_offset[0] || fresh {
             // Read more of the header.
             let owned;
-            let z: &[u8] = match &c.row {
-                Some(r) => r,
-                None => {
-                    let bt = bt.as_deref_mut().expect("a b-tree cursor");
-                    let (_, cur) = c.bt_cursor().expect("a b-tree cursor");
-                    owned = bt.payload_zero_offset(cur, c.a_offset[0])?;
-                    &owned
-                }
+            let z: &[u8] = if c.row_len.is_some() {
+                row_bytes(c, &mut bt, pseudo_row)
+            } else {
+                let bt = bt.as_deref_mut().expect("a b-tree cursor");
+                let (_, cur) = c.bt_cursor().expect("a b-tree cursor");
+                owned = bt.payload_zero_offset(cur, c.a_offset[0])?;
+                &owned
             };
             let mut i = c.n_hdr_parsed as usize;
             let mut offset64 = u64::from(c.a_offset[i]);
@@ -364,10 +420,11 @@ pub fn column(
             c.i_hdr_offset = h as u32;
         }
         if c.n_hdr_parsed as usize <= p2 {
-            return Ok(match a.default {
-                Some(m) => m.clone(),
-                None => Mem::null(),
-            });
+            match a.default {
+                Some(m) => out.clone_from(m),
+                None => out.reset(),
+            }
+            return Ok(());
         }
         c.a_type[p2]
     } else {
@@ -376,29 +433,29 @@ pub fn column(
 
     let start = c.a_offset[p2] as usize;
     let end = c.a_offset[p2 + 1] as usize;
-    match &c.row {
-        Some(row) if row.len() >= end => {
+    match c.row_len {
+        Some(n) if n as usize >= end => {
             // In the local payload.
-            let mut m = match t {
+            let row = row_bytes(c, &mut bt, pseudo_row);
+            match t {
                 10 => {
-                    let mut m = Mem::null();
-                    m.flags = mf::NULL | mf::ZERO;
-                    m.n_zero = 0;
-                    m
+                    out.reset();
+                    out.flags = mf::NULL | mf::ZERO;
+                    out.n_zero = 0;
                 }
                 t if t >= 12 => {
                     let len = ((t - 12) / 2) as i64;
                     if len > a.limit {
                         return Err(ColumnErr::TooBig);
                     }
-                    serial_get(row, start, t, a.enc)
+                    serial_get_into(row, start, t, a.enc, out);
                 }
-                _ => serial_get(row, start, t, a.enc),
-            };
-            if t >= 12 {
-                m.enc = a.enc;
+                _ => serial_get_into(row, start, t, a.enc, out),
             }
-            Ok(m)
+            if t >= 12 {
+                out.enc = a.enc;
+            }
+            Ok(())
         }
         _ => {
             // On overflow pages.
@@ -411,9 +468,9 @@ pub fn column(
                 // fixed table rather than the overflow pages.
                 let len = serial_type_len(t) as usize;
                 let dummy = vec![0u8; len];
-                let mut m = serial_get(&dummy, 0, t, a.enc);
-                m.enc = a.enc;
-                return Ok(m);
+                serial_get_into(&dummy, 0, t, a.enc, out);
+                out.enc = a.enc;
+                return Ok(());
             }
             let len = serial_type_len(t);
             if i64::from(len) > a.limit {
@@ -430,9 +487,9 @@ pub fn column(
             }
             let mut buf = vec![0u8; len as usize];
             bt.payload(cur, start as u32, &mut buf)?;
-            let mut m = serial_get(&buf, 0, t, a.enc);
-            m.enc = a.enc;
-            Ok(m)
+            serial_get_into(&buf, 0, t, a.enc, out);
+            out.enc = a.enc;
+            Ok(())
         }
     }
 }

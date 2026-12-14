@@ -735,10 +735,12 @@ pub(crate) fn like_func_with(
         } else {
             escape = info.match_set;
         }
-        let b = text(&mut argv[0]);
-        let a = text(&mut argv[1]);
+        // (Both read in place: no copies.)
+        let (pat, rest) = argv.split_at_mut(1);
+        let b = pat[0].value_text(UTF8);
+        let a = rest[0].value_text(UTF8);
         if let (Some(a), Some(b)) = (a, b) {
-            let r = pattern_compare(cstr(&b), cstr(&a), &info, escape);
+            let r = pattern_compare(cstr(b), cstr(a), &info, escape);
             ctx.result_int(i64::from(r == MATCH));
         }
     }

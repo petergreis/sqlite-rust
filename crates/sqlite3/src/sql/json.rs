@@ -4,9 +4,9 @@
 //! they all work in.  The table-valued `json_each()` and `json_tree()`
 //! come with virtual tables (Phase 8).
 //!
-//! C keeps a per-statement cache of the last few texts parsed
-//! (`jsonCacheSearch`); it only saves time, so the port parses each
-//! argument afresh.
+//! As C, a statement keeps a cache of the last few texts it parsed
+//! (`jsonCacheSearch`), so a document used by several calls on a row is
+//! parsed once.
 
 use std::sync::Arc;
 
@@ -74,6 +74,53 @@ const JSON_MAX_DEPTH: u32 = 1000;
 
 // `jsonParseFuncArg` flags.
 const JSON_KEEPERROR: u32 = 0x02;
+const JSON_NOCACHE: u32 = 0x04;
+
+/// `JSON_CACHE_ID`: the statement's auxiliary data holding the cache.
+const JSON_CACHE_ID: i32 = -429938;
+/// `JSON_CACHE_SIZE`
+const JSON_CACHE_SIZE: usize = 4;
+
+/// `JsonCache`: the successful parses of the last few texts, oldest
+/// first.  A hit gives a copy of the parse, which is what parsing the
+/// text again would give.
+#[derive(Default)]
+struct JsonCache {
+    a: Vec<JsonParse>,
+}
+
+/// `jsonCacheSearch`: the parse of `z` (the text of a TEXT argument), if
+/// cached; it becomes the most recently used entry.
+fn cache_search(ctx: &mut FuncContext<'_>, z: &[u8]) -> Option<JsonParse> {
+    let c = ctx
+        .get_auxdata(JSON_CACHE_ID)?
+        .downcast_mut::<JsonCache>()?;
+    let i =
+        c.a.iter()
+            .position(|p| p.n_json as usize == z.len() && p.json.get(..z.len()) == Some(z))?;
+    let e = c.a.remove(i);
+    let copy = e.clone();
+    c.a.push(e);
+    Some(copy)
+}
+
+/// `jsonCacheInsert`: remember the parse `p` of a text, expelling the
+/// least recently used entry when full.
+fn cache_insert(ctx: &mut FuncContext<'_>, p: &JsonParse) {
+    if ctx.get_auxdata(JSON_CACHE_ID).is_none() {
+        ctx.set_auxdata(JSON_CACHE_ID, Box::new(JsonCache::default()));
+    }
+    let Some(c) = ctx
+        .get_auxdata(JSON_CACHE_ID)
+        .and_then(|d| d.downcast_mut::<JsonCache>())
+    else {
+        return;
+    };
+    if c.a.len() >= JSON_CACHE_SIZE {
+        c.a.remove(0);
+    }
+    c.a.push(p.clone());
+}
 
 /// `JSON_INVALID_CHAR`
 const JSON_INVALID_CHAR: u32 = 0x99999;
@@ -1143,15 +1190,11 @@ impl JsonParse {
         let c_delim = self.zc(i);
         let mut j = i + 1;
         loop {
-            if is_ok(self.zc(j)) {
-                if !is_ok(self.zc(j + 1)) {
-                    j += 1;
-                } else if !is_ok(self.zc(j + 2)) {
-                    j += 2;
-                } else {
-                    j += 3;
-                    continue;
-                }
+            // Skip the ordinary characters (C: three at a time; here over
+            // the slice, which ends where C's NUL is).
+            {
+                let rest = self.json.get(j as usize..).unwrap_or(&[]);
+                j += rest.iter().take_while(|&&b| is_ok(b)).count() as u32;
             }
             let mut c = self.zc(j);
             if c == c_delim {
@@ -1198,8 +1241,10 @@ impl JsonParse {
             }
             j += 1;
         }
-        let s = self.json[(i + 1) as usize..j as usize].to_vec();
-        self.append_node(opcode, u64::from(j - 1 - i), Some(&s));
+        // (Straight from the text: the input and the blob are separate.)
+        append_header(&mut self.blob, opcode, u64::from(j - 1 - i));
+        self.blob
+            .extend_from_slice(&self.json[(i + 1) as usize..j as usize]);
         i64::from(j) + 1
     }
 
@@ -1334,8 +1379,9 @@ impl JsonParse {
         if self.zc(i) == b'+' {
             i += 1;
         }
-        let s = self.json[i as usize..j as usize].to_vec();
-        self.append_node(JSONB_INT + t, u64::from(j - i), Some(&s));
+        append_header(&mut self.blob, JSONB_INT + t, u64::from(j - i));
+        self.blob
+            .extend_from_slice(&self.json[i as usize..j as usize]);
         i64::from(j)
     }
 
@@ -2369,6 +2415,13 @@ fn parse_func_arg(ctx: &mut FuncContext<'_>, arg: &mut Mem, flgs: u32) -> Option
     if e_type == NULL {
         return None;
     }
+    if flgs & JSON_NOCACHE == 0 && e_type == TEXT {
+        if let Some(z) = arg.value_text(Encoding::Utf8) {
+            if let Some(p) = cache_search(ctx, z) {
+                return Some(p);
+            }
+        }
+    }
     let mut p = JsonParse::default();
     if e_type == BLOB && arg_is_jsonb(arg, &mut p) {
         return Some(p);
@@ -2391,6 +2444,7 @@ fn parse_func_arg(ctx: &mut FuncContext<'_>, arg: &mut Mem, flgs: u32) -> Option
         }
         return None;
     }
+    cache_insert(ctx, &p);
     Some(p)
 }
 
@@ -3005,7 +3059,7 @@ fn valid_func(ctx: &mut FuncContext<'_>, argv: &mut [Mem], _flags: u32) {
         }
     }
     if as_text && flags & 0x3 != 0 {
-        if let Some(p) = parse_func_arg(ctx, &mut argv[0], JSON_KEEPERROR) {
+        if let Some(p) = parse_func_arg(ctx, &mut argv[0], JSON_KEEPERROR | JSON_NOCACHE) {
             if p.n_err != 0 {
                 // Not valid.
             } else if flags & 0x02 != 0 || !p.has_nonstd {

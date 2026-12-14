@@ -408,6 +408,12 @@ pub struct Vdbe {
     /// `pResultRow`: the first register and the number of columns of the
     /// row `OP_ResultRow` made available.
     pub result_row: Option<(usize, usize)>,
+    /// Registers copied as a search key (C points `UnpackedRecord.aMem`
+    /// at the registers); kept between uses for their buffers.
+    pub key_scratch: Vec<super::mem::Mem>,
+    /// The header arrays of closed cursors, for new ones
+    /// ([`VdbeCursor::pooled`](super::cursor::VdbeCursor::pooled)).
+    pub cursor_pool: Vec<(Vec<u32>, Vec<u32>)>,
     /// `nChange`: rows changed by this statement.
     pub n_change: i64,
     /// `errorAction`: `OE_*` for an error.
@@ -531,6 +537,8 @@ impl Vdbe {
             n_cursor: 0,
             err_msg: None,
             result_row: None,
+            key_scratch: Vec::new(),
+            cursor_pool: Vec::new(),
             n_change: 0,
             error_action: 0,
             min_write_file_format: 255,

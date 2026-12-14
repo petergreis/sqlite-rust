@@ -68,6 +68,15 @@ impl Bufs {
         v
     }
 
+    /// [`copy`](Self::copy) into `out`, reusing its buffer.
+    fn copy_into(&self, sh: &Shared, r: CellRef, n: usize, out: &mut Vec<u8>) {
+        let s = self.cell(sh, r);
+        let k = n.min(s.len());
+        out.clear();
+        out.extend_from_slice(&s[..k]);
+        out.resize(n, 0);
+    }
+
     fn len(&self, sh: &Shared, src: Src) -> usize {
         self.slice(sh, src).len()
     }
@@ -170,19 +179,21 @@ fn rebuild_page(
     let mut src_end = b.ap_end[k];
     let mut p_data = usable;
     let mut cell_ptr = cell_idx;
+    let mut scratch = Vec::new();
     loop {
         let r = b.cells[i];
         let sz = b.sz[i] as usize;
-        let bytes: Vec<u8> = if r.src == Src::Page(pg) && r.off >= j && r.off < usable {
+        let bytes: &[u8] = if r.src == Src::Page(pg) && r.off >= j && r.off < usable {
             if r.off + sz > usable {
                 return Err(ErrorCode::CORRUPT);
             }
-            tmp[r.off - j..r.off - j + sz].to_vec()
+            &tmp[r.off - j..r.off - j + sz]
         } else {
             if b.straddles(sh, bufs, r, sz, src_end) {
                 return Err(ErrorCode::CORRUPT);
             }
-            bufs.copy(sh, r, sz)
+            bufs.copy_into(sh, r, sz, &mut scratch);
+            &scratch
         };
         if sz > p_data {
             return Err(ErrorCode::CORRUPT);
@@ -194,7 +205,7 @@ fn rebuild_page(
         if p_data < cell_ptr {
             return Err(ErrorCode::CORRUPT);
         }
-        d[p_data..p_data + sz].copy_from_slice(&bytes);
+        d[p_data..p_data + sz].copy_from_slice(bytes);
         i += 1;
         if i >= i_end {
             break;
@@ -234,6 +245,7 @@ fn page_insert_array(
     if i_end <= i_first {
         return false;
     }
+    let mut scratch = Vec::new();
     let mut k = b.range_of(i);
     let mut p_end = b.ap_end[k];
     loop {
@@ -260,9 +272,9 @@ fn page_insert_array(
         if b.straddles(sh, bufs, r, sz, p_end) {
             return true;
         }
-        let bytes = bufs.copy(sh, r, sz);
+        bufs.copy_into(sh, r, sz, &mut scratch);
         let d = sh.data_mut(pg);
-        d[slot..slot + sz].copy_from_slice(&bytes);
+        d[slot..slot + sz].copy_from_slice(&scratch);
         put2(d, cell_ptr, slot as u32);
         cell_ptr += 2;
         i += 1;
@@ -657,9 +669,13 @@ impl Shared {
         let bulk = usize::from(b_bulk);
         let usable = self.params.usable_size as usize;
         let ps = self.params.page_size as usize;
+        let (space1, ovfl_space) = match self.balance_space.take() {
+            Some((a, b)) if a.len() == ps * 2 && b.len() == ps => (a, b),
+            _ => (vec![0u8; ps * 2], vec![0u8; ps]),
+        };
         let mut bufs = Bufs {
-            space1: vec![0u8; ps * 2],
-            ovfl_space: vec![0u8; ps],
+            space1,
+            ovfl_space,
             bufs: Vec::new(),
         };
         let mut ap_div = [CellRef {
@@ -1150,6 +1166,7 @@ impl Shared {
             let p = ap_old[i].expect("old page");
             self.free_page(&mut rc, p);
         }
+        self.balance_space = Some((bufs.space1, bufs.ovfl_space));
         rc
     }
 }

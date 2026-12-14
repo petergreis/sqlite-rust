@@ -26,9 +26,15 @@ pub const SAVEPOINT_ROLLBACK: i32 = 2;
 impl Vdbe {
     /// `sqlite3VdbeFreeCursor`: close cursor `i`.
     pub fn free_cursor(&mut self, i: usize, db: &mut Connection) {
-        let Some(c) = self.cursors.get_mut(i).and_then(Option::take) else {
+        let Some(mut c) = self.cursors.get_mut(i).and_then(Option::take) else {
             return;
         };
+        if self.cursor_pool.len() < 16 {
+            self.cursor_pool.push((
+                std::mem::take(&mut c.a_type),
+                std::mem::take(&mut c.a_offset),
+            ));
+        }
         if let CurKind::Vtab(k) = c.kind {
             self.close_vcursor(k, db);
             return;

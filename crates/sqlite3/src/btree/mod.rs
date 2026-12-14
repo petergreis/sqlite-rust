@@ -251,7 +251,24 @@ fn put4(d: &mut [u8], i: usize, v: u32) {
 }
 
 /// `sqlite3GetVarint` on page bytes; returns the value and its length.
+#[inline]
 fn get_varint_at(d: &[u8], at: usize) -> (u64, usize) {
+    // Fast paths: a one-byte varint, or all nine bytes in range.
+    if let Some(&b0) = d.get(at) {
+        if b0 < 0x80 {
+            return (u64::from(b0), 1);
+        }
+    }
+    if let Some(s) = d.get(at..at + 9) {
+        let mut v: u64 = 0;
+        for (i, &b) in s[..8].iter().enumerate() {
+            v = (v << 7) | u64::from(b & 0x7f);
+            if b < 0x80 {
+                return (v, i + 1);
+            }
+        }
+        return ((v << 8) | u64::from(s[8]), 9);
+    }
     let mut v: u64 = 0;
     for i in 0..8 {
         let b = rd(d, at + i);
@@ -268,7 +285,13 @@ fn get_varint_at(d: &[u8], at: usize) -> (u64, usize) {
 /// bytes of seven bits each, then clipped to 32 bits.  (C reads the ninth
 /// byte with only seven bits, unlike a normal varint.)  Returns the value
 /// and the offset of the byte after it.
+#[inline]
 fn get_payload_size(d: &[u8], at: usize) -> (u32, usize) {
+    if let Some(&b0) = d.get(at) {
+        if b0 < 0x80 {
+            return (u32::from(b0), at + 1);
+        }
+    }
     let mut p = at;
     let mut n = u64::from(rd(d, p));
     if n >= 0x80 {
@@ -367,6 +390,33 @@ pub struct MemPage {
     pub kind: PageKind,
     /// The `BtShared` values the page was decoded with.
     pub bt: BtParams,
+}
+
+impl MemPage {
+    /// A copy without the overflow cells (`ovfl`), for code that only
+    /// reads the page's geometry: the searches copy the header at each
+    /// level, and the cells would be copied for nothing.
+    pub fn geometry(&self) -> MemPage {
+        MemPage {
+            is_init: self.is_init,
+            int_key: self.int_key,
+            int_key_leaf: self.int_key_leaf,
+            pgno: self.pgno,
+            leaf: self.leaf,
+            hdr_offset: self.hdr_offset,
+            child_ptr_size: self.child_ptr_size,
+            max1byte_payload: self.max1byte_payload,
+            ovfl: Vec::new(),
+            max_local: self.max_local,
+            min_local: self.min_local,
+            cell_offset: self.cell_offset,
+            n_free: self.n_free,
+            n_cell: self.n_cell,
+            mask_page: self.mask_page,
+            kind: self.kind,
+            bt: self.bt,
+        }
+    }
 }
 
 /// `CellInfo`: what [`MemPage::parse_cell`] learns about a cell.
@@ -890,6 +940,9 @@ struct Shared {
     /// changes), because bytes a short cell does not set keep what the
     /// previous cell left there, and those bytes reach the file.
     tmp_space: Option<Vec<u8>>,
+    /// The scratch space of `balance_nonroot` (two pages, and one for the
+    /// divider cells), kept between calls (C allocates it unzeroed).
+    balance_space: Option<(Vec<u8>, Vec<u8>)>,
     /// `nPreformatSize`: the size of the cell `transfer_row` built.
     n_preformat_size: i32,
 }
@@ -1138,6 +1191,7 @@ impl Btree {
             has_content: None,
             do_truncate: false,
             tmp_space: None,
+            balance_space: None,
             n_preformat_size: 0,
         };
         if sh.pager.is_readonly() {
@@ -1968,6 +2022,44 @@ impl Btree {
         access_payload(sh, cur, offset, buf)
     }
 
+    /// What `OP_Column` needs when it loads a row, in one call: the
+    /// payload size, the length of the part on the page, and the record's
+    /// header-size varint (as [`payload_header_varint`](Self::payload_header_varint)).
+    pub fn row_load(&mut self, c: CursorId) -> (u32, u32, (u32, u32), PageId, u32) {
+        let (sh, cur) = self.parts(c);
+        get_cell_info(sh, cur);
+        let n_payload = cur.info.n_payload;
+        let id = cur.cur_page();
+        let ps = sh.params.page_size as usize;
+        let d = sh.pager.data(id);
+        let start = cur.info.payload.min(ps);
+        let amt = (cur.info.n_local as usize).min(ps - start);
+        // The varint, read from the page even past the local payload.
+        let rest = &d[start.min(d.len())..];
+        let hdr = if rest.first().is_some_and(|&b| b < 0x80) {
+            (u32::from(rest[0]), 1)
+        } else if rest.len() >= 9 {
+            let (v, n) = crate::util::varint::get_varint32(rest);
+            (v, n as u32)
+        } else {
+            let mut b = [0u8; 9];
+            b[..rest.len()].copy_from_slice(rest);
+            if b[0] < 0x80 {
+                (u32::from(b[0]), 1)
+            } else {
+                let (v, n) = crate::util::varint::get_varint32(&b);
+                (v, n as u32)
+            }
+        };
+        (n_payload, amt as u32, hdr, id, start as u32)
+    }
+
+    /// The content of page `id` (one the cursor holds), for reading a row
+    /// in place.
+    pub fn page_bytes(&self, id: PageId) -> &[u8] {
+        self.sh.pager.data(id)
+    }
+
     /// `sqlite3BtreePayloadFetch`: the part of the payload stored on the
     /// cursor's page.
     pub fn payload_fetch(&mut self, c: CursorId) -> &[u8] {
@@ -2518,7 +2610,7 @@ fn table_moveto(
     let rc: Result<i32>;
     'outer: loop {
         let id = cur.cur_page();
-        let m = sh.mem(id).clone();
+        let m = sh.mem(id).geometry();
         let d = sh.data(id);
         let mut lwr: i32 = 0;
         let mut upr: i32 = i32::from(m.n_cell) - 1;
@@ -2637,7 +2729,7 @@ fn index_moveto(sh: &mut Shared, cur: &mut BtCursor, key: &mut dyn UnpackedKey) 
     let mut bypass = false;
     if cur.e_state == VALID && sh.mem(cur.cur_page()).leaf && cursor_on_last_page(sh, cur) {
         let id = cur.cur_page();
-        let m = sh.mem(id).clone();
+        let m = sh.mem(id).geometry();
         let d = sh.data(id);
         if cur.ix == m.n_cell.wrapping_sub(1) {
             let c = index_cell_compare(&m, d, cur.ix as usize, key);
@@ -2666,7 +2758,7 @@ fn index_moveto(sh: &mut Shared, cur: &mut BtCursor, key: &mut dyn UnpackedKey) 
     let rc: Result<i32>;
     'outer: loop {
         let id = cur.cur_page();
-        let m = sh.mem(id).clone();
+        let m = sh.mem(id).geometry();
         let end = m.bt.page_size as usize;
         let mut lwr: i32 = 0;
         let mut upr: i32 = i32::from(m.n_cell) - 1;

@@ -24,7 +24,7 @@ use super::mem::{int_float_compare, real_to_i64};
 use super::opcodes::op;
 use super::program::{State, Vdbe, P4};
 use super::record::{idx_rowid, SharedKeyInfo, UnpackedRecord};
-use super::record::{make_record, KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC};
+use super::record::{make_record_into, KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC};
 use super::sort::{Sorter, SorterConfig};
 use crate::btree::{self as btree_c, meta, Btree, BtreePayload};
 use crate::connection::{flags as cflags, Savepoint, DBFLAG_SCHEMA_CHANGE};
@@ -567,16 +567,16 @@ impl Vdbe {
                     }
                     op::COPY => {
                         for k in 0..=p3.max(0) as usize {
-                            let mut v = mem[p1 as usize + k].clone();
+                            let (from, to) = (p1 as usize + k, p2 as usize + k);
+                            copy_register(mem, from, to);
+                            let v = &mut mem[to];
                             if v.flags & mf::SUBTYPE != 0 && p5 & 0x0002 != 0 {
                                 v.flags &= !mf::SUBTYPE;
                             }
-                            mem[p2 as usize + k] = v;
                         }
                     }
                     op::S_COPY => {
-                        let v = mem[p1 as usize].clone();
-                        mem[p2 as usize] = v;
+                        copy_register(mem, p1 as usize, p2 as usize);
                     }
                     op::INT_COPY => {
                         let v = mem[p1 as usize].i;
@@ -890,7 +890,7 @@ impl Vdbe {
                     }
                     op::MAKE_RECORD => {
                         let affinity = match &self.ops[pc].p4 {
-                            P4::Str(z) => Some(cut_nul(z).to_vec()),
+                            P4::Str(z) => Some(cut_nul(z)),
                             _ => None,
                         };
                         let start = p1 as usize;
@@ -907,20 +907,26 @@ impl Vdbe {
                                 }
                             }
                         }
-                        let mut fields: Vec<Mem> = mem[start..start + n].to_vec();
-                        let rec =
-                            match make_record(&mut fields, None, self.min_write_file_format, enc) {
-                                Ok(r) => r,
-                                Err(_) => break 'run Abort::TooBig,
-                            };
+                        // The record goes to P3, outside the fields (as C
+                        // asserts); it is built in place there.
+                        let out = p3 as usize;
+                        if out >= start && out < start + n {
+                            break 'run Abort::Error(ErrorCode::INTERNAL);
+                        }
+                        let (fields, rec) = if out < start {
+                            let (lo, hi) = mem.split_at_mut(start);
+                            (&mut hi[..n], &mut lo[out])
+                        } else {
+                            let (lo, hi) = mem.split_at_mut(out);
+                            (&mut lo[start..start + n], &mut hi[0])
+                        };
+                        let ff = self.min_write_file_format;
+                        if make_record_into(fields, None, ff, enc, rec).is_err() {
+                            break 'run Abort::TooBig;
+                        }
                         if rec.z.len() as i64 + i64::from(rec.n_zero) > limit_length {
                             break 'run Abort::TooBig;
                         }
-                        // Fields that were real-valued integers stay so.
-                        for (k, f) in fields.into_iter().enumerate() {
-                            mem[start + k] = f;
-                        }
-                        mem[p3 as usize] = rec;
                     }
                     op::MEM_MAX => {
                         // P1 is a register of the statement's own program,
@@ -1316,7 +1322,8 @@ impl Vdbe {
                                 Arc::new(SharedKeyInfo(k)) as Arc<dyn crate::btree::KeyInfo>
                             });
                             let bc = tri!('run, bt.cursor(root, wr, dyn_ki));
-                            let mut c = VdbeCursor::new(
+                            let mut c = VdbeCursor::pooled(
+                                &mut self.cursor_pool,
                                 CurKind::Btree {
                                     src: BtSrc::Db(i_db),
                                     cur: bc,
@@ -1359,7 +1366,11 @@ impl Vdbe {
                             .map(|k| Arc::new(SharedKeyInfo(k)) as Arc<dyn crate::btree::KeyInfo>);
                         let bc = tri!('run, e.bt.cursor(root, btree_c::WRCSR, dyn_ki));
                         e.refs += 1;
-                        let mut c = VdbeCursor::new(CurKind::Btree { src, cur: bc }, n_field);
+                        let mut c = VdbeCursor::pooled(
+                            &mut self.cursor_pool,
+                            CurKind::Btree { src, cur: bc },
+                            n_field,
+                        );
                         c.null_row = true;
                         c.is_ephemeral = true;
                         c.key_info = ki;
@@ -1421,7 +1432,8 @@ impl Vdbe {
                                 }
                             };
                             self.ephemerals[slot] = Some(EphBtree { bt, refs: 1 });
-                            let mut c = VdbeCursor::new(
+                            let mut c = VdbeCursor::pooled(
+                                &mut self.cursor_pool,
                                 CurKind::Btree {
                                     src: BtSrc::Eph(slot),
                                     cur: bc,
@@ -1446,7 +1458,8 @@ impl Vdbe {
                     }
                     op::OPEN_PSEUDO => {
                         self.free_cursor(p1 as usize, db);
-                        let mut c = VdbeCursor::new(CurKind::Pseudo, p3 as usize);
+                        let mut c =
+                            VdbeCursor::pooled(&mut self.cursor_pool, CurKind::Pseudo, p3 as usize);
                         c.null_row = true;
                         c.seek_result = p2;
                         c.is_table = true;
@@ -1511,10 +1524,15 @@ impl Vdbe {
                                 };
                                 let ki = c.key_info.clone().expect("an index cursor");
                                 let dflt = if (oc - op::SEEK_LT) & 1 != 0 { -1 } else { 1 };
-                                let vals = self.mem[p3 as usize..p3 as usize + n].to_vec();
+                                let vals = key_values(
+                                    &mut self.key_scratch,
+                                    &self.mem[p3 as usize..p3 as usize + n],
+                                );
                                 let mut r = UnpackedRecord::from_mems(ki, vals, n as u16, dflt);
                                 r.eq_seen = false;
-                                res = tri!('run, bt.index_moveto(bc, &mut r));
+                                let moved = bt.index_moveto(bc, &mut r);
+                                self.key_scratch = std::mem::take(&mut r.mem);
+                                res = tri!('run, moved);
                                 if eq_only && !r.eq_seen {
                                     res = 1;
                                     break 'seek;
@@ -1567,7 +1585,10 @@ impl Vdbe {
                         if bt.cursor_is_valid(bc) {
                             let mut n_step = p1;
                             let ki = c.key_info.clone().expect("an index cursor");
-                            let vals = self.mem[np3 as usize..(np3 + nf) as usize].to_vec();
+                            let vals = key_values(
+                                &mut self.key_scratch,
+                                &self.mem[np3 as usize..(np3 + nf) as usize],
+                            );
                             let mut r = UnpackedRecord::from_mems(ki, vals, nf as u16, 0);
                             loop {
                                 let res = tri!('run, idx_key_compare(bt, bc, &mut r));
@@ -1620,7 +1641,10 @@ impl Vdbe {
                         let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
                         let ki = c.key_info.clone().expect("an index cursor");
                         let mut r = if n_field > 0 {
-                            let vals = self.mem[p3 as usize..(p3 + n_field) as usize].to_vec();
+                            let vals = key_values(
+                                &mut self.key_scratch,
+                                &self.mem[p3 as usize..(p3 + n_field) as usize],
+                            );
                             UnpackedRecord::from_mems(ki, vals, n_field as u16, 0)
                         } else {
                             self.mem[p3 as usize].expand_blob();
@@ -1628,7 +1652,11 @@ impl Vdbe {
                             r.default_rc = 0;
                             r
                         };
-                        c.seek_result = tri!('run, bt.index_moveto(bc, &mut r));
+                        let moved = bt.index_moveto(bc, &mut r);
+                        if n_field > 0 {
+                            self.key_scratch = std::mem::take(&mut r.mem);
+                        }
+                        c.seek_result = tri!('run, moved);
                         let exists = c.seek_result == 0;
                         c.null_row = !exists;
                         c.deferred_moveto = false;
@@ -1918,7 +1946,8 @@ impl Vdbe {
                     }
                     op::NULL_ROW => {
                         if self.cursors[p1 as usize].is_none() {
-                            let mut c = VdbeCursor::new(CurKind::Pseudo, 1);
+                            let mut c =
+                                VdbeCursor::pooled(&mut self.cursor_pool, CurKind::Pseudo, 1);
                             c.seek_result = 0;
                             c.is_table = true;
                             c.no_reuse = true;
@@ -2054,7 +2083,10 @@ impl Vdbe {
                             n_zero: 0,
                         };
                         let mut r = (n_mem > 0).then(|| {
-                            let vals = self.mem[p3 as usize..p3 as usize + n_mem].to_vec();
+                            let vals = key_values(
+                                &mut self.key_scratch,
+                                &self.mem[p3 as usize..p3 as usize + n_mem],
+                            );
                             UnpackedRecord::from_mems(
                                 c.key_info.clone().expect("an index cursor"),
                                 vals,
@@ -2074,6 +2106,9 @@ impl Vdbe {
                             seek,
                             r.as_mut().map(|r| r as &mut dyn crate::btree::UnpackedKey),
                         );
+                        if let Some(r) = r.as_mut() {
+                            self.key_scratch = std::mem::take(&mut r.mem);
+                        }
                         c.cache_status = CACHE_STALE;
                         tri!('run, res);
                     }
@@ -2082,7 +2117,10 @@ impl Vdbe {
                         let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
                         let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
                         let n = p5 as usize;
-                        let vals = self.mem[p2 as usize..p2 as usize + n].to_vec();
+                        let vals = key_values(
+                            &mut self.key_scratch,
+                            &self.mem[p2 as usize..p2 as usize + n],
+                        );
                         let mut r = UnpackedRecord::from_mems(
                             c.key_info.clone().expect("an index cursor"),
                             vals,
@@ -2170,7 +2208,10 @@ impl Vdbe {
                             _ => 0,
                         };
                         let dflt = if opcode < op::IDX_LT { -1 } else { 0 };
-                        let vals = self.mem[p3 as usize..p3 as usize + n].to_vec();
+                        let vals = key_values(
+                            &mut self.key_scratch,
+                            &self.mem[p3 as usize..p3 as usize + n],
+                        );
                         let mut r = UnpackedRecord::from_mems(
                             c.key_info.clone().expect("an index cursor"),
                             vals,
@@ -2181,8 +2222,14 @@ impl Vdbe {
                         if n_cell == 0 || n_cell > 0x7fff_ffff {
                             break 'run Abort::Error(ErrorCode::CORRUPT);
                         }
-                        let buf = tri!('run, bt.payload_zero_offset(bc, n_cell));
-                        let mut res = r.compare_with_skip(&buf, false);
+                        let local = bt.payload_fetch(bc);
+                        let mut res = if n_cell as usize <= local.len() {
+                            r.compare_with_skip(&local[..n_cell as usize], false)
+                        } else {
+                            let buf = tri!('run, bt.payload_zero_offset(bc, n_cell));
+                            r.compare_with_skip(&buf, false)
+                        };
+                        self.key_scratch = std::mem::take(&mut r.mem);
                         if opcode & 1 == op::IDX_LT & 1 {
                             res = -res;
                         } else {
@@ -2379,17 +2426,25 @@ impl Vdbe {
                             limit: limit_length,
                         };
                         let c = self.cursors[ci].as_mut().expect("cursor");
-                        let pseudo = match c.kind {
-                            CurKind::Pseudo if c.seek_result > 0 => {
-                                Some(self.mem[c.seek_result as usize].z.clone())
-                            }
+                        // A pseudo-cursor's record is lent from its register
+                        // for the call (and given back unless the result
+                        // replaces that register).
+                        let pseudo_reg = match c.kind {
+                            CurKind::Pseudo if c.seek_result > 0 => Some(c.seek_result as usize),
                             _ => None,
                         };
+                        let pseudo = pseudo_reg.map(|r| std::mem::take(&mut self.mem[r].z));
                         let bt = c
                             .bt_cursor()
                             .map(|(src, _)| btree(&mut db.dbs, &mut self.ephemerals, src));
-                        match column(c, bt, pseudo.as_deref(), &args) {
-                            Ok(m) => self.mem[p3 as usize] = m,
+                        let r = column(c, bt, pseudo.as_deref(), &args, &mut self.mem[p3 as usize]);
+                        if let (Some(reg), Some(z)) = (pseudo_reg, pseudo) {
+                            if reg != p3 as usize || r.is_err() {
+                                self.mem[reg].z = z;
+                            }
+                        }
+                        match r {
+                            Ok(()) => {}
                             Err(ColumnErr::Error(e)) => break 'run Abort::Error(e),
                             Err(ColumnErr::TooBig) => break 'run Abort::TooBig,
                             Err(ColumnErr::Corrupt) => {
@@ -2696,7 +2751,11 @@ impl Vdbe {
                             }
                         };
                         self.sorters[slot] = Some(sorter);
-                        let mut c = VdbeCursor::new(CurKind::Sorter(slot), p2 as usize);
+                        let mut c = VdbeCursor::pooled(
+                            &mut self.cursor_pool,
+                            CurKind::Sorter(slot),
+                            p2 as usize,
+                        );
                         c.key_info = Some(ki);
                         self.cursors[p1 as usize] = Some(c);
                     }
@@ -3050,7 +3109,10 @@ impl Vdbe {
                         let c = self.cursors[p1 as usize].as_mut().expect("cursor");
                         let (src, bc) = c.bt_cursor().expect("a b-tree cursor");
                         let bt = btree(&mut db.dbs, &mut self.ephemerals, src);
-                        let vals = self.mem[p3 as usize..p3 as usize + n as usize].to_vec();
+                        let vals = key_values(
+                            &mut self.key_scratch,
+                            &self.mem[p3 as usize..p3 as usize + n as usize],
+                        );
                         let r = UnpackedRecord::from_mems(
                             c.key_info.clone().expect("an index cursor"),
                             vals,
@@ -3560,6 +3622,12 @@ fn idx_key_compare(
     if n == 0 || n > 0x7fff_ffff {
         return Err(ErrorCode::CORRUPT);
     }
+    // In place when the entry is all on the page (C's
+    // sqlite3VdbeMemFromBtreeZeroOffset points into the page then).
+    let local = bt.payload_fetch(c);
+    if n as usize <= local.len() {
+        return Ok(r.compare_with_skip(&local[..n as usize], false));
+    }
     let buf = bt.payload_zero_offset(c, n)?;
     Ok(r.compare_with_skip(&buf, false))
 }
@@ -3763,4 +3831,34 @@ fn matching_index_key(
         idx_rec += n_serial;
     }
     Ok(res)
+}
+
+/// Copy register `from` into register `to`, reusing `to`'s buffer.
+fn copy_register(mem: &mut [Mem], from: usize, to: usize) {
+    use std::cmp::Ordering;
+    match from.cmp(&to) {
+        Ordering::Equal => {}
+        Ordering::Less => {
+            let (lo, hi) = mem.split_at_mut(to);
+            hi[0].clone_from(&lo[from]);
+        }
+        Ordering::Greater => {
+            let (lo, hi) = mem.split_at_mut(from);
+            lo[to].clone_from(&hi[0]);
+        }
+    }
+}
+
+/// The registers `src` as the values of a search key: copies into the
+/// VM's scratch array (taken from `scratch`; give it back when done),
+/// reusing its buffers.
+fn key_values(scratch: &mut Vec<Mem>, src: &[Mem]) -> Vec<Mem> {
+    let mut v = std::mem::take(scratch);
+    v.truncate(src.len());
+    for (d, s) in v.iter_mut().zip(src) {
+        d.clone_from(s);
+    }
+    let k = v.len();
+    v.extend_from_slice(&src[k..]);
+    v
 }

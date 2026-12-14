@@ -110,8 +110,9 @@ with Rust 1.75, and the library's tests on Windows.
 
 Speed: on SQLite's own benchmark (`test/speedtest1.c`, run against both
 by `tools/bench/run.sh`) the port computes identical results and takes
-about 2.5 times as long as C; PORTING.md ("Performance") has the details
-and where the time goes.
+about twice as long as C (1.9; it was 2.5 before the first round of
+optimization); PORTING.md ("Performance") has the details and where the
+time goes.
 
 ## Regenerating generated files
 

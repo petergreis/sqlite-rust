@@ -54,8 +54,23 @@ fn get8(a: &[u8], at: usize) -> u64 {
 }
 
 /// The integer of serial type 1..6 (`ONE_BYTE_INT` ... `sqlite3Get8byte`).
+#[inline]
 fn decode_int(t: u32, a: &[u8], at: usize) -> i64 {
     let n = SMALL_TYPE_SIZES[t as usize] as usize;
+    // All in range: big-endian, sign-extended, without per-byte checks.
+    if let Some(b) = a.get(at..at + n) {
+        return match n {
+            1 => i64::from(b[0] as i8),
+            2 => i64::from(i16::from_be_bytes([b[0], b[1]])),
+            3 => (i64::from(b[0] as i8) << 16) | (i64::from(b[1]) << 8) | i64::from(b[2]),
+            4 => i64::from(i32::from_be_bytes([b[0], b[1], b[2], b[3]])),
+            6 => {
+                (i64::from(i16::from_be_bytes([b[0], b[1]])) << 32)
+                    | i64::from(u32::from_be_bytes([b[2], b[3], b[4], b[5]]))
+            }
+            _ => i64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        };
+    }
     let mut v: i64 = if rd(a, at) & 0x80 != 0 { -1 } else { 0 };
     for k in 0..n {
         v = (v << 8) | i64::from(rd(a, at + k));
@@ -79,6 +94,14 @@ fn serial_get7(a: &[u8], at: usize, m: &mut Mem) -> bool {
 /// `sqlite3VdbeSerialGet`: the value of serial type `t` at `a[at..]`.
 pub fn serial_get(a: &[u8], at: usize, t: u32, enc: Encoding) -> Mem {
     let mut m = Mem::null();
+    serial_get_into(a, at, t, enc, &mut m);
+    m
+}
+
+/// [`serial_get`] into `m`, reusing its buffer.
+#[inline]
+pub fn serial_get_into(a: &[u8], at: usize, t: u32, enc: Encoding, m: &mut Mem) {
+    m.reset();
     m.enc = enc;
     match t {
         10 => {
@@ -91,7 +114,7 @@ pub fn serial_get(a: &[u8], at: usize, t: u32, enc: Encoding) -> Mem {
             m.flags = mf::INT;
         }
         7 => {
-            serial_get7(a, at, &mut m);
+            serial_get7(a, at, m);
         }
         8 | 9 => {
             m.i = i64::from(t - 8);
@@ -100,9 +123,8 @@ pub fn serial_get(a: &[u8], at: usize, t: u32, enc: Encoding) -> Mem {
         _ => {
             let n = ((t - 12) / 2) as usize;
             let end = (at + n).min(a.len());
-            let mut z = a[at.min(end)..end].to_vec();
-            z.resize(n, 0);
-            m.z = z;
+            m.z.extend_from_slice(&a[at.min(end)..end]);
+            m.z.resize(n, 0);
             m.flags = if t & 1 == 1 {
                 mf::STR | mf::EPHEM
             } else {
@@ -110,7 +132,6 @@ pub fn serial_get(a: &[u8], at: usize, t: u32, enc: Encoding) -> Mem {
             };
         }
     }
-    m
 }
 
 /// `OP_MakeRecord`: apply `affinity` (one character per field, as many as
@@ -122,6 +143,19 @@ pub fn make_record(
     file_format: u8,
     enc: Encoding,
 ) -> Result<Mem> {
+    let mut r = Mem::null();
+    make_record_into(fields, affinity, file_format, enc, &mut r)?;
+    Ok(r)
+}
+
+/// [`make_record`] into `out` (not one of `fields`), reusing its buffer.
+pub fn make_record_into(
+    fields: &mut [Mem],
+    affinity: Option<&[u8]>,
+    file_format: u8,
+    enc: Encoding,
+    out: &mut Mem,
+) -> Result<()> {
     if let Some(a) = affinity {
         for (m, &af) in fields.iter_mut().zip(a.iter().take_while(|&&c| c != 0)) {
             m.apply_affinity(af, enc);
@@ -134,7 +168,15 @@ pub fn make_record(
     let mut n_data: u64 = 0;
     let mut n_hdr: i64 = 0;
     let mut n_zero: i64 = 0;
-    let mut types = vec![0u32; fields.len()];
+    // The serial types (on the stack for the usual few fields).
+    let mut types_stack = [0u32; 32];
+    let mut types_heap = Vec::new();
+    let types: &mut [u32] = if fields.len() <= types_stack.len() {
+        &mut types_stack[..fields.len()]
+    } else {
+        types_heap.resize(fields.len(), 0);
+        &mut types_heap
+    };
     for k in (0..fields.len()).rev() {
         let m = &mut fields[k];
         let t;
@@ -210,31 +252,34 @@ pub fn make_record(
     if n_byte as i64 + n_zero > mem::MAX_LENGTH {
         return Err(ErrorCode::TOOBIG);
     }
-    let mut out = Vec::with_capacity(n_byte as usize);
+    // (As Mem::from_blob would give it.)
+    out.reset();
+    out.flags = mf::BLOB;
+    let z = &mut out.z;
+    z.reserve(n_byte as usize);
     let mut tmp = [0u8; 9];
     let k = put_varint(&mut tmp, n_hdr as u64);
-    out.extend_from_slice(&tmp[..k]);
-    for &t in &types {
+    z.extend_from_slice(&tmp[..k]);
+    for &t in types.iter() {
         let k = put_varint(&mut tmp, u64::from(t));
-        out.extend_from_slice(&tmp[..k]);
+        z.extend_from_slice(&tmp[..k]);
     }
-    for (m, &t) in fields.iter().zip(&types) {
+    for (m, &t) in fields.iter().zip(types.iter()) {
         if t <= 7 {
             if t != 0 {
                 let v: u64 = if t == 7 { m.r.to_bits() } else { m.i as u64 };
                 let len = SMALL_TYPE_SIZES[t as usize] as usize;
-                out.extend_from_slice(&v.to_be_bytes()[8 - len..]);
+                z.extend_from_slice(&v.to_be_bytes()[8 - len..]);
             }
         } else if t >= 12 {
-            out.extend_from_slice(&m.z);
+            z.extend_from_slice(&m.z);
         }
     }
-    let mut r = Mem::from_blob(&out);
     if n_zero != 0 {
-        r.n_zero = n_zero as i32;
-        r.flags |= mf::ZERO;
+        out.n_zero = n_zero as i32;
+        out.flags |= mf::ZERO;
     }
-    Ok(r)
+    Ok(())
 }
 
 /// `KeyInfo`: how the fields of an index key compare.
@@ -320,11 +365,17 @@ impl UnpackedRecord {
         n_field: u16,
         default_rc: i8,
     ) -> UnpackedRecord {
-        let mut p = UnpackedRecord::new(key_info);
-        p.mem = values;
-        p.n_field = n_field;
-        p.default_rc = default_rc;
-        p
+        UnpackedRecord {
+            mem: values,
+            n_field,
+            key_info,
+            default_rc,
+            err_code: ErrorCode::OK,
+            eq_seen: false,
+            r1: -1,
+            r2: 1,
+            fast: Fast::General,
+        }
     }
 
     /// A new record holding `key` unpacked.
@@ -352,7 +403,7 @@ impl UnpackedRecord {
         while idx < sz_hdr && d <= n_key {
             let (t, k) = get_varint32(&a[(idx as usize).min(a.len())..]);
             idx += k as u32;
-            self.mem[u as usize] = serial_get(a, d as usize, t, enc);
+            serial_get_into(a, d as usize, t, enc, &mut self.mem[u as usize]);
             last = u as usize;
             d = d.wrapping_add(serial_type_len(t));
             u += 1;
@@ -462,8 +513,7 @@ impl UnpackedRecord {
         }
         let ki = self.key_info.clone();
         loop {
-            let rhs = self.mem[i].clone();
-            let rhs = &rhs;
+            let rhs = &self.mem[i];
             let mut rc: i32 = 0;
             let serial: u32;
             if rhs.flags & (mf::INT | mf::INT_REAL) != 0 {

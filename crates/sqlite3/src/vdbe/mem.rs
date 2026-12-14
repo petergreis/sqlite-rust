@@ -111,7 +111,7 @@ pub fn with_fp_digits<R>(n: i32, f: impl FnOnce() -> R) -> R {
 }
 
 /// `Mem`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub struct Mem {
     /// `flags`: the `MEM_*` bits.
     pub flags: u16,
@@ -188,6 +188,35 @@ impl Default for Mem {
     }
 }
 
+impl Clone for Mem {
+    fn clone(&self) -> Self {
+        Mem {
+            flags: self.flags,
+            i: self.i,
+            r: self.r,
+            n_zero: self.n_zero,
+            z: self.z.clone(),
+            enc: self.enc,
+            e_subtype: self.e_subtype,
+            obj: self.obj.clone(),
+        }
+    }
+
+    /// A copy into `self`, reusing its buffer (C's registers keep their
+    /// `zMalloc` across values).
+    fn clone_from(&mut self, src: &Self) {
+        self.flags = src.flags;
+        self.i = src.i;
+        self.r = src.r;
+        self.n_zero = src.n_zero;
+        self.z.clear();
+        self.z.extend_from_slice(&src.z);
+        self.enc = src.enc;
+        self.e_subtype = src.e_subtype;
+        self.obj.clone_from(&src.obj);
+    }
+}
+
 /// `sqlite3RealToI64`: a double converted to an integer, saturating.
 pub fn real_to_i64(r: f64) -> i64 {
     if r < -9_223_372_036_854_774_784.0 {
@@ -256,6 +285,22 @@ impl Mem {
             enc: Encoding::Utf8,
             e_subtype: 0,
             obj: None,
+        }
+    }
+
+    /// Make `self` a NULL as [`Mem::null`] is, keeping its buffer for the
+    /// next value.
+    #[inline]
+    pub fn reset(&mut self) {
+        self.flags = mf::NULL;
+        self.i = 0;
+        self.r = 0.0;
+        self.n_zero = 0;
+        self.z.clear();
+        self.enc = Encoding::Utf8;
+        self.e_subtype = 0;
+        if self.obj.is_some() {
+            self.obj = None;
         }
     }
 
@@ -341,7 +386,8 @@ impl Mem {
     /// `None`.  (Lengths over the limit are the caller's to check, with
     /// [`too_big`](Self::too_big).)
     pub fn set_str(&mut self, z: &[u8], enc: Option<Encoding>) {
-        self.z = z.to_vec();
+        self.z.clear();
+        self.z.extend_from_slice(z);
         match enc {
             None => {
                 self.flags = mf::BLOB;

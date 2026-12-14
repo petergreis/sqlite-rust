@@ -2307,24 +2307,49 @@ that the interface lacks).  Both compute identical results (speedtest1's
 
 | | C | port | port / C |
 |---|---|---|---|
-| total | 4.92 s | 12.28 s | 2.5 |
+| total, first measured | 4.92 s | 12.28 s | 2.5 |
+| total, after the work below | 4.92 s | 9.52 s | 1.93 |
 
-The port takes from about the same time as C (lookups by integer primary
-key: 1.1, by text key: 1.35; JSON: 1.1 to 1.9) to several times as long
-(index creation and ANALYZE: 4.7 to 5; recursive CTEs: 3.4 to 5.3;
-`json_set` on text JSON: 6.9); most tests are 2 to 3.  Link-time
-optimization and a single code-generation unit change nothing measurable,
-so the gap is in the code, not the build.
+Most tests now take about twice C's time (median 2.1); the closest are
+lookups by integer and text key (1.2 to 1.3) and most JSON work (1.0 to
+1.6), the furthest the database reopened 300 times, a star join,
+parsing number literals and building small indexes (3.3 to 3.6).
+Link-time optimization and a single code-generation unit change nothing
+measurable, so the gap is in the code, not the build.
 
-Callgrind on the "main" set: the port executes 3.7 times C's
-instructions, and about a quarter of them are allocation and copying
-(`malloc`, `free`, `memcpy`): values are copied into new buffers where C
-points into the page or reuses a register's buffer.  The allocations come
-mostly from the VDBE: reading a column (`cursor::column`,
-`record::serial_get`), copying registers (`Mem::clone`), building records
-(`make_record`), new register arrays and cursors per statement run, and
-`Mem::set_str`; LIKE allocates per call.  These are the places to work on
-first.
+Callgrind on the "main" set first showed 3.7 times C's instructions,
+about a quarter of them allocation and copying (`malloc`, `free`,
+`memcpy`): values copied into new buffers where C points into the page or
+reuses a register's buffer.  The changes so far (allocations in that set
+down from 2.5 million to under 0.8 million; results unchanged, as every
+golden test, the bytecode comparison and the TCL replay show):
+
+* `OP_Column` reads the record in place, from the page or the
+  pseudo-cursor's register, as C's `aRow` (it copied the row, and a
+  sorter's whole record for each column); values go straight into the
+  destination register, reusing its buffer (`serial_get_into`,
+  `Mem::reset`, `Mem::clone_from`, `set_str`), and one b-tree call gives
+  a row's size, local length and header size (`Btree::row_load`).
+* `OP_Copy`/`OP_SCopy` copy into the target's buffer; `OP_MakeRecord`
+  builds the record in place in its register (`make_record_into`), with
+  the serial types on the stack.
+* Search keys reuse a scratch array of registers (`key_values`); index
+  entries are compared on the page when they are all there; key
+  comparisons no longer copy each field; cursors reuse the header arrays
+  of closed ones; `LIKE` reads its arguments in place.
+* `balance_nonroot` keeps its scratch pages between calls and copies
+  cells through one buffer; the index and table searches copy the page
+  header without its overflow cells (`MemPage::geometry`).
+* Varints and integers are decoded with fast paths, as C's are.
+* JSON: a statement caches its last four parsed texts as C does
+  (`jsonCacheSearch`: a document used by several calls on a row is
+  parsed once), and the parser appends strings and numbers straight from
+  the text.  `json_set()` and friends on text JSON went from 6.9 to 2.2
+  times C.
+
+What remains is spread out: the VDBE loop itself, page lookups
+through the page cache, cell parsing (about twice C's instructions), and
+the JSON parser's per-character work.
 
 ## Deliberate differences from C
 
