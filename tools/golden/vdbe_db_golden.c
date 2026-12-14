@@ -694,7 +694,7 @@ static void build(sqlite3 *db, int nRow){
 
 static void hashFiles(const char *zDir){
   int i;
-  static const char *az[] = { "main.db", "aux.db" };
+  static const char *az[] = { "main.db", "auxdb.db" };
   for(i=0; i<2; i++){
     char zPath[512];
     i64 n;
@@ -853,7 +853,7 @@ static void scenario(const char *zDir, int iScen){
   int i, k, nW = 0;
 
   sqlite3_snprintf(sizeof(zMain), zMain, "%s/main.db", zDir);
-  sqlite3_snprintf(sizeof(zAux), zAux, "%s/aux.db", zDir);
+  sqlite3_snprintf(sizeof(zAux), zAux, "%s/auxdb.db", zDir);
   unlink(zMain); unlink(zAux);
   /* Build both files, then reopen so that nothing is cached. */
   sqlite3_open(zMain, &db);

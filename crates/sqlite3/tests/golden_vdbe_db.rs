@@ -183,7 +183,7 @@ fn vdbe_database_programs_match_c() {
     )
     .unwrap();
     let dir = tmpdir("vdb");
-    let files = [dir.join("main.db"), PathBuf::new(), dir.join("aux.db")];
+    let files = [dir.join("main.db"), PathBuf::new(), dir.join("auxdb.db")];
     let lines: Vec<&str> = golden.lines().collect();
     let mut out = String::new();
     let mut db = Connection::new(Encoding::Utf8);

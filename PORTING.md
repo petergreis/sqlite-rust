@@ -1653,7 +1653,7 @@ gets an `Fts5Context` with the methods of `Fts5ExtensionApi`.
 | `fts5_storage.c` | `src/ext/fts5/storage.rs` | ✅ | The content, docsize and config tables and their statements. |
 | `fts5_expr.c`, `fts5parse.y` | `src/ext/fts5/expr.rs` | ✅ | The parser is Lemon's tables for `fts5parse.y` (taken from the amalgamation) with a small driver; the expression tree lives in arenas (nodes and phrases linked by index).  The `fts5_expr()` test functions are left out, as in a release build. |
 | `fts5_main.c` | `src/ext/fts5/main.rs` | ✅ | The module, cursors (all six plans, including the sorter for `ORDER BY rank`), the extension API, transactions and savepoints, special `INSERT` commands. |
-| `fts5_aux.c` | `src/ext/fts5/aux.rs` | ✅ | |
+| `fts5_aux.c` | `src/ext/fts5/auxfunc.rs` | ✅ | |
 | `fts5_vocab.c` | `src/ext/fts5/vocab.rs` | ✅ | `row`, `col` and `instance` tables. |
 
 C links an FTS5 table's cursors into a list on the global object and
@@ -1709,7 +1709,7 @@ tokenizer is a `TokenizerModule`/`Tokenizer`/`TokenCursor` trait object.
 | `fts3.c` | `src/ext/fts3/main.rs`, `eval.rs`, `doclist.rs` | ✅ | The module and cursors; the evaluation of queries (incremental doclists, deferred tokens, NEAR, the statistics and position lists of the auxiliary functions); varints, position lists and doclist merges. |
 | `fts3_write.c` | `src/ext/fts3/write.rs`, `table.rs` | ✅ | Pending terms, segment readers and writers, merges, incremental merge (`merge=`, `automerge=`), `optimize`, `rebuild`, `integrity-check`, `xUpdate`. |
 | `fts3_snippet.c` | `src/ext/fts3/snippet.rs` | ✅ | `snippet()`, `offsets()`, `matchinfo()` with every format character. |
-| `fts3_aux.c` | `src/ext/fts3/aux.rs` | ✅ | |
+| `fts3_aux.c` | `src/ext/fts3/fts4aux.rs` | ✅ | |
 | `fts3_tokenize_vtab.c` | `src/ext/fts3/tokenize_vtab.rs` | ✅ | Tokenizes the input when the cursor is filtered. |
 | `fts3_term.c`, `fts3_test.c` | `src/ext/fts3/term.rs`, `tokenizer.rs` | ✅ | Test builds only: `fts4term`, the test tokenizer, `fts3_exprtest()`, `fts3_tokenizer_test()`; on with `set_test_interface(true)`, as the TCL harness does. |
 

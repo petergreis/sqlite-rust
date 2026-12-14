@@ -620,7 +620,7 @@ static void scenario(const char *zDir, int iScen){
   int i, h;
 
   sqlite3_snprintf(sizeof(zMain), zMain, "%s/main.db", zDir);
-  sqlite3_snprintf(sizeof(zAux), zAux, "%s/aux.db", zDir);
+  sqlite3_snprintf(sizeof(zAux), zAux, "%s/auxdb.db", zDir);
   unlink(zMain); unlink(zAux);
   sqlite3_open(zMain, &db);
   sqlite3_snprintf(sizeof(zSql), zSql, "PRAGMA encoding='%s'; PRAGMA page_size=1024;"

@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::error::ErrorCode;
 
-mod aux;
+mod auxfunc;
 mod config;
 mod debug;
 mod expr;
@@ -406,7 +406,7 @@ pub fn init(db: &mut crate::connection::Connection) -> Result<Arc<Fts5Global>, E
     let g = Arc::new(Fts5Global::new());
     let mut rc = main::register(db, &g);
     if rc == ErrorCode::OK {
-        rc = aux::register(db, &g);
+        rc = auxfunc::register(db, &g);
     }
     if rc == ErrorCode::OK {
         g.create_tokenizer("unicode61", Arc::new(tokenize::Unicode61Module));

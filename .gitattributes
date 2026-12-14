@@ -1,0 +1,4 @@
+# Check out text files with LF endings on every platform: the golden data
+# and expected outputs are compared byte for byte (and Windows checkouts
+# would otherwise get CRLF).
+* text=auto eol=lf

@@ -455,7 +455,7 @@ int main(int argc, char **argv){
     build("big.db", zBig);
     sqlite3_free(zBig);
   }
-  build("aux.db", PS
+  build("auxdb.db", PS
     "CREATE TABLE t1(a PRIMARY KEY, b REFERENCES t1); CREATE INDEX ai ON t1(b);"
     "CREATE TRIGGER at AFTER INSERT ON t1 BEGIN DELETE FROM t1 WHERE a<0; END;"
     "ANALYZE; INSERT INTO sqlite_stat1 VALUES('t1','ai','9 3');");
@@ -483,9 +483,9 @@ int main(int argc, char **argv){
   scenario("empty", "empty.db", 0, -1);
   scenario("stat", "stat.db", 0, -1);
   scenario("stat2", "stat2.db", 0, -1);
-  scenario("shapes+aux", "shapes.db", "aux.db", -1);
-  scenario("big+aux", "big.db", "aux.db", -1);
-  scenario("empty+aux", "empty.db", "aux.db", -1);
+  scenario("shapes+aux", "shapes.db", "auxdb.db", -1);
+  scenario("big+aux", "big.db", "auxdb.db", -1);
+  scenario("empty+aux", "empty.db", "auxdb.db", -1);
   scenario("big-limit", "big.db", 0, 30);
   scenario("shapes-limit", "shapes.db", 0, 12);
   return 0;

@@ -22,10 +22,10 @@ use crate::utf::Encoding;
 use crate::vdbe::func::{FuncContext, FuncImpl};
 use crate::vdbe::Mem;
 
-pub mod aux;
 pub mod doclist;
 pub(crate) mod eval;
 pub(crate) mod expr;
+pub mod fts4aux;
 pub mod main;
 pub(crate) mod snippet;
 pub(crate) mod table;
@@ -587,7 +587,7 @@ pub fn init(db: &mut Connection) -> Result<Arc<Fts3Global>, ErrorCode> {
     if test_interface() {
         term::init(db)?;
     }
-    aux::init(db)?;
+    fts4aux::init(db)?;
     let (simple, porter, unicode) = builtin_modules();
     g.insert(b"simple", Some(simple));
     g.insert(b"porter", Some(porter));
