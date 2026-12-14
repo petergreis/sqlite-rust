@@ -152,8 +152,8 @@ impl ShmRegion {
             ShmMemory::Heap(w) => {
                 let sh = Self::half_shift(abs);
                 let mask = 0xFFFFu32 << sh;
-                let _ = Self::word(w, abs).fetch_update(order, Ordering::Relaxed, |x| {
-                    Some((x & !mask) | (u32::from(v) << sh))
+                update(Self::word(w, abs), order, |x| {
+                    (x & !mask) | (u32::from(v) << sh)
                 });
             }
         }
@@ -190,15 +190,24 @@ impl ShmRegion {
             ShmMemory::Heap(w) => {
                 for (i, &b) in data.iter().enumerate() {
                     let a = abs + i;
-                    let _ =
-                        Self::word(w, a).fetch_update(Ordering::Relaxed, Ordering::Relaxed, |x| {
-                            let mut bytes = x.to_ne_bytes();
-                            bytes[a % 4] = b;
-                            Some(u32::from_ne_bytes(bytes))
-                        });
+                    update(Self::word(w, a), Ordering::Relaxed, |x| {
+                        let mut bytes = x.to_ne_bytes();
+                        bytes[a % 4] = b;
+                        u32::from_ne_bytes(bytes)
+                    });
                 }
             }
         }
+    }
+}
+
+/// Atomically replace `word` with `f` of its value, with `order` for the
+/// store.  (A compare-and-swap loop: `fetch_update` is deprecated in newer
+/// Rust and its replacement, `try_update`, is not in Rust 1.75.)
+fn update(word: &AtomicU32, order: Ordering, f: impl Fn(u32) -> u32) {
+    let mut cur = word.load(Ordering::Relaxed);
+    while let Err(now) = word.compare_exchange_weak(cur, f(cur), order, Ordering::Relaxed) {
+        cur = now;
     }
 }
 
