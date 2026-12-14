@@ -13,8 +13,10 @@ A runnable version of every example is in
 ## Requirements
 
 * Rust 1.75 or later (`rustup update stable`).
-* Linux, macOS or Windows.  On Windows, CI
-  (`.github/workflows/windows.yml`) runs the library's test suite.  The
+* Linux, macOS or Windows.  CI runs the gates and the whole test suite
+  on Linux, the test suite on macOS, a build with Rust 1.75
+  (`.github/workflows/unix.yml`), and the library's test suite on
+  Windows (`.github/workflows/windows.yml`).  The
   tests that compare with C SQLite in another process are Unix-only, as is
   the TCL-suite harness (`crates/tcltest`).
 * No C compiler and no C SQLite are needed.  The library is all Rust.  Its

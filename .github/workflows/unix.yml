@@ -1,0 +1,62 @@
+# The port on Unix: the gates of every change (format, clippy, docs), the
+# whole test suite, the key-value VFS, and the replay of the TCL suite's
+# logs recorded with the C library.
+name: unix
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # Pinned to the toolchain the port is developed with, so new clippy
+      # lints in later releases do not fail the build unannounced.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.0"
+          components: clippy, rustfmt
+      - name: Format
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --release -- -D warnings
+      - name: Docs
+        run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Tests
+        run: cargo test --release --no-fail-fast --workspace --exclude tcltest
+      - name: Tests with the key-value VFS (kvvfs)
+        run: cargo test -p sqlite3 --release --no-fail-fast --features kvvfs
+      - name: TCL suite (replay of the recorded logs)
+        run: cargo test --release --no-fail-fast -p tcltest
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.97.0"
+          components: clippy
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --release -- -D warnings
+      - name: Tests
+        run: cargo test --release --no-fail-fast --workspace --exclude tcltest
+
+  # The oldest Rust the workspace says it supports (rust-version).
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.75.0"
+      - name: Build
+        run: cargo check --workspace --all-targets
