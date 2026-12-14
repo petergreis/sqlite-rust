@@ -268,7 +268,9 @@ meant for another thread.
 
 * Some C features are not ported: loadable extensions
   (`sqlite3_load_extension`), the shared cache, application-supplied allocators and mutexes, and the lookaside
-  allocator.  For the lookaside allocator, `sqlite3_db_status` reports 0.
+  allocator.  For the lookaside allocator and the schema and statement memory,
+  `sqlite3_db_status` reports 0; its page-cache memory (`CACHE_USED`) is
+  an estimate from the port's own sizes.
 * Upstream bugs found during the port are fixed here.  `upstream/` has a
   report for the SQLite developers.
 * [PORTING.md](PORTING.md) lists every difference ("Deliberate differences

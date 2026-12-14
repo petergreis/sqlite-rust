@@ -2,6 +2,7 @@
 # frames the port matches.  tests/replay.rs fails if a log gets less far.
 walvfs 309
 # The port has no lookaside allocator and does not measure memory per
-# connection: sqlite3_db_status gives 0 for those (PORTING.md).
+# connection: sqlite3_db_status gives 0 for those, and its CACHE_USED
+# estimate is made from the port's sizes (PORTING.md).
 dbstatus 31
 lookaside 61

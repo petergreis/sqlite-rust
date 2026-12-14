@@ -2883,6 +2883,28 @@ impl<E: Default + Send + 'static> Pager<E> {
     }
 
     /// `sqlite3PagerCacheStat`: hit, miss, write, spill counters.
+    /// `sqlite3PagerMemUsed`: an estimate of the memory the pager uses,
+    /// as C makes it: each cached page (its content and its header), the
+    /// pager itself with its file names, and a page of scratch space.
+    pub fn mem_used(&self) -> i64 {
+        let page_size = self.page_size.max(0) as usize;
+        let per_page = page_size + self.pcache.bytes_per_page_overhead();
+        let names = self.filename.path.len()
+            + self
+                .filename
+                .params
+                .iter()
+                .map(|(k, v)| k.len() + v.len() + 2)
+                .sum::<usize>()
+            + self.journal.len()
+            + self.wal_name.len();
+        let n = per_page * self.pcache.page_count() as usize
+            + std::mem::size_of::<Self>()
+            + names
+            + page_size;
+        n as i64
+    }
+
     pub fn cache_stat(&mut self, which: usize, reset: bool) -> u64 {
         let v = u64::from(self.stat[which]);
         if reset {

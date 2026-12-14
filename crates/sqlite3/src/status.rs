@@ -142,10 +142,13 @@ impl crate::connection::Connection {
     /// counter `op` (resetting it if `reset`), or `SQLITE_ERROR` for an
     /// unknown one.
     ///
-    /// The port has no lookaside allocator and does not account memory
-    /// per connection, so the `LOOKASIDE_*` counters and the memory
-    /// measures (`CACHE_USED`, `CACHE_USED_SHARED`, `SCHEMA_USED`,
-    /// `STMT_USED`) are zero.
+    /// `CACHE_USED` and `CACHE_USED_SHARED` (the same, as the port has no
+    /// shared cache) estimate the memory of the page caches as C does
+    /// ([`Pager::mem_used`](crate::pager::Pager::mem_used)), from the
+    /// port's own sizes, so the bytes differ from C's.  The port has no
+    /// lookaside allocator and does not account memory per connection,
+    /// so the `LOOKASIDE_*` counters, `SCHEMA_USED` and `STMT_USED` are
+    /// zero.
     pub fn db_status(
         &mut self,
         op: i32,
@@ -163,13 +166,20 @@ impl crate::connection::Connection {
         };
         Ok(match op {
             d::LOOKASIDE_USED
-            | d::CACHE_USED
             | d::SCHEMA_USED
             | d::STMT_USED
             | d::LOOKASIDE_HIT
             | d::LOOKASIDE_MISS_SIZE
-            | d::LOOKASIDE_MISS_FULL
-            | d::CACHE_USED_SHARED => (0, 0),
+            | d::LOOKASIDE_MISS_FULL => (0, 0),
+            d::CACHE_USED | d::CACHE_USED_SHARED => {
+                let n: i64 = self
+                    .dbs
+                    .iter()
+                    .filter_map(|x| x.bt.as_ref())
+                    .map(|bt| bt.pager().mem_used())
+                    .sum();
+                (n, 0)
+            }
             d::CACHE_HIT | d::CACHE_MISS | d::CACHE_WRITE | d::CACHE_SPILL => {
                 // (The pager's counters: hit, miss, write, spill.)
                 let which = if op == d::CACHE_SPILL {
@@ -219,5 +229,35 @@ mod tests {
         down(op, 3);
         assert_eq!(StatusOp::from_code(9), Some(StatusOp::MallocCount));
         assert_eq!(StatusOp::from_code(10), None);
+    }
+
+    /// `dbstatus-1.1` and `1.2`: the cache grows by one page's worth per
+    /// page, and a 9000-byte blob on 1024-byte pages takes ten pages.
+    #[test]
+    fn cache_used_follows_the_pages() {
+        use crate::connection::Connection;
+        use crate::os::OpenFlags;
+        let flags = OpenFlags::READWRITE | OpenFlags::CREATE;
+        let mut db = Connection::open_v2(":memory:", flags, None).expect("open");
+        let used = |db: &mut Connection| db.db_status(dbstatus::CACHE_USED, false).unwrap().0;
+        db.exec(b"PRAGMA page_size=1024; CREATE TABLE t1(x);", None)
+            .map_err(|(e, _)| e)
+            .unwrap();
+        let sz1 = used(&mut db);
+        db.exec(b"CREATE TABLE t2(y);", None)
+            .map_err(|(e, _)| e)
+            .unwrap();
+        let sz2 = used(&mut db);
+        let page = sz2 - sz1;
+        let base = sz1 - page;
+        assert!(page > 1024 && page < 1300, "{page}");
+        db.exec(b"INSERT INTO t1 VALUES(zeroblob(9000));", None)
+            .map_err(|(e, _)| e)
+            .unwrap();
+        assert_eq!(used(&mut db), base + 10 * page);
+        assert_eq!(
+            db.db_status(dbstatus::CACHE_USED_SHARED, false).unwrap().0,
+            base + 10 * page
+        );
     }
 }

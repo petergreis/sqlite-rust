@@ -628,6 +628,13 @@ impl<E: Default> PageCache<E> {
         self.n_ref_sum
     }
 
+    /// The memory one cached page takes besides its content: its arena
+    /// slot (the header fields and the caller's extra data).  C counts
+    /// `nExtra + sizeof(PgHdr) + 5*sizeof(void*)` (`sqlite3PagerMemUsed`).
+    pub fn bytes_per_page_overhead(&self) -> usize {
+        std::mem::size_of::<Slot<E>>()
+    }
+
     /// `sqlite3PcachePagecount`: pages in the cache.
     pub fn page_count(&self) -> u32 {
         self.n_page

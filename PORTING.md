@@ -84,7 +84,7 @@ golden data.
 | `printf.c` | 1737 | `printf.rs` | ✅ | `sqlite3_str`, `sqlite3_mprintf`, `sqlite3_snprintf`, every conversion including `%q %Q %w %j %J %r %!`, and the SQL-function argument mode.  C's buffer accounting is kept, so truncation and `SQLITE_TOOBIG` happen at the same points.  `%T`/`%S` take simplified arguments until `Token`/`SrcItem` exist; `sqlite3RecordErrorByteOffset` comes with the parser.  `RCStr` (reference-counted strings) is left to the callers that need it. |
 | `hash.c` | 273 | `hash.rs` | ✅ | Same buckets and list layout as C, so iteration order matches (checked against C). |
 | `rowset.c` | 502 | `rowset.rs` | ✅ | Same behaviour, simpler structure (`BTreeSet`). |
-| `status.c` | 446 | `status.rs` | 🟡 | `sqlite3_status` counters done; `sqlite3_db_status` needs the connection (Phase 7). |
+| `status.c` | 446 | `status.rs` | ✅ | `sqlite3_status` counters and `sqlite3_db_status` (`Connection::db_status`): the pager counters, `CACHE_USED` as an estimate from the port's sizes, deferred foreign keys, temp spill; the lookaside counters and the schema and statement memory are zero (see "Deliberate differences"). |
 | `malloc.c`, `mem1.c` | 898 + 291 | `malloc.rs` | ✅ | An accounting layer: `MemBuf`/`Charge` count toward `sqlite3_memory_used`, obey the soft and hard heap limits and `SQLITE_MAX_ALLOCATION_SIZE`, and can fail with `NoMem`.  Size rounding as `mem1.c`.  Checked step by step against C (300 scenarios, 36,000 steps, including allocations exactly at the limits).  See "Deliberate differences". |
 | `mem0/2/3/5.c` | ~1860 | | — | Not ported: alternative C allocators (no-op, debug, fixed heaps) with no role in Rust. |
 | `mutex.c`, `mutex_unix.c`, `mutex_w32.c`, `mutex_noop.c` | ~1400 | `mutex.rs` | ✅ | Explicit enter/leave, recursive and fast mutexes, the 12 static mutexes, `held`/`notheld`, the three threading modes, no-op mutexes.  Re-entering a fast mutex panics instead of deadlocking. |
@@ -2067,7 +2067,8 @@ All logs of the suite but three replay to their end:
 
 * `dbstatus` and `lookaside`: the port has no lookaside allocator and does
   not measure memory per connection, so `sqlite3_db_status` gives zero
-  for those counters.
+  for those counters; its page-cache estimate (`CACHE_USED`) is made from
+  the port's own sizes, so its bytes differ from C's.
 * `walvfs`: a VFS script runs SQL on the connection whose call it is in,
   and the port's connection is borrowed for the whole call (a `&mut`), so
   it cannot be entered again from inside it.
@@ -2242,8 +2243,8 @@ Fixed on the way:
 * A module can say whether its tables have `xUpdate` before one exists
   (`Module::has_update`), so `sqlite3_declare_vtab` refuses a writable
   WITHOUT ROWID table without a one-column PRIMARY KEY as C does.
-* New: `Connection::db_status` (`sqlite3_db_status`; the lookaside and
-  memory measures are zero, see below), `Connection::file_control`
+* New: `Connection::db_status` (`sqlite3_db_status`; the lookaside counters
+  and the schema and statement memory are zero, see below), `Connection::file_control`
   (`sqlite3_file_control`, with `DATA_VERSION`, `RESERVE_BYTES` and
   `RESET_CACHE` answered by the connection), `vdbe::sort::config_pmasz`
   and `open::config_uri` (`SQLITE_CONFIG_PMASZ` and `SQLITE_CONFIG_URI`,
@@ -2279,8 +2280,11 @@ the reason, at the top of the generated file.
   from C's, and tests that check them must be adapted.
 * **Lookaside** (the per-connection slot allocator) is not ported; Rust's
   allocator makes it unnecessary.  `SQLITE_DBSTATUS_LOOKASIDE_*` report
-  zero, as do the per-connection memory measures (`CACHE_USED`,
-  `SCHEMA_USED`, `STMT_USED`).
+  zero, as do the schema and statement memory measures (`SCHEMA_USED`,
+  `STMT_USED`).  `CACHE_USED` (and `CACHE_USED_SHARED`, the same without
+  a shared cache) is `sqlite3PagerMemUsed`'s estimate, made from the
+  port's own sizes: the cached pages with their headers, the pager and
+  its file names, and a page of scratch space.
 * **The fault injector is per thread** (C's is global), so tests that
   inject allocation failures can run in parallel.
 * **A live backup's destination gets the source's changes at its next
