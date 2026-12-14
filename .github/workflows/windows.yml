@@ -18,7 +18,7 @@ jobs:
       # lints in later releases do not fail the build unannounced.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.97.0"
+          toolchain: "1.99.1"
           components: clippy
       - name: Clippy (sqlite3, os-sys)
         run: cargo clippy -p sqlite3 -p sqlite3-os-sys --all-targets --release -- -D warnings
@@ -42,7 +42,7 @@ jobs:
       # lints in later releases do not fail the build unannounced.
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.97.0"
+          toolchain: "1.99.1"
           components: clippy
       - run: cargo clippy -p sqlite3 -p sqlite3-os-sys --features sqlite3/win-check,sqlite3-os-sys/win-check --all-targets -- -D warnings
       - run: cargo test -p sqlite3 --release --lib os::win
