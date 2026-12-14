@@ -15,7 +15,6 @@
 //! With `SCHEMA_FULL_FILE` set to the output of `SCHEMA_FULL=1
 //! schema_file_golden`, a mismatch also shows C's picture.
 
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use sqlite3::btree::{Btree, DbConfig};
@@ -40,7 +39,7 @@ fn unhex(s: &str) -> Vec<u8> {
 fn open(path: &Path) -> Btree {
     Btree::open(
         sqlite3::os::vfs_find(None).unwrap(),
-        Some(&FileName::new(path.as_os_str().as_bytes())),
+        Some(&FileName::new(path.as_os_str().as_encoded_bytes())),
         DbConfig {
             pager_flags: sqlite3::pager::pager_flags::CACHESPILL,
             ..DbConfig::default()

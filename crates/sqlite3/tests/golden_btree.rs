@@ -15,7 +15,6 @@
 #![cfg(unix)]
 
 use std::fmt::Write as _;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -375,7 +374,7 @@ fn walk(dir: &Path, name: &str, golden: &str, cfg: DbConfig) -> String {
     let vfs = vfs_find(None).unwrap();
     let bt = Btree::open(
         vfs,
-        Some(&FileName::new(db.as_os_str().as_bytes())),
+        Some(&FileName::new(db.as_os_str().as_encoded_bytes())),
         cfg,
         0,
         OpenFlags::READWRITE | OpenFlags::MAIN_DB,

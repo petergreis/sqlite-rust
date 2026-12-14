@@ -396,17 +396,14 @@ mod tests {
 
     #[test]
     fn spill_zero_opens_file_directly() {
-        #[cfg(unix)]
-        {
-            let vfs = super::super::vfs_find(None).unwrap();
-            let flags = OpenFlags::READWRITE
-                | OpenFlags::CREATE
-                | OpenFlags::EXCLUSIVE
-                | OpenFlags::DELETEONCLOSE
-                | OpenFlags::SUBJOURNAL;
-            let j = journal_open(Some(vfs), None, flags, 0).unwrap();
-            assert!(!j.is_in_memory_journal());
-        }
+        let vfs = super::super::vfs_find(None).unwrap();
+        let flags = OpenFlags::READWRITE
+            | OpenFlags::CREATE
+            | OpenFlags::EXCLUSIVE
+            | OpenFlags::DELETEONCLOSE
+            | OpenFlags::SUBJOURNAL;
+        let j = journal_open(Some(vfs), None, flags, 0).unwrap();
+        assert!(!j.is_in_memory_journal());
     }
 
     #[test]

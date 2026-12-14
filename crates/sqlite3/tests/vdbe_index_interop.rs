@@ -7,7 +7,6 @@
 //! keys the way `OP_SeekGE` and `OP_SeekGT` do: every seek must land on
 //! the entry Python predicts.
 
-use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -129,7 +128,7 @@ fn case(enc_name: &str, enc: Encoding) {
 
     let mut bt = Btree::open(
         vfs_find(None).unwrap(),
-        Some(&FileName::new(db.as_os_str().as_bytes())),
+        Some(&FileName::new(db.as_os_str().as_encoded_bytes())),
         DbConfig::default(),
         0,
         OpenFlags::READWRITE | OpenFlags::MAIN_DB,

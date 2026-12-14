@@ -961,6 +961,8 @@ mod tests {
                 assert!(vfs_find(Some(n)).is_some(), "{n}");
             }
         }
+        #[cfg(windows)]
+        assert_eq!(vfs_find(None).unwrap().name(), "win32");
     }
 
     #[test]

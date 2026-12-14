@@ -133,10 +133,7 @@ fn results_match_c() {
     std::fs::create_dir_all(&work).unwrap();
     // (Its real path, as getcwd() and so the database file names have it.)
     let work = std::fs::canonicalize(&work).unwrap();
-    let work_bytes = {
-        use std::os::unix::ffi::OsStrExt;
-        work.as_os_str().as_bytes().to_vec()
-    };
+    let work_bytes = { work.as_os_str().as_encoded_bytes().to_vec() };
     let saved_dir = std::env::current_dir().unwrap();
     // As exec_golden.c: a fixed "now", and local time is UTC.
     sqlite3::os::set_test_current_time(212_635_240_496_789);

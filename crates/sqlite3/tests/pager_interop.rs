@@ -7,7 +7,6 @@
 #![cfg(unix)]
 
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
@@ -85,7 +84,7 @@ fn open(path: &Path) -> Pager {
     let vfs = vfs_find(None).unwrap();
     let mut p = Pager::open(
         vfs,
-        Some(&FileName::new(path.as_os_str().as_bytes())),
+        Some(&FileName::new(path.as_os_str().as_encoded_bytes())),
         16,
         0,
         OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MAIN_DB,

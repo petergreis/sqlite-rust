@@ -4,7 +4,6 @@
 #![allow(dead_code)]
 
 use std::fmt::Write as _;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -369,7 +368,7 @@ impl Template {
 pub fn open(path: &Path) -> Btree {
     let mut bt = Btree::open(
         sqlite3::os::vfs_find(None).unwrap(),
-        Some(&FileName::new(path.as_os_str().as_bytes())),
+        Some(&FileName::new(path.as_os_str().as_encoded_bytes())),
         // C's connections have SQLITE_CacheSpill on by default, so a full
         // page cache spills dirty pages to the file mid-transaction.
         DbConfig {

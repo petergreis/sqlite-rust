@@ -3,7 +3,6 @@
 
 #![cfg(unix)]
 
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -46,7 +45,7 @@ fn py(script: &str, db: &Path) {
 fn open(path: &Path) -> Btree {
     Btree::open(
         vfs_find(None).unwrap(),
-        Some(&FileName::new(path.as_os_str().as_bytes())),
+        Some(&FileName::new(path.as_os_str().as_encoded_bytes())),
         DbConfig::default(),
         0,
         OpenFlags::READWRITE | OpenFlags::MAIN_DB,
@@ -256,7 +255,7 @@ fn word(i: u32) -> String {
 fn build_sql_db(path: &Path, page_size: i32, auto_vacuum: u8) -> Vec<i64> {
     let mut bt = Btree::open(
         vfs_find(None).unwrap(),
-        Some(&FileName::new(path.as_os_str().as_bytes())),
+        Some(&FileName::new(path.as_os_str().as_encoded_bytes())),
         DbConfig::default(),
         0,
         OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MAIN_DB,

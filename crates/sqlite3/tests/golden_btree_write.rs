@@ -15,7 +15,6 @@
 mod btree_common;
 
 use std::fmt::Write as _;
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -668,7 +667,7 @@ fn scenario(dir: &Path, header: &str, lines: &[&str]) -> String {
     );
     let mut bt = Btree::open(
         vfs_find(None).unwrap(),
-        Some(&FileName::new(db.as_os_str().as_bytes())),
+        Some(&FileName::new(db.as_os_str().as_encoded_bytes())),
         DbConfig::default(),
         0,
         OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MAIN_DB,

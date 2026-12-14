@@ -13,7 +13,6 @@
 mod btree_common;
 
 use std::fmt::Write as _;
-use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -222,7 +221,7 @@ fn integrity_check_and_damaged_files_match_c() {
             let _ = std::fs::remove_file(dir.join("c.db-wal"));
             let mut bt = Btree::open(
                 vfs_find(None).unwrap(),
-                Some(&FileName::new(copy.as_os_str().as_bytes())),
+                Some(&FileName::new(copy.as_os_str().as_encoded_bytes())),
                 DbConfig::default(),
                 0,
                 OpenFlags::READWRITE | OpenFlags::MAIN_DB,

@@ -76,9 +76,8 @@ fn fill_pattern(a: &mut [u8], off: usize, len: usize, seed: u32) {
 }
 
 fn open_pager(path: &Path, sz: u32, no_psow: bool) -> Result<Pager, ErrorCode> {
-    use std::os::unix::ffi::OsStrExt;
     let vfs = vfs_find(None).unwrap();
-    let mut name = FileName::new(path.as_os_str().as_bytes());
+    let mut name = FileName::new(path.as_os_str().as_encoded_bytes());
     let mut flags = OpenFlags::READWRITE | OpenFlags::CREATE | OpenFlags::MAIN_DB;
     if no_psow {
         name = name.with_param(*b"psow", *b"0");
