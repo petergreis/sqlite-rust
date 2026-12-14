@@ -77,6 +77,7 @@ tools/golden/               harnesses that produce tests/data from the C code
 tools/codegen/              generates parse/token.rs, parse/keywords.rs, error.rs, vdbe/opcodes.rs
 tools/tcl2rust/             converts TCL test files into Rust test tables
 tools/capi/                 generates crates/capi/include/sqlite3.h; records the C test's output
+tools/bench/                speed against C: SQLite's speedtest1 on both (run.sh)
 upstream/                   report and patch for the printf.c bug, for the SQLite developers
 GETTING_STARTED.md          installing and using the library
 docs/API.md                 the C API and its Rust counterparts
@@ -104,8 +105,13 @@ module is C SQLite) and are skipped if it is missing; the C interface's
 test needs a C compiler.
 
 CI (`.github/workflows/`) runs format, clippy, docs and every test on
-Linux, the tests and the Swift package on macOS, a build with Rust 1.75,
-and the library's tests on Windows.
+Linux, the tests, the TCL suite and the Swift package on macOS, a build
+with Rust 1.75, and the library's tests on Windows.
+
+Speed: on SQLite's own benchmark (`test/speedtest1.c`, run against both
+by `tools/bench/run.sh`) the port computes identical results and takes
+about 2.5 times as long as C; PORTING.md ("Performance") has the details
+and where the time goes.
 
 ## Regenerating generated files
 

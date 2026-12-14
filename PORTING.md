@@ -2295,6 +2295,37 @@ unwind into C.  Differences: the threading model is C's
 `Row`, `SQLiteError`, transactions, and SQL functions, aggregates and
 collations written in Swift; its tests run on macOS in CI.
 
+## Performance
+
+`tools/bench/run.sh` runs SQLite's own benchmark, `test/speedtest1.c`,
+linked once with C SQLite (the amalgamation, `-O2`) and once with the
+port through its C interface (`crates/capi`; `tools/bench/port_shim.c`
+supplies the printf family and the few configuration calls speedtest1 has
+that the interface lacks).  Both compute identical results (speedtest1's
+`--verify` hash).  On the default workload (the "mix1" test sets at size
+100; Linux x86-64, fastest of three runs):
+
+| | C | port | port / C |
+|---|---|---|---|
+| total | 4.92 s | 12.28 s | 2.5 |
+
+The port takes from about the same time as C (lookups by integer primary
+key: 1.1, by text key: 1.35; JSON: 1.1 to 1.9) to several times as long
+(index creation and ANALYZE: 4.7 to 5; recursive CTEs: 3.4 to 5.3;
+`json_set` on text JSON: 6.9); most tests are 2 to 3.  Link-time
+optimization and a single code-generation unit change nothing measurable,
+so the gap is in the code, not the build.
+
+Callgrind on the "main" set: the port executes 3.7 times C's
+instructions, and about a quarter of them are allocation and copying
+(`malloc`, `free`, `memcpy`): values are copied into new buffers where C
+points into the page or reuses a register's buffer.  The allocations come
+mostly from the VDBE: reading a column (`cursor::column`,
+`record::serial_get`), copying registers (`Mem::clone`), building records
+(`make_record`), new register arrays and cursors per statement run, and
+`Mem::set_str`; LIKE allocates per call.  These are the places to work on
+first.
+
 ## Deliberate differences from C
 
 * **Memory accounting** covers SQLite's own buffers (`MemBuf`/`Charge`),
