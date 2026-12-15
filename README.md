@@ -3,10 +3,13 @@
 An idiomatic Rust port of SQLite 3.54.1, in progress.  The C source it is
 ported from is in `../sqlite-src-3540100`.
 
-**Status: the library is complete on Unix and Windows (phases 1 to 8 of
-[PORTING.md](PORTING.md)); in Phase 9, SQLite's TCL test suite, all but
-three of the 1,373 recorded test logs replay to their end** (the three are
-listed, with the reasons, in PORTING.md).  The SQL engine, the b-tree, the
+**Status: the library is complete on Linux, macOS and Windows (phases 1
+to 8 of [PORTING.md](PORTING.md)); in Phase 9, SQLite's TCL test suite,
+all but three of the 1,373 recorded test logs replay to their end** (the
+three are listed, with the reasons, in PORTING.md).  macOS uses the Unix
+VFS with Apple's specifics, as C does (`F_FULLFSYNC` for `PRAGMA
+fullfsync`, `EDEVERR`), and CI runs the whole test suite, the TCL replay
+and the Swift package there; the Windows VFS is tested on Windows by CI.  The SQL engine, the b-tree, the
 pager and WAL, memory-mapped I/O, the Unix, Windows and key-value
 (`kvvfs`) VFSes, JSON, FTS3/FTS4, FTS5, R-Tree, Geopoly, `dbstat`,
 `sqlite_dbpage`, `bytecode()` and `carray()` are ported.  It can also be
@@ -106,7 +109,11 @@ test needs a C compiler.
 
 CI (`.github/workflows/`) runs format, clippy, docs and every test on
 Linux, the tests, the TCL suite and the Swift package on macOS, a build
-with Rust 1.75, and the library's tests on Windows.
+with Rust 1.75, and the library's tests on Windows.  The TCL logs were
+recorded with C on Linux; on macOS nine of them stop early by design,
+where C would too: SQLite makes unnamed temporary files with `O_TMPFILE`
+only on Linux, elsewhere it names them randomly, and the random values
+that follow differ (`crates/tcltest/machine_dependent_no_tmpfile.txt`).
 
 Speed: on SQLite's own benchmark (`test/speedtest1.c`, run against both
 by `tools/bench/run.sh`) the port computes identical results and takes

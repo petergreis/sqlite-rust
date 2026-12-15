@@ -6,7 +6,9 @@
 //!
 //! A few logs read the recording machine itself (the root directory, a
 //! file created at `/` as root).  With `TCLTEST_OTHER_MACHINE` set (CI
-//! does), `machine_dependent.txt` adds them to the known differences.
+//! does), `machine_dependent.txt` adds them to the known differences, and
+//! off Linux `machine_dependent_no_tmpfile.txt` those whose random values
+//! depend on how temporary files are made.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -14,15 +16,23 @@ use std::path::Path;
 #[test]
 fn tcl_suite() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let machine: Vec<String> = std::fs::read_to_string(root.join("machine_dependent.txt"))
-        .unwrap_or_default()
+    // (Linux has O_TMPFILE, like the machine the logs were recorded on.)
+    let mut machine_lists = vec!["machine_dependent.txt"];
+    if !cfg!(any(target_os = "linux", target_os = "android")) {
+        machine_lists.push("machine_dependent_no_tmpfile.txt");
+    }
+    let machine: Vec<String> = machine_lists
+        .iter()
+        .map(|f| std::fs::read_to_string(root.join(f)).unwrap_or_default())
+        .collect::<Vec<_>>()
+        .join("\n")
         .lines()
         .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
         .filter_map(|l| l.split_whitespace().next().map(str::to_string))
         .collect();
     let mut lists = vec!["known_differences.txt"];
     if std::env::var_os("TCLTEST_OTHER_MACHINE").is_some() {
-        lists.push("machine_dependent.txt");
+        lists.extend(machine_lists.iter().copied());
     }
     let known: BTreeMap<String, usize> = lists
         .iter()

@@ -1,0 +1,16 @@
+# Logs recorded on Linux, where SQLite (C, and the port alike: os_unix.c
+# uses O_TMPFILE only on Linux) creates unnamed temporary files without
+# drawing on the random-number stream.  Elsewhere (macOS) each temporary
+# file gets a random name, so random() and randomblob() give other values
+# from that point on, and these logs stop early: the name, then the
+# frames that match.  Used with TCLTEST_OTHER_MACHINE set, on systems
+# other than Linux.
+avtrans 10505
+pragma 3847
+savepoint 1311
+savepoint2 349
+sort5 16171
+tempfault 10973
+temptable2 391
+trans 10753
+vacuum3 1501

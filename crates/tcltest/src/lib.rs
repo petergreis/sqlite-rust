@@ -1912,11 +1912,16 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
         }
         b"crashparams" => {
             let file = f.get(4).map_or(&[][..], |x| &x[..]);
+            // The test names the file from `pwd`, which Tcl gives with
+            // symbolic links resolved (macOS: /tmp is /private/tmp), as
+            // opened files' full paths are; a replay names it from the
+            // recorded directory, so resolve its directory here.
+            let file = resolve_dir(file);
             let ok = crash::params(
                 num(&f, 1) as i32,
                 num(&f, 2) as i32,
                 num(&f, 3) as i32,
-                file,
+                &file,
             );
             vec![s("ok"), int(i64::from(!ok))]
         }
@@ -3172,6 +3177,26 @@ pub fn replay_in_dir(name: &str, log: &[u8]) -> ReplayResult {
     }
     let _ = std::fs::remove_dir_all(&dir);
     r
+}
+
+/// `file` with its directory's symbolic links resolved (as it is when it
+/// exists; otherwise unchanged).
+fn resolve_dir(file: &[u8]) -> Vec<u8> {
+    let Some(k) = file.iter().rposition(|&c| c == b'/') else {
+        return file.to_vec();
+    };
+    let dir = String::from_utf8_lossy(&file[..k]).into_owned();
+    match std::fs::canonicalize(if dir.is_empty() { "/" } else { &dir }) {
+        Ok(real) => {
+            let mut out = real.to_string_lossy().into_owned().into_bytes();
+            if out.last() != Some(&b'/') {
+                out.push(b'/');
+            }
+            out.extend_from_slice(&file[k + 1..]);
+            out
+        }
+        Err(_) => file.to_vec(),
+    }
 }
 
 /// Make symbolic link `link` pointing at `target`.
