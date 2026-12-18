@@ -68,7 +68,11 @@ fn backup_as_c() {
     let out: Out = Arc::new(Mutex::new(Vec::new()));
     let o = &out;
     let (mut s, mut d, mut ot) = (open("src.db"), open("dst.db"), open("src.db"));
-    run(&mut s, o, "PRAGMA page_size=1024; CREATE TABLE t(x); WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<200) INSERT INTO t SELECT randomblob(300) FROM c; CREATE INDEX tx ON t(x)");
+    run(
+        &mut s,
+        o,
+        "PRAGMA page_size=1024; CREATE TABLE t(x); WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<200) INSERT INTO t SELECT randomblob(300) FROM c; CREATE INDEX tx ON t(x)",
+    );
     run(
         &mut d,
         o,

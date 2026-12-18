@@ -5,15 +5,15 @@ use super::ast::{Expr, Token};
 use super::parse::Parse;
 use crate::btree::meta;
 use crate::connection::{
-    flags, Connection, DBFLAG_PREFER_BUILTIN, DBFLAG_VACUUM, DBFLAG_VACUUM_INTO,
+    Connection, DBFLAG_PREFER_BUILTIN, DBFLAG_VACUUM, DBFLAG_VACUUM_INTO, flags,
 };
 use crate::error::ErrorCode;
 use crate::os::OpenFlags;
 use crate::pager::{journal_mode, pager_flags};
 use crate::utf::Encoding;
-use crate::vdbe::opcodes::op;
 use crate::vdbe::Mem;
 use crate::vdbe::Step;
+use crate::vdbe::opcodes::op;
 
 /// `sqlite3Vacuum`: VACUUM, of database `nm` if given, INTO `into` if given.
 pub fn vacuum(p: &mut Parse, nm: Option<&Token>, into: Option<Box<Expr>>) {
@@ -299,7 +299,9 @@ fn vacuum_body(
     r?;
 
     // Copy the triggers, views and virtual tables.
-    let mut ins = format!("INSERT INTO {z_db_vacuum}.sqlite_schema SELECT*FROM \"{main_w}\".sqlite_schema WHERE type IN('view','trigger') OR(type='table'AND rootpage=0)");
+    let mut ins = format!(
+        "INSERT INTO {z_db_vacuum}.sqlite_schema SELECT*FROM \"{main_w}\".sqlite_schema WHERE type IN('view','trigger') OR(type='table'AND rootpage=0)"
+    );
     let r = db.exec(ins.as_bytes(), None);
     ins.clear();
     r?;

@@ -13,7 +13,7 @@ use crate::vdbe::program::P4;
 use super::ast::*;
 use super::attach::DbFixer;
 use super::build::{check_object_name, has_explicit_nulls, locate_table_item, two_part_name};
-use super::expr::{expr_dup_flags, list_dup_flags, select_dup, span_dup, src_list_dup, PExpr};
+use super::expr::{PExpr, expr_dup_flags, list_dup_flags, select_dup, span_dup, src_list_dup};
 use super::parse::Parse;
 use super::schema::*;
 use super::select::{append_from_term, append_list, name_from_token, select_new};

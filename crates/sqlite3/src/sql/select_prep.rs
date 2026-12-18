@@ -18,21 +18,21 @@ use super::expr::{
     skip_collate_and_likely,
 };
 use super::exprinfo::{
-    expr_affinity, expr_coll_seq, expr_data_type, with_tab, with_tab_mut, AFF_FLEXNUM,
+    AFF_FLEXNUM, expr_affinity, expr_coll_seq, expr_data_type, with_tab, with_tab_mut,
 };
 use super::parse::Parse;
 use super::resolve::{
-    create_column_expr, id_list_index, match_ename, resolve_select_names, src_item_column_used,
-    NameCtx,
+    NameCtx, create_column_expr, id_list_index, match_ename, resolve_select_names,
+    src_item_column_used,
 };
 use super::schema::{
-    affinity_type, colflag, column_type, tf, Column, Table, TableKind, STD_TYPE, STD_TYPE_AFFINITY,
+    Column, STD_TYPE, STD_TYPE_AFFINITY, Table, TableKind, affinity_type, colflag, column_type, tf,
 };
 use super::select::{attach_subquery, src_item_name};
 use super::tk;
 use super::walker::{
-    walk_expr, walk_expr_list, walk_expr_nn, walk_select, walk_select_expr, walk_select_from,
-    Walker, Wrc,
+    Walker, Wrc, walk_expr, walk_expr_list, walk_expr_nn, walk_select, walk_select_expr,
+    walk_select_from,
 };
 
 /// `sqlite3SelectPrep`: expand, resolve and type `s`, within the outer
@@ -877,7 +877,7 @@ pub fn subquery_column_types(p: &mut Parse, tab: &Shared<Table>, s: &Select, aff
         let mut z_type = column_type_impl(p, &chain, pe);
         if z_type
             .as_deref()
-            .map_or(true, |z| affinity != affinity_type(z, None))
+            .is_none_or(|z| affinity != affinity_type(z, None))
         {
             if affinity == aff::NUMERIC || affinity == AFF_FLEXNUM {
                 z_type = Some(b"NUM".to_vec());

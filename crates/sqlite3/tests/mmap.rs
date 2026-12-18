@@ -9,7 +9,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
 use sqlite3::connection::Connection;
-use sqlite3::os::{vfs_find, FileControl, FileName, OpenFlags};
+use sqlite3::os::{FileControl, FileName, OpenFlags, vfs_find};
 
 fn tmpdir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("sqlite-rs-mmap-{tag}-{}", std::process::id()));

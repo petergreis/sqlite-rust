@@ -6,13 +6,13 @@
 
 use std::sync::Arc;
 
-use crate::connection::{flags, Connection};
+use crate::connection::{Connection, flags};
 use crate::error::ErrorCode;
 use crate::pcache::PageId;
 use crate::vdbe::func::FuncContext;
-use crate::vdbe::mem::{datatype, Mem};
+use crate::vdbe::mem::{Mem, datatype};
 use crate::vtab::{
-    config, constraint_op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, config, constraint_op,
 };
 
 /// `SQLITE_INDEX_SCAN_UNIQUE`

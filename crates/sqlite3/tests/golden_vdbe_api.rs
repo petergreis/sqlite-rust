@@ -18,11 +18,11 @@ mod vdbe_common;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use sqlite3::connection::{flags as dbflags, limit, Connection, Preparer, PreparerHook};
+use sqlite3::connection::{Connection, Preparer, PreparerHook, flags as dbflags, limit};
 use sqlite3::utf::Encoding;
-use sqlite3::vdbe::api::{prep, Statement};
-use sqlite3::vdbe::mem::Mem;
 use sqlite3::vdbe::Step;
+use sqlite3::vdbe::api::{Statement, prep};
+use sqlite3::vdbe::mem::Mem;
 use vdbe_common::*;
 
 /// One column with recipe `r` (`getCol`).

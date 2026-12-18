@@ -12,9 +12,9 @@ A runnable version of every example is in
 
 ## Requirements
 
-* Rust 1.75 or later (`rustup update stable`).
+* Rust 1.85 or later (`rustup update stable`).
 * Linux, macOS or Windows.  CI runs the gates and the whole test suite
-  on Linux, the test suite and the TCL suite on macOS, a build with Rust 1.75
+  on Linux, the test suite and the TCL suite on macOS, a build with Rust 1.85
   (`.github/workflows/unix.yml`), and the library's test suite on
   Windows (`.github/workflows/windows.yml`).  The
   tests that compare with C SQLite in another process are Unix-only, as is

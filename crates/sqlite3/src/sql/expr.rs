@@ -10,7 +10,7 @@ use crate::util::strings::{dequote, str_icmp};
 use super::ast::*;
 use super::parse::Parse;
 use super::tk;
-use super::walker::{walk_expr_list, walk_expr_nn, Walker, Wrc};
+use super::walker::{Walker, Wrc, walk_expr_list, walk_expr_nn};
 
 /// A boxed expression, as the builders pass them around (`Expr*`).
 pub type PExpr = Option<Box<Expr>>;
@@ -212,7 +212,7 @@ pub fn order_by_aggregate_error(p: &mut Parse, e: &Expr) {
 /// call (`f(x ORDER BY y)`).
 pub fn add_function_order_by(p: &mut Parse, e: Option<&mut Expr>, order_by: Box<ExprList>) {
     let Some(e) = e else { return };
-    if e.list().map_or(true, |l| l.a.is_empty()) {
+    if e.list().is_none_or(|l| l.a.is_empty()) {
         // C keeps the list for clean-up but does not attach it.
         return;
     }

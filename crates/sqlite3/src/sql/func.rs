@@ -12,11 +12,11 @@ use std::sync::Arc;
 use crate::connection::limit;
 use crate::error::ErrorCode;
 use crate::printf::{Arg, SqlArgs, StrAccum, StrError};
-use crate::utf::{push_utf8, skip_utf8, utf8_char_len, utf8_read, Encoding};
+use crate::utf::{Encoding, push_utf8, skip_utf8, utf8_char_len, utf8_read};
 use crate::util::ctype::{hex_to_int, is_id_char, is_xdigit};
 use crate::util::num::{add_int64, atof, sub_int64};
 use crate::vdbe::func::{AggregateFunction, FuncContext, FuncImpl};
-use crate::vdbe::mem::{mem_compare, Mem};
+use crate::vdbe::mem::{Mem, mem_compare};
 
 /// `SQLITE_INTEGER` ... `SQLITE_NULL`
 const INTEGER: i32 = 1;
@@ -672,11 +672,7 @@ fn pattern_compare_at(
         }
         return NOMATCH;
     }
-    if at(zs, s) == 0 {
-        MATCH
-    } else {
-        NOMATCH
-    }
+    if at(zs, s) == 0 { MATCH } else { NOMATCH }
 }
 
 /// `sqlite3_strglob`: 0 if `string` matches the GLOB `pattern`.
@@ -2049,11 +2045,7 @@ fn percent_binary_search(a: &[f64], y: f64, exact: bool) -> i64 {
             return mid;
         }
     }
-    if exact {
-        -1
-    } else {
-        first
-    }
+    if exact { -1 } else { first }
 }
 
 /// `percentError`: `fmt` with the function's name for `%s`.

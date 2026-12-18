@@ -130,11 +130,7 @@ impl UnpackedKey for TestKey {
             let rc = match &self.vals[i] {
                 Val::Int(r) => {
                     if st >= 10 {
-                        if st == 10 {
-                            -1
-                        } else {
-                            1
-                        }
+                        if st == 10 { -1 } else { 1 }
                     } else if st == 0 {
                         -1
                     } else if st == 7 {
@@ -146,11 +142,7 @@ impl UnpackedKey for TestKey {
                 }
                 Val::Real(r) => {
                     if st >= 10 {
-                        if st == 10 {
-                            -1
-                        } else {
-                            1
-                        }
+                        if st == 10 { -1 } else { 1 }
                     } else if st == 0 {
                         -1
                     } else if st == 7 {

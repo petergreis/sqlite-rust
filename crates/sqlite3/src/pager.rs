@@ -37,7 +37,7 @@ use crate::os::memjournal::{journal_open, mem_journal_open};
 use crate::os::{
     AccessCheck, FileControl, FileName, IoCap, LockLevel, OpenFlags, SyncFlags, Vfs, VfsFile,
 };
-use crate::pcache::{flags as pg, Page, PageCache, PageId, Pgno};
+use crate::pcache::{Page, PageCache, PageId, Pgno, flags as pg};
 use crate::wal::Wal;
 
 // ---------------------------------------------------------------------------
@@ -979,7 +979,7 @@ impl<E: Default + Send + 'static> Pager<E> {
             let is_synced = if is_main {
                 self.no_sync || *offset <= self.journal_hdr
             } else {
-                pg.map_or(true, |p| self.pcache.page(p).flags() & pg::NEED_SYNC == 0)
+                pg.is_none_or(|p| self.pcache.page(p).flags() & pg::NEED_SYNC == 0)
             };
             if is_open(&self.fd)
                 && (self.e_state >= WRITER_DBMOD || self.e_state == OPEN)

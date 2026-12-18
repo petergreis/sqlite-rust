@@ -2,7 +2,7 @@
 //! `porter` and `trigram`.
 
 use super::unicode;
-use super::{Fts5Global, TokenFn, Tokenizer, TokenizerModule, PATTERN_GLOB, PATTERN_LIKE};
+use super::{Fts5Global, PATTERN_GLOB, PATTERN_LIKE, TokenFn, Tokenizer, TokenizerModule};
 use crate::error::ErrorCode;
 use crate::util::strings::str_icmp;
 

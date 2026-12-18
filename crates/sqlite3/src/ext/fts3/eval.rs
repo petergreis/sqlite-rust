@@ -6,17 +6,17 @@
 use std::sync::{Arc, Mutex};
 
 use super::doclist::{
-    columnlist_copy, count_docids, docid_cmp, doclist_next, doclist_or_merge, doclist_phrase_merge,
-    doclist_prev, get_varint, get_varint32, poslist_copy, poslist_near_merge, poslist_phrase_merge,
-    rd, BUFFER_PADDING,
+    BUFFER_PADDING, columnlist_copy, count_docids, docid_cmp, doclist_next, doclist_or_merge,
+    doclist_phrase_merge, doclist_prev, get_varint, get_varint32, poslist_copy, poslist_near_merge,
+    poslist_phrase_merge, rd,
 };
-use super::expr::{Expr, AND, NEAR, NOT, OR, PHRASE};
+use super::expr::{AND, Expr, NEAR, NOT, OR, PHRASE};
 use super::table::*;
 use super::tokenizer::open_tokenizer;
 use super::write::{
-    pending_list_append, pending_list_append_varint, MultiSegReader, SegFilter, SEGCURSOR_ALL,
-    SEGMENT_COLUMN_FILTER, SEGMENT_FIRST, SEGMENT_IGNORE_EMPTY, SEGMENT_PREFIX,
-    SEGMENT_REQUIRE_POS,
+    MultiSegReader, SEGCURSOR_ALL, SEGMENT_COLUMN_FILTER, SEGMENT_FIRST, SEGMENT_IGNORE_EMPTY,
+    SEGMENT_PREFIX, SEGMENT_REQUIRE_POS, SegFilter, pending_list_append,
+    pending_list_append_varint,
 };
 use crate::error::ErrorCode;
 use crate::printf::Arg;
@@ -1122,7 +1122,7 @@ impl W<'_> {
         for ii in 0..n_token {
             let mut best: Option<usize> = None;
             for (k, t) in tc.iter().enumerate() {
-                if t.live && t.root == root && best.map_or(true, |b| t.n_ovfl < tc[b].n_ovfl) {
+                if t.live && t.root == root && best.is_none_or(|b| t.n_ovfl < tc[b].n_ovfl) {
                     best = Some(k);
                 }
             }
@@ -1407,7 +1407,7 @@ impl W<'_> {
         let n = &ex.nodes[e];
         if *rc == ErrorCode::OK
             && n.e_type == NEAR
-            && n.parent.map_or(true, |p| ex.nodes[p].e_type != NEAR)
+            && n.parent.is_none_or(|p| ex.nodes[p].e_type != NEAR)
         {
             // Find the left-most phrase.
             let mut p = e;
@@ -1468,7 +1468,7 @@ impl W<'_> {
                     && et == NEAR
                     && ex.nodes[e]
                         .parent
-                        .map_or(true, |p| ex.nodes[p].e_type != NEAR)
+                        .is_none_or(|p| ex.nodes[p].e_type != NEAR)
                 {
                     let prev = c.i_prev_id;
                     let mut p = e;

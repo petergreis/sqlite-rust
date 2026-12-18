@@ -7,7 +7,7 @@ use crate::util::bstr::bstr;
 use crate::util::strings::{dequote, eq_ignore_case, str_icmp};
 
 use super::ast::*;
-use super::expr::{expr, list_append, set_name, PExpr};
+use super::expr::{PExpr, expr, list_append, set_name};
 use super::parse::Parse;
 use super::tk;
 
@@ -482,7 +482,7 @@ fn expr_list_is_no_affinity(p: &mut Parse, row: Option<&mut ExprList>) -> bool {
     row.a.iter().all(|it| {
         it.expr
             .as_deref()
-            .map_or(true, |e| super::exprinfo::expr_affinity(p.db, e) == 0)
+            .is_none_or(|e| super::exprinfo::expr_affinity(p.db, e) == 0)
     })
 }
 
@@ -491,9 +491,9 @@ fn expr_list_is_no_affinity(p: &mut Parse, row: Option<&mut ExprList>) -> bool {
 fn expr_list_is_constant(p: &mut Parse, l: &mut ExprList, no_is: bool) -> bool {
     let code = if no_is { 6 } else { 1 };
     l.a.iter_mut().all(|it| {
-        it.expr.as_deref_mut().map_or(true, |e| {
-            super::expr::expr_is_const_code(Some(&*p), e, code)
-        })
+        it.expr
+            .as_deref_mut()
+            .is_none_or(|e| super::expr::expr_is_const_code(Some(&*p), e, code))
     })
 }
 
@@ -513,7 +513,7 @@ pub fn multi_values(
     let use_compound = p.b_has_with
         || p.db.init.busy != 0
         || !expr_list_is_constant(p, &mut row, true)
-        || (left.src.as_ref().map_or(true, |s| s.a.is_empty())
+        || (left.src.as_ref().is_none_or(|s| s.a.is_empty())
             && !expr_list_is_no_affinity(p, left.e_list.as_deref_mut()))
         || p.e_parse_mode != 0
         || p.db.multi_values_compound;
@@ -532,7 +532,7 @@ pub fn multi_values(
         s.prior = Some(left);
         return s;
     }
-    if left.src.as_ref().map_or(true, |s| s.a.is_empty()) {
+    if left.src.as_ref().is_none_or(|s| s.a.is_empty()) {
         // Start the co-routine, and make the SELECT that reads it.
         p.vdbe();
         let mut ret = select_new(p, None, None, None, None, None, None, 0, None);

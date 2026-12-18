@@ -208,7 +208,7 @@ impl Fts5Hash {
         let mut keys: Vec<Vec<u8>> = self
             .entries
             .keys()
-            .filter(|k| prefix.map_or(true, |t| k.len() >= t.len() && k[..t.len()] == *t))
+            .filter(|k| prefix.is_none_or(|t| k.len() >= t.len() && k[..t.len()] == *t))
             .cloned()
             .collect();
         keys.sort();

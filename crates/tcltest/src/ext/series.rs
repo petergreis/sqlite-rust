@@ -7,10 +7,10 @@ use std::sync::Arc;
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
 use sqlite3::vdbe::func::FuncContext;
-use sqlite3::vdbe::mem::{datatype, Mem};
+use sqlite3::vdbe::mem::{Mem, datatype};
 use sqlite3::vtab::{
-    config, constraint_op as op, scan_flag, CreateKind, IndexInfo, Module, VTab, VTabCursor,
-    VtabError, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, config,
+    constraint_op as op, scan_flag,
 };
 
 const COLUMN_VALUE: i32 = 0;
@@ -232,11 +232,7 @@ impl Cursor {
         };
         self.o_step = if idx_num & 0x04 != 0 {
             let s = next(args);
-            if s == 0 {
-                1
-            } else {
-                s
-            }
+            if s == 0 { 1 } else { s }
         } else {
             1
         };

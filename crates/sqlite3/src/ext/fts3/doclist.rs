@@ -502,11 +502,7 @@ pub fn docid_cmp(desc: bool, i1: i64, i2: i64) -> i64 {
         std::cmp::Ordering::Equal => 0,
         std::cmp::Ordering::Less => -1,
     };
-    if desc {
-        -c
-    } else {
-        c
-    }
+    if desc { -c } else { c }
 }
 
 /// `fts3DoclistOrMerge`: the union of two doclists (padded).

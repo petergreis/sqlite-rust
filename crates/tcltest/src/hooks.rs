@@ -6,7 +6,7 @@
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
 
-use crate::{call_back_lent, int, s, Frame};
+use crate::{Frame, call_back_lent, int, s};
 
 /// Call back: the script's result, or `None` if it failed.
 fn call(
@@ -34,11 +34,7 @@ fn atoi(z: &[u8]) -> i64 {
     let n: i64 = d.bytes().take_while(u8::is_ascii_digit).fold(0i64, |a, c| {
         a.wrapping_mul(10).wrapping_add(i64::from(c - b'0'))
     });
-    if neg {
-        -n
-    } else {
-        n
-    }
+    if neg { -n } else { n }
 }
 
 /// `Tcl_GetIntFromObj` on the WAL hook's result: an integer, else `None`.
@@ -71,7 +67,7 @@ pub(crate) fn request(db: &mut Connection, h: usize, kind: &[u8], f: &Frame) {
         b"commit_hook" => {
             db.commit_hook(on.then(|| {
                 Box::new(move |db: &mut Connection| {
-                    call(h, "commit_hook", &[], Some((h, db))).map_or(true, |z| atoi(&z) != 0)
+                    call(h, "commit_hook", &[], Some((h, db))).is_none_or(|z| atoi(&z) != 0)
                 }) as Box<_>
             }));
         }
@@ -79,7 +75,7 @@ pub(crate) fn request(db: &mut Connection, h: usize, kind: &[u8], f: &Frame) {
             if on { num(4) as i32 } else { 0 },
             on.then(|| {
                 Box::new(move |db: &mut Connection| {
-                    call(h, "progress", &[], Some((h, db))).map_or(true, |z| atoi(&z) != 0)
+                    call(h, "progress", &[], Some((h, db))).is_none_or(|z| atoi(&z) != 0)
                 }) as Box<_>
             }),
         ),

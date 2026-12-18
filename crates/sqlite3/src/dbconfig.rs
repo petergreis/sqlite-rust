@@ -1,6 +1,6 @@
 //! `sqlite3_db_config` and `sqlite3_limit` (`main.c`).
 
-use crate::connection::{flags, limit, Connection};
+use crate::connection::{Connection, flags, limit};
 use crate::error::ErrorCode;
 
 /// The `SQLITE_DBCONFIG_*` options.

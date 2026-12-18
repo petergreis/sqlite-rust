@@ -46,8 +46,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::simulate;
 use super::{
-    AccessCheck, FileControl, FileName, IoCap, LockLevel, OpenFlags, ShmLockOp, ShmMapped,
-    ShmRegion, SyncFlags, Vfs, VfsFile, DEFAULT_SECTOR_SIZE, SHM_NLOCK, TEMP_FILE_PREFIX,
+    AccessCheck, DEFAULT_SECTOR_SIZE, FileControl, FileName, IoCap, LockLevel, OpenFlags,
+    SHM_NLOCK, ShmLockOp, ShmMapped, ShmRegion, SyncFlags, TEMP_FILE_PREFIX, Vfs, VfsFile,
 };
 use crate::error::{ErrorCode, Result};
 use sqlite3_os_sys::lock_bytes::{PENDING_BYTE, RESERVED_BYTE, SHARED_FIRST, SHARED_SIZE};
@@ -452,7 +452,7 @@ impl<A: WinApi> WinOs<A> {
                         e,
                         "winGetTempname2",
                         b"",
-                    ))
+                    ));
                 }
             }
         }
@@ -1641,7 +1641,7 @@ impl<A: WinApi> VfsFile for WinFile<A> {
                             e,
                             "winShmMap1",
                             self.path(),
-                        ))
+                        ));
                     }
                 };
                 if sz < n_byte {

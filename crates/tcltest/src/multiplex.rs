@@ -12,8 +12,8 @@ use sqlite3::os::{
     AccessCheck, FileControl, FileName, IoCap, LockLevel, OpenFlags, ShmLockOp, ShmMapped,
     SyncFlags, Vfs, VfsFile,
 };
-use sqlite3::vdbe::func::FuncImpl;
 use sqlite3::vdbe::Mem;
+use sqlite3::vdbe::func::FuncImpl;
 
 /// `MULTIPLEX_CTRL_ENABLE`
 pub const CTRL_ENABLE: i32 = 214_014;

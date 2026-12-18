@@ -10,7 +10,7 @@ use super::build::{
 };
 use super::parse::Parse;
 use super::resolve::{is_rowid, ncf, resolve_self_reference};
-use super::schema::{colflag, tf, Table, TableKind};
+use super::schema::{Table, TableKind, colflag, tf};
 use super::select::name_from_token;
 use super::tk;
 use crate::btree::meta;
@@ -23,11 +23,11 @@ use crate::utf::Encoding;
 use crate::util::bstr::bstr;
 use crate::util::ctype::{is_quote, is_space};
 use crate::util::strings::strnicmp;
+use crate::vdbe::Mem;
 use crate::vdbe::exec::OPFLAG_SAVEPOSITION;
 use crate::vdbe::mem::aff;
 use crate::vdbe::mem::datatype;
 use crate::vdbe::opcodes::op;
-use crate::vdbe::Mem;
 
 /// `INITFLAG_AlterRename`
 const INITFLAG_ALTER_RENAME: u16 = 0x0001;

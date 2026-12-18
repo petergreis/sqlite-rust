@@ -13,21 +13,21 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use super::Fts3Global;
 use super::eval::{CursorState, DOCID_SEARCH, FULLSCAN_SEARCH, FULLTEXT_SEARCH};
 use super::expr::{self, ParseArgs, ParseError};
 use super::table::*;
-use super::Fts3Global;
 use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::printf::Arg;
 use crate::utf::Encoding;
 use crate::util::strings::str_icmp;
+use crate::vdbe::Mem;
 use crate::vdbe::func::{FuncContext, FuncImpl};
 use crate::vdbe::mem::datatype;
-use crate::vdbe::Mem;
 use crate::vtab::{
-    config, constraint_op as op, scan_flag, IndexInfo, Module, VTab, VTabCursor, VtabError,
-    VtabResult,
+    IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, config, constraint_op as op,
+    scan_flag,
 };
 
 // `idxNum` bits (`FTS3_HAVE_*`).

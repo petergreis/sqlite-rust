@@ -7,17 +7,17 @@
 
 use std::sync::Arc;
 
-use super::config::Fts5Config;
-use super::expr::{Fts5Expr, Node, FTS5_AND, FTS5_EOF, FTS5_NOT, FTS5_STRING, FTS5_TERM};
-use super::index::debug;
 use super::Fts5Global;
+use super::config::Fts5Config;
+use super::expr::{FTS5_AND, FTS5_EOF, FTS5_NOT, FTS5_STRING, FTS5_TERM, Fts5Expr, Node};
+use super::index::debug;
 use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::utf::Encoding;
 use crate::vdbe::func::{FuncContext, FuncImpl};
 use crate::vdbe::mem::Mem;
 use crate::vtab::{
-    constraint_op as op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op as op,
 };
 
 /// Text up to its first NUL (what C's string functions see).

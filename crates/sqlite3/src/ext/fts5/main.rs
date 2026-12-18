@@ -15,28 +15,28 @@ use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use super::config::{
-    decode_locale_value, parse_rank, Fts5Config, CONTENT_EXTERNAL, CONTENT_NONE, CONTENT_NORMAL,
-    CONTENT_UNINDEXED, DETAIL_COLUMNS, DETAIL_FULL,
+    CONTENT_EXTERNAL, CONTENT_NONE, CONTENT_NORMAL, CONTENT_UNINDEXED, DETAIL_COLUMNS, DETAIL_FULL,
+    Fts5Config, decode_locale_value, parse_rank,
 };
 use super::expr::Fts5Expr;
 use super::index::{Fts5Index, Ix};
-use super::storage::{stmt, Fts5Storage, St};
+use super::storage::{Fts5Storage, St, stmt};
 use super::{
-    fast_get_varint32, mprintf, pos2column, pos2offset, Fts5Global, PoslistReader, TokenFn,
-    TOKENIZE_AUX, TOKEN_COLOCATED,
+    Fts5Global, PoslistReader, TOKEN_COLOCATED, TOKENIZE_AUX, TokenFn, fast_get_varint32, mprintf,
+    pos2column, pos2offset,
 };
 use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::printf::Arg;
 use crate::utf::Encoding;
 use crate::util::strings::str_icmp;
-use crate::vdbe::api::{prep, Statement};
+use crate::vdbe::Mem;
+use crate::vdbe::api::{Statement, prep};
 use crate::vdbe::exec::Step;
 use crate::vdbe::func::{FuncContext, FuncImpl};
 use crate::vdbe::mem::datatype;
-use crate::vdbe::Mem;
 use crate::vtab::{
-    constraint_op as op, scan_flag, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op as op, scan_flag,
 };
 
 /// `FTS5_INSTTOKEN_SUBTYPE`
@@ -1587,7 +1587,7 @@ impl CursorState {
             loop {
                 let mut best: Option<usize> = None;
                 for (i, r) in it.iter().enumerate() {
-                    if !r.b_eof && best.map_or(true, |b| r.i_pos < it[b].i_pos) {
+                    if !r.b_eof && best.is_none_or(|b| r.i_pos < it[b].i_pos) {
                         best = Some(i);
                     }
                 }

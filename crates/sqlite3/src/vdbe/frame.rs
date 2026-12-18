@@ -8,7 +8,7 @@
 //! (a [`MemObject::Frame`]), so a trigger fired for each row reuses them.
 
 use super::cursor::VdbeCursor;
-use super::mem::{flags as mf, Mem, MemObject};
+use super::mem::{Mem, MemObject, flags as mf};
 use super::program::{Op, Vdbe};
 use crate::connection::Connection;
 

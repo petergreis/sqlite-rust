@@ -12,8 +12,8 @@ use sqlite3::os::{
     AccessCheck, FileControl, FileName, IoCap, LockLevel, OpenFlags, ShmLockOp, ShmMapped,
     SyncFlags, Vfs, VfsFile,
 };
-use sqlite3::vdbe::func::{FuncContext, FuncImpl};
 use sqlite3::vdbe::Mem;
+use sqlite3::vdbe::func::{FuncContext, FuncImpl};
 
 /// The registered VFS, if any.
 static VFS: Mutex<Option<Arc<dyn Vfs>>> = Mutex::new(None);

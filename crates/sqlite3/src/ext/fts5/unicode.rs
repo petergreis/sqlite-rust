@@ -176,11 +176,7 @@ pub(super) fn category(code: u32) -> usize {
     if ret != 30 {
         return ret;
     }
-    if (key - MAP[r]) & 0x01 != 0 {
-        5
-    } else {
-        9
-    }
+    if (key - MAP[r]) & 0x01 != 0 { 5 } else { 9 }
 }
 
 /// `sqlite3Fts5UnicodeAscii`: which ASCII characters are token

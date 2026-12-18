@@ -11,7 +11,7 @@ use crate::error::ErrorCode;
 use crate::utf::Encoding;
 use crate::vdbe::mem::CollSeq;
 use crate::vdbe::opcodes::op;
-use crate::vdbe::program::{FuncDef, Vdbe, P4};
+use crate::vdbe::program::{FuncDef, P4, Vdbe};
 use crate::vdbe::record::KeyInfo;
 
 use super::ast::*;
@@ -222,12 +222,12 @@ impl Parse<'_> {
                 continue;
             }
             let cookie = self.db.dbs[i_db].schema_cookie;
-            let gen = self.db.dbs[i_db].generation;
+            let generation = self.db.dbs[i_db].generation;
             let busy = self.db.init.busy;
             let w = i32::from(self.write_mask & (1u32 << i_db) != 0);
             let v = self.vdbe();
             v.uses_btree(i_db);
-            v.add_op4_int(op::TRANSACTION, i_db as i32, w, cookie, gen);
+            v.add_op4_int(op::TRANSACTION, i_db as i32, w, cookie, generation);
             if busy == 0 {
                 v.change_p5(1);
             }

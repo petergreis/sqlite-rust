@@ -7,7 +7,7 @@ use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
 use sqlite3::sql::callback::INNOCUOUS;
 use sqlite3::vdbe::func::{FuncContext, FuncImpl};
-use sqlite3::vdbe::mem::{datatype, Mem};
+use sqlite3::vdbe::mem::{Mem, datatype};
 
 /// A big-endian 8-byte blob as a double, if `v` is one.
 fn blob_double(v: &mut Mem) -> Option<f64> {

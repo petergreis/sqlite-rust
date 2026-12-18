@@ -12,7 +12,7 @@
 
 use std::fmt::Write as _;
 
-use sqlite3::parse::lemon::{run_parser, Actions, Driver, Entry, Parser};
+use sqlite3::parse::lemon::{Actions, Driver, Entry, Parser, run_parser};
 use sqlite3::parse::tables::YY_RULE_NAME;
 use sqlite3::parse::{TokenizeError, TokenizeOptions};
 

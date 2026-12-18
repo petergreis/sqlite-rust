@@ -4,7 +4,7 @@
 
 use crate::connection::Connection;
 use crate::error::ErrorCode;
-use crate::os::memdb::{self, StoreRef, DEFAULT_MAXSIZE, SERIALIZE_NOCOPY};
+use crate::os::memdb::{self, DEFAULT_MAXSIZE, SERIALIZE_NOCOPY, StoreRef};
 use crate::vdbe::Step;
 
 impl Connection {

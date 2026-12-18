@@ -4,8 +4,8 @@
 //! interrupt flag, change counters and so on.  This holds those parts;
 //! Phase 7 (`main.c`) grows it into the whole connection.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::btree::Btree;
 use crate::error::ErrorCode;

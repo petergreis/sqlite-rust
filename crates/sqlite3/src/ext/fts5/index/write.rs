@@ -5,22 +5,21 @@
 use std::sync::Arc;
 
 use super::iter::{
-    chunk_iterate, get_poslist_size, segiter_poslist, Colset, Fts5Iter, SegIter, SEGITER_ONETERM,
+    Colset, Fts5Iter, SEGITER_ONETERM, SegIter, chunk_iterate, get_poslist_size, segiter_poslist,
 };
 use super::{
-    at, dlidx_rowid, fgv32, gv, gv32, put_u16, put_u32, put_u64, query, segment_rowid, step, tail,
-    tombstone_rowid, DlidxIter, Fts5Data, Fts5Index, Ix, Seg, Structure, AVERAGES_ROWID,
-    DATA_ZERO_PADDING, MAIN_PREFIX, MAX_LEVEL, MIN_DLIDX_SIZE, OPT_WORK_UNIT, STRUCTURE_ROWID,
-    WORK_UNIT,
+    AVERAGES_ROWID, DATA_ZERO_PADDING, DlidxIter, Fts5Data, Fts5Index, Ix, MAIN_PREFIX, MAX_LEVEL,
+    MIN_DLIDX_SIZE, OPT_WORK_UNIT, STRUCTURE_ROWID, Seg, Structure, WORK_UNIT, at, dlidx_rowid,
+    fgv32, gv, gv32, put_u16, put_u32, put_u64, query, segment_rowid, step, tail, tombstone_rowid,
 };
 use crate::error::ErrorCode;
 use crate::ext::fts5::config::{
-    Fts5Config, CURRENT_VERSION, CURRENT_VERSION_SECUREDELETE, DETAIL_FULL, DETAIL_NONE,
+    CURRENT_VERSION, CURRENT_VERSION_SECUREDELETE, DETAIL_FULL, DETAIL_NONE, Fts5Config,
     MAX_SEGMENT,
 };
 use crate::ext::fts5::hash::Fts5Hash;
 use crate::ext::fts5::{
-    append_varint, mprintf, poslist_next64, poslist_safe_append, PoslistReader,
+    PoslistReader, append_varint, mprintf, poslist_next64, poslist_safe_append,
 };
 use crate::printf::Arg;
 use crate::util::varint::push_varint;
@@ -509,7 +508,7 @@ impl Ix<'_> {
         }
         let last = self.write_finish(&mut w);
         s.levels[out_lvl].segs[out_seg].pgno_last = last;
-        let at_eof = it.as_ref().map_or(true, |i| i.eof(self));
+        let at_eof = it.as_ref().is_none_or(|i| i.eof(self));
         if at_eof {
             let mut n_entry = 0u64;
             for i in 0..n_input {
@@ -2241,7 +2240,7 @@ impl Ix<'_> {
                 if !is_tokendata_prefix(&sgi.term, token) {
                     sgi.leaf = None;
                 }
-                if sgi.leaf.is_some() && small.as_ref().map_or(true, |sm| sm[..] > sgi.term[..]) {
+                if sgi.leaf.is_some() && small.as_ref().is_none_or(|sm| sm[..] > sgi.term[..]) {
                     small = Some(sgi.term.clone());
                 }
             }

@@ -2,14 +2,14 @@
 //! against WAL readers, writers and checkpointers, through a connection of
 //! its own.  The busy handler calls [::harness_superlock_busy ID N].
 
-use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
-use sqlite3::os::{OpenFlags, ShmLockOp, SHM_NLOCK};
+use sqlite3::os::{OpenFlags, SHM_NLOCK, ShmLockOp};
 
-use crate::{int, s, send, serve_until_ret, Lent};
+use crate::{Lent, int, s, send, serve_until_ret};
 
 /// `Superlock`: the connection holding the lock, and whether its database
 /// is in WAL mode.

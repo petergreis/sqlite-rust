@@ -24,7 +24,7 @@ use std::collections::HashMap;
 
 use sqlite3::connection::Connection;
 use sqlite3::parse::tables::YY_RULE_NAME;
-use sqlite3::sql::{run_parser, Parse};
+use sqlite3::sql::{Parse, run_parser};
 use sqlite3::utf::Encoding;
 
 /// The errors the port's grammar actions and parser raise.
@@ -143,12 +143,27 @@ fn rule_numbers() {
         (2, "cmdx ::= cmd"),
         (84, "cmd ::= select"),
         (88, "selectnowith ::= selectnowith multiselect_op oneselect"),
-        (115, "seltablist ::= stl_prefix LP seltablist RP as on_using"),
-        (164, "cmd ::= with insert_cmd INTO xfullname idlist_opt select upsert"),
+        (
+            115,
+            "seltablist ::= stl_prefix LP seltablist RP as on_using",
+        ),
+        (
+            164,
+            "cmd ::= with insert_cmd INTO xfullname idlist_opt select upsert",
+        ),
         (223, "expr ::= expr in_op LP exprlist RP"),
-        (261, "trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time trigger_event ON fullname foreach_clause when_clause"),
-        (301, "cmd ::= ALTER TABLE fullname ADD CHECK LP expr RP onconf"),
-        (327, "frame_opt ::= range_or_rows BETWEEN frame_bound_s AND frame_bound_e frame_exclude_opt"),
+        (
+            261,
+            "trigger_decl ::= temp TRIGGER ifnotexists nm dbnm trigger_time trigger_event ON fullname foreach_clause when_clause",
+        ),
+        (
+            301,
+            "cmd ::= ALTER TABLE fullname ADD CHECK LP expr RP onconf",
+        ),
+        (
+            327,
+            "frame_opt ::= range_or_rows BETWEEN frame_bound_s AND frame_bound_e frame_exclude_opt",
+        ),
         (347, "term ::= QNUMBER"),
         (348, "input ::= cmdlist"),
     ] {

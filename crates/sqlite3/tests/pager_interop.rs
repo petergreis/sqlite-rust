@@ -10,7 +10,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
-use sqlite3::os::{vfs_find, FileName, OpenFlags};
+use sqlite3::os::{FileName, OpenFlags, vfs_find};
 use sqlite3::pager::Pager;
 
 fn python_ok() -> bool {
@@ -335,8 +335,8 @@ print("ok")
     );
     let mut p = open(&db);
     let _ = logical_content(&mut p); // opens the WAL
-                                     // Some frames that are not checkpointed yet, so that C's reader gets
-                                     // a read mark in the middle of the WAL (not read-lock 0).
+    // Some frames that are not checkpointed yet, so that C's reader gets
+    // a read mark in the middle of the WAL (not read-lock 0).
     replace_bytes(&mut p, b"row-00050-", b"ROW-00050-", true);
     // C pins the current snapshot.
     let mut c = Holder::start(

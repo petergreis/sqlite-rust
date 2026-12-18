@@ -10,13 +10,13 @@
 
 use std::sync::Arc;
 
-use crate::printf::{mprintf, Arg};
-use crate::utf::{utf8_read_limited, Encoding};
+use crate::printf::{Arg, mprintf};
+use crate::utf::{Encoding, utf8_read_limited};
 use crate::util::ctype::{hex_to_int, is_alnum, is_digit, is_json_id1, is_json_id2, is_xdigit};
-use crate::util::num::{atof, dec_or_hex_to_i64, AtoiStatus};
+use crate::util::num::{AtoiStatus, atof, dec_or_hex_to_i64};
+use crate::vdbe::Mem;
 use crate::vdbe::func::{AggregateFunction, FuncContext, FuncImpl};
 use crate::vdbe::mem::datatype::{BLOB, FLOAT, INTEGER, NULL, TEXT};
-use crate::vdbe::Mem;
 
 // JSONB element types.
 const JSONB_NULL: u8 = 0;
@@ -522,7 +522,7 @@ impl JsonParse {
         if delta > 0 {
             let at_ = i + 1;
             self.blob
-                .splice(at_..at_, std::iter::repeat(0u8).take(delta as usize));
+                .splice(at_..at_, std::iter::repeat_n(0u8, delta as usize));
         } else if delta < 0 {
             self.blob.drain(i + 1..i + 1 + (-delta) as usize);
         }
@@ -1768,7 +1768,7 @@ impl JsonParse {
         }
         if d != 0 {
             self.blob
-                .splice(i_del..i_del + n_del, std::iter::repeat(0u8).take(n_ins_u));
+                .splice(i_del..i_del + n_del, std::iter::repeat_n(0u8, n_ins_u));
             self.delta += d;
         }
         if n_ins > 0 {

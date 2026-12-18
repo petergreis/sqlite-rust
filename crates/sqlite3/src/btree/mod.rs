@@ -43,7 +43,7 @@ mod write;
 pub use check::IntegrityReport;
 
 use std::sync::{Arc, Mutex};
-pub use write::{BtreePayload, APPEND, AUXDELETE, PREFORMAT, SAVEPOSITION};
+pub use write::{APPEND, AUXDELETE, BtreePayload, PREFORMAT, SAVEPOSITION};
 
 use crate::error::{ErrorCode, Result};
 use crate::os::{FileName, OpenFlags, Vfs};
@@ -1163,7 +1163,7 @@ impl Btree {
         mut flags: u32,
         mut vfs_flags: OpenFlags,
     ) -> Result<Btree> {
-        let is_temp_db = filename.map_or(true, |f| f.path.is_empty());
+        let is_temp_db = filename.is_none_or(|f| f.path.is_empty());
         let is_memdb = filename.is_some_and(|f| f.path == b":memory:")
             || (is_temp_db && db.temp_in_memory)
             || vfs_flags.contains(OpenFlags::MEMORY);

@@ -231,12 +231,12 @@ impl Connection {
     pub(crate) fn call_progress(&mut self) -> bool {
         // (The hook is taken out while it runs, so it can have the
         // connection; it goes back unless it was replaced meanwhile.)
-        let gen = self.hook_gen;
+        let before = self.hook_gen;
         let Some(mut h) = self.progress_cb.take() else {
             return false;
         };
         let r = (h.0)(self);
-        if self.hook_gen == gen {
+        if self.hook_gen == before {
             self.progress_cb = Some(h);
         }
         r
@@ -244,12 +244,12 @@ impl Connection {
 
     /// Call the commit hook: whether it turns the commit into a rollback.
     pub(crate) fn call_commit_hook(&mut self) -> bool {
-        let gen = self.hook_gen;
+        let before = self.hook_gen;
         let Some(mut h) = self.commit_cb.take() else {
             return false;
         };
         let r = (h.0)(self);
-        if self.hook_gen == gen {
+        if self.hook_gen == before {
             self.commit_cb = Some(h);
         }
         r
@@ -257,10 +257,10 @@ impl Connection {
 
     /// Call the rollback hook.
     pub(crate) fn call_rollback_hook(&mut self) {
-        let gen = self.hook_gen;
+        let before = self.hook_gen;
         if let Some(mut h) = self.rollback_cb.take() {
             (h.0)(self);
-            if self.hook_gen == gen {
+            if self.hook_gen == before {
                 self.rollback_cb = Some(h);
             }
         }
@@ -268,11 +268,11 @@ impl Connection {
 
     /// Call the update hook for `rowid` of `table` in database `i_db`.
     pub(crate) fn call_update_hook(&mut self, op: i32, i_db: usize, table: &str, rowid: i64) {
-        let gen = self.hook_gen;
+        let before = self.hook_gen;
         if let Some(mut h) = self.update_cb.take() {
             let z_db = self.dbs.get(i_db).map_or(String::new(), |d| d.name.clone());
             (h.0)(self, op, &z_db, table, rowid);
-            if self.hook_gen == gen {
+            if self.hook_gen == before {
                 self.update_cb = Some(h);
             }
         }

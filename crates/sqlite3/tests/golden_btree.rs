@@ -20,10 +20,10 @@ use std::sync::Arc;
 
 mod btree_common;
 
-use btree_common::{unpack, TestKey, TestKeyInfo};
+use btree_common::{TestKey, TestKeyInfo, unpack};
 use sqlite3::btree::{self, Btree, CursorId, DbConfig, KeyInfo};
 use sqlite3::error::{ErrorCode, Result};
-use sqlite3::os::{vfs_find, FileName, OpenFlags};
+use sqlite3::os::{FileName, OpenFlags, vfs_find};
 
 // ---------------------------------------------------------------------------
 // The walk

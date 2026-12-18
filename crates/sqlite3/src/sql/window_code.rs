@@ -13,13 +13,13 @@
 // (The loops index parallel arrays, as C's do.)
 #![allow(clippy::needless_range_loop)]
 
-use super::ast::{ep, so, Expr, ExprList, ExprX, ExprY, Select, Shared, SrcList, TabRef, Window};
+use super::ast::{Expr, ExprList, ExprX, ExprY, Select, Shared, SrcList, TabRef, Window, ep, so};
 use super::codegen::{expr_nn_coll, key_info_from_expr_list};
 use super::exprinfo::expr_compare;
 use super::parse::Parse;
-use super::schema::{tf, Table};
+use super::schema::{Table, tf};
 use super::tk;
-use super::walker::{walk_expr_list, Walker, Wrc};
+use super::walker::{Walker, Wrc, walk_expr_list};
 use crate::vdbe::exec::OPFLAG_SAVEPOSITION;
 use crate::vdbe::mem::aff;
 use crate::vdbe::opcodes::op;

@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 
 use sqlite3::error::ErrorCode;
-use sqlite3::os::{vfs_find, FileControl, FileName, LockLevel, OpenFlags, ShmLockOp, Vfs, VfsFile};
+use sqlite3::os::{FileControl, FileName, LockLevel, OpenFlags, ShmLockOp, Vfs, VfsFile, vfs_find};
 
 fn tmpdir(tag: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("sqlite-rs-osunix-{tag}-{}", std::process::id()));

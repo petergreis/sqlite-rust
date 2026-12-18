@@ -220,7 +220,7 @@ fn hooks_as_c() {
     push(o, format!("ck {} {a} {b}", rc.0));
     push(
         o,
-        format!("ck {}", db.wal_checkpoint_v2(Some("main"), 7).0 .0),
+        format!("ck {}", db.wal_checkpoint_v2(Some("main"), 7).0.0),
     );
     db.wal_autocheckpoint(0);
     run(&mut db, o, "PRAGMA wal_autocheckpoint");

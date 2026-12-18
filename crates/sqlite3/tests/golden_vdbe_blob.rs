@@ -21,7 +21,7 @@ mod vdbe_common;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use sqlite3::connection::{flags as dbflags, Connection, Preparer, PreparerHook};
+use sqlite3::connection::{Connection, Preparer, PreparerHook, flags as dbflags};
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::api::prep;
 use sqlite3::vdbe::{Blob, BlobTable, Step};

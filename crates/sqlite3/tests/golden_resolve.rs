@@ -19,9 +19,9 @@
 
 use std::collections::HashMap;
 
-use sqlite3::connection::{flags, Connection, Db};
-use sqlite3::sql::prepare::{init_from_rows, SchemaRows};
-use sqlite3::sql::{run_parser, Parse};
+use sqlite3::connection::{Connection, Db, flags};
+use sqlite3::sql::prepare::{SchemaRows, init_from_rows};
+use sqlite3::sql::{Parse, run_parser};
 use sqlite3::utf::Encoding;
 
 fn fnv(z: &[u8]) -> u64 {

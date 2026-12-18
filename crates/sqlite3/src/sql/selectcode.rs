@@ -11,7 +11,7 @@ use crate::vdbe::program::P4;
 use crate::vdbe::record::KEYINFO_ORDER_DESC;
 
 use super::ast::*;
-use super::codegen::{ecel, key_info_from_expr_list, JUMPIFNULL, NULLEQ};
+use super::codegen::{JUMPIFNULL, NULLEQ, ecel, key_info_from_expr_list};
 use super::exprcode::{expr_code, expr_code_expr_list, expr_code_move, if_false};
 use super::exprinfo::{expr_is_integer, expr_list_compare};
 use super::parse::Parse;
@@ -2643,7 +2643,7 @@ fn is_simple_count(
             if !ix.b_unordered
                 && ix.sz_idx_row < tab.sz_tab_row
                 && ix.part_idx_where.is_none()
-                && best.as_ref().map_or(true, |b| ix.sz_idx_row < b.sz_idx_row)
+                && best.as_ref().is_none_or(|b| ix.sz_idx_row < b.sz_idx_row)
             {
                 best = Some(ix.clone());
             }
@@ -2685,7 +2685,7 @@ fn const_insert(
     if super::exprinfo::expr_affinity(p.db, value) != 0 {
         return;
     }
-    if !super::exprcode::expr_compare_coll(p, e).map_or(true, |c| c.is_binary) {
+    if !super::exprcode::expr_compare_coll(p, e).is_none_or(|c| c.is_binary) {
         return;
     }
     if super::exprcode::can_return_subtype(p, value) {
@@ -3031,7 +3031,7 @@ fn simplify_join_at(p: &mut Parse, s: &mut Select, i: usize) {
 /// `sqlite3ExprColUsed`
 pub fn expr_col_used(p: &Parse, e: &Expr) -> u64 {
     let n = i32::from(e.i_column);
-    let gen = super::exprinfo::expr_tab(e)
+    let generated = super::exprinfo::expr_tab(e)
         .and_then(|t| {
             super::exprinfo::with_tab(p.db, t, |tb| {
                 (tb.tab_flags & super::schema::tf::HAS_GENERATED != 0
@@ -3043,7 +3043,7 @@ pub fn expr_col_used(p: &Parse, e: &Expr) -> u64 {
             })
         })
         .flatten();
-    match gen {
+    match generated {
         Some(nc) if nc >= 64 => u64::MAX,
         Some(nc) => (1u64 << nc) - 1,
         None => 1u64 << n.min(63),
@@ -3152,7 +3152,7 @@ fn exists_to_join(
     path: &mut Vec<super::whereint::Step>,
     n_conv: &mut usize,
 ) {
-    use super::whereint::{node_at_mut, Step};
+    use super::whereint::{Step, node_at_mut};
     let full = |path: &[Step], n: usize| {
         let mut v = vec![Step::Left; n];
         v.extend_from_slice(path);
@@ -3166,7 +3166,7 @@ fn exists_to_join(
         p.n_err == 0
             && !e.has(ep::OUTER_ON | ep::INNER_ON)
             && s.src.as_ref().is_some_and(|x| x.a.len() < 64)
-            && s.limit.as_deref().map_or(true, |l| l.right.is_none())
+            && s.limit.as_deref().is_none_or(|l| l.right.is_none())
     };
     if !ok {
         return;
@@ -3878,7 +3878,7 @@ fn code_from_subqueries(p: &mut Parse, s: &mut Select) -> bool {
             let src = s.src.as_deref().expect("a FROM clause");
             let it = &src.a[i];
             let ok = !it.fg.is_cte
-                || it.cte_use.as_ref().map_or(true, |c| {
+                || it.cte_use.as_ref().is_none_or(|c| {
                     let c = c.lock();
                     c.e_m10d != m10d::YES && c.n_use < 2
                 });
@@ -4089,7 +4089,7 @@ fn push_down_where_terms(p: &mut Parse, s: &mut Select, i_src: usize) -> usize {
                         let c = super::codegen::expr_coll(p, it.expr.as_deref().expect("a column"));
                         if !c
                             .as_ref()
-                            .map_or(true, |c| c.name.eq_ignore_ascii_case("BINARY"))
+                            .is_none_or(|c| c.name.eq_ignore_ascii_case("BINARY"))
                         {
                             return 0;
                         }
@@ -4098,7 +4098,7 @@ fn push_down_where_terms(p: &mut Parse, s: &mut Select, i_src: usize) -> usize {
                 }
             }
         } else if !sub.win.is_empty()
-            && super::window_code::main_window(sub).map_or(true, |w| w.partition.is_none())
+            && super::window_code::main_window(sub).is_none_or(|w| w.partition.is_none())
         {
             return 0;
         }

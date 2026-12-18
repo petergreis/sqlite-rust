@@ -7,15 +7,15 @@
 
 use std::sync::Arc;
 
-use super::tokenizer::{Tokenizer, TokenizerModule};
 use super::Fts3Global;
+use super::tokenizer::{Tokenizer, TokenizerModule};
 use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::utf::Encoding;
-use crate::vdbe::func::FuncContext;
 use crate::vdbe::Mem;
+use crate::vdbe::func::FuncContext;
 use crate::vtab::{
-    constraint_op as op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op as op,
 };
 
 /// `FTS3_TOK_SCHEMA`

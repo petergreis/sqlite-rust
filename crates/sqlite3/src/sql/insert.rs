@@ -4,7 +4,7 @@
 //!
 //! Not yet: virtual tables (Phase 8).
 
-use super::ast::{ep, oe, sf, Expr, IdList, Select, SrcItem, SrcList, TabRef, Upsert};
+use super::ast::{Expr, IdList, Select, SrcItem, SrcList, TabRef, Upsert, ep, oe, sf};
 use super::codegen::JUMPIFNULL;
 use super::delete::{
     begin_write_operation, code_change_count, generate_row_delete, generate_row_index_delete,
@@ -16,9 +16,9 @@ use super::exprcode::{
 };
 use super::parse::Parse;
 use super::resolve::{NameCtx, Resolver};
-use super::schema::{colflag, coltype, tf, Index, Table, XN_EXPR, XN_ROWID};
+use super::schema::{Index, Table, XN_EXPR, XN_ROWID, colflag, coltype, tf};
 use super::schema::{TRIGGER_AFTER, TRIGGER_BEFORE};
-use super::selectcode::{select_code, srt, SelectDest};
+use super::selectcode::{SelectDest, select_code, srt};
 use super::tk;
 use super::trigger_code::{code_row_trigger, triggers_exist};
 use super::where_::{ONEPASS_OFF, ONEPASS_SINGLE};
@@ -31,7 +31,7 @@ use crate::vdbe::exec::{
 };
 use crate::vdbe::mem::aff;
 use crate::vdbe::opcodes::op;
-use crate::vdbe::program::{OpTemplate, SchemaObject, P4};
+use crate::vdbe::program::{OpTemplate, P4, SchemaObject};
 use std::sync::Arc;
 
 /// `P5_ConstraintNotNull`
@@ -1408,12 +1408,7 @@ fn xfer_optimization(
     let Some(el) = s.e_list.as_deref() else {
         return false;
     };
-    if el.a.len() != 1
-        || el.a[0]
-            .expr
-            .as_deref()
-            .map_or(true, |e| e.op != tk::ASTERISK)
-    {
+    if el.a.len() != 1 || el.a[0].expr.as_deref().is_none_or(|e| e.op != tk::ASTERISK) {
         return false;
     }
     let item = src_list.a[0].clone();

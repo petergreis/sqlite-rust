@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
-use sqlite3::ext::rtree::{self, RtreeQueryInfo, FULLY_WITHIN, NOT_WITHIN, PARTLY_WITHIN};
+use sqlite3::ext::rtree::{self, FULLY_WITHIN, NOT_WITHIN, PARTLY_WITHIN, RtreeQueryInfo};
 
 type Out = Arc<Mutex<Vec<String>>>;
 
@@ -175,8 +175,16 @@ fn rtree() {
         o,
         "CREATE VIRTUAL TABLE r USING rtree(id, x0, x1, y0, y1)",
     );
-    run(&mut db, o, "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<400) INSERT INTO r SELECT i, (i*37)%100, (i*37)%100 + (i%3), (i*91)%100, (i*91)%100 + (i%5) FROM c");
-    run(&mut db, o, "SELECT group_concat(id) FROM (SELECT id FROM r WHERE id MATCH circle(50, 50, 6) ORDER BY id)");
+    run(
+        &mut db,
+        o,
+        "WITH RECURSIVE c(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM c WHERE i<400) INSERT INTO r SELECT i, (i*37)%100, (i*37)%100 + (i%3), (i*91)%100, (i*91)%100 + (i%5) FROM c",
+    );
+    run(
+        &mut db,
+        o,
+        "SELECT group_concat(id) FROM (SELECT id FROM r WHERE id MATCH circle(50, 50, 6) ORDER BY id)",
+    );
     push(o, format!("geom calls {}", n_geom.lock().unwrap()));
     for s in [
         "SELECT count(*) FROM r WHERE id MATCH circle(50, 50, 6) AND x0 > 50",

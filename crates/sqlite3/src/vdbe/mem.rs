@@ -11,7 +11,7 @@
 
 use crate::printf::{Arg, StrAccum};
 use crate::utf::{self, Encoding};
-use crate::util::num::{atof, atoi64, AtoiStatus};
+use crate::util::num::{AtoiStatus, atof, atoi64};
 
 /// `MEM_*` flag bits.
 pub mod flags {
@@ -256,11 +256,7 @@ pub fn int_float_compare(i: i64, r: f64) -> i32 {
         return 1;
     }
     let x = i as f64;
-    if x < r {
-        -1
-    } else {
-        i32::from(x > r)
-    }
+    if x < r { -1 } else { i32::from(x > r) }
 }
 
 /// `memcmp`'s sign on the common prefix, then the length difference.

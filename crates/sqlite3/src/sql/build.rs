@@ -7,13 +7,13 @@
 //! fill indexes; authorization) comes with the code generator; those
 //! branches are marked.
 
-use crate::btree::{meta, BLOBKEY, INTKEY};
+use crate::btree::{BLOBKEY, INTKEY, meta};
 use crate::connection::{
-    flags, limit, Connection, DBFLAG_PREFER_BUILTIN, DBFLAG_SCHEMA_CHANGE, DBFLAG_SCHEMA_KNOWN_OK,
-    DBFLAG_VACUUM,
+    Connection, DBFLAG_PREFER_BUILTIN, DBFLAG_SCHEMA_CHANGE, DBFLAG_SCHEMA_KNOWN_OK, DBFLAG_VACUUM,
+    flags, limit,
 };
 use crate::error::ErrorCode;
-use crate::printf::{mprintf_internal, Arg};
+use crate::printf::{Arg, mprintf_internal};
 use crate::util::bstr::bstr;
 use crate::util::ctype::is_space;
 use crate::util::logest::log_est;
@@ -26,15 +26,15 @@ use crate::vdbe::program::P4;
 use super::ast::*;
 use super::attach::DbFixer;
 use super::expr::{
-    check_length, expr_alloc, expr_dup_flags, is_constant_or_function, list_append, list_dup_flags,
-    p_expr, select_dup, set_name, set_sort_order, span_dup, PExpr,
+    PExpr, check_length, expr_alloc, expr_dup_flags, is_constant_or_function, list_append,
+    list_dup_flags, p_expr, select_dup, set_name, set_sort_order, span_dup,
 };
 use super::parse::Parse;
 use super::resolve::{ncf, resolve_self_reference};
 use super::schema::*;
 use super::select::name_from_token;
 use super::tk;
-use super::walker::{walk_expr_list, Walker, Wrc};
+use super::walker::{Walker, Wrc, walk_expr_list};
 
 /// The name of the schema table of database `i_db` (`SCHEMA_TABLE`).
 pub fn schema_table(i_db: usize) -> &'static [u8] {
@@ -195,7 +195,7 @@ pub fn check_object_name(p: &mut Parse, name: &[u8], z_type: &[u8], tbl: &[u8]) 
     }
     if p.init_busy() {
         let az = &p.db.init.az_init;
-        let ne = |a: &Option<Vec<u8>>, b: &[u8]| a.as_deref().map_or(true, |a| str_icmp(a, b) != 0);
+        let ne = |a: &Option<Vec<u8>>, b: &[u8]| a.as_deref().is_none_or(|a| str_icmp(a, b) != 0);
         if ne(&az[0], z_type) || ne(&az[1], name) || ne(&az[2], tbl) {
             p.error_msg(""); // corruptSchema() supplies the message
             return true;
@@ -481,7 +481,7 @@ pub fn refill_index(p: &mut Parse, tab: &Table, ix: &Index, mem_root_page: i32) 
 pub fn code_verify_named_schema(p: &mut Parse, z_db: Option<&[u8]>) {
     for i in 0..p.db.dbs.len() {
         let d = &p.db.dbs[i];
-        if d.has_bt() && z_db.map_or(true, |z| str_icmp(z, d.name.as_bytes()) == 0) {
+        if d.has_bt() && z_db.is_none_or(|z| str_icmp(z, d.name.as_bytes()) == 0) {
             p.code_verify_schema(i);
         }
     }
@@ -801,7 +801,7 @@ pub fn reindex(p: &mut Parse, n1: Option<&Token>, n2: Option<&Token>) {
             b_match = true;
             b_all = true;
         }
-        (Some(a), b) if b.map_or(true, |b| b.z.is_none()) => {
+        (Some(a), b) if b.is_none_or(|b| b.z.is_none()) => {
             let Some(n) = name_from_token(p, Some(a)) else {
                 return;
             };
@@ -1136,7 +1136,7 @@ pub fn column_set_expr(t: &mut Table, i: usize, e: PExpr) {
     if i_dflt == 0
         || dflt
             .as_ref()
-            .map_or(true, |l| l.a.len() < usize::from(i_dflt))
+            .is_none_or(|l| l.a.len() < usize::from(i_dflt))
     {
         t.cols[i].i_dflt = dflt.as_ref().map_or(1, |l| l.a.len() as u16 + 1);
         *dflt = Some(list_append(dflt.take(), e));

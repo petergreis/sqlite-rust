@@ -8,7 +8,7 @@
 //! Windows) and hand out a `SharedMemory` for access.
 
 use std::ptr::NonNull;
-use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 
 /// A live, page-aligned shared mapping of `len` bytes.  Does not own the
 /// mapping: the platform type that contains it unmaps it.

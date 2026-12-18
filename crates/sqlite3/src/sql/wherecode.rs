@@ -2,7 +2,7 @@
 //! tests a loop chosen by the planner needs, and the WHERE terms left to
 //! test in its body.
 
-use super::ast::{ep, jt, Expr, ExprX};
+use super::ast::{Expr, ExprX, ep, jt};
 use super::codegen::JUMPIFNULL;
 use super::exprcode::{expr_code, expr_code_target, expr_code_temp, if_false};
 use super::parse::Parse;
@@ -1405,8 +1405,8 @@ fn code_indexed_loop(
         wi.levels[i_level].addr_nxt
     };
     let mut start_eq =
-        range_start.map_or(true, |s| wi.ctx.wc.a[s].e_operator & (wo::LE | wo::GE) != 0);
-    let mut end_eq = range_end.map_or(true, |s| wi.ctx.wc.a[s].e_operator & (wo::LE | wo::GE) != 0);
+        range_start.is_none_or(|s| wi.ctx.wc.a[s].e_operator & (wo::LE | wo::GE) != 0);
+    let mut end_eq = range_end.is_none_or(|s| wi.ctx.wc.a[s].e_operator & (wo::LE | wo::GE) != 0);
     let mut start_constraints = range_start.is_some() || n_eq > 0;
     let mut n_constraint = n_eq as i32;
     if let Some(s) = range_start {
@@ -1600,11 +1600,7 @@ fn code_indexed_loop(
     if flags & ws::CONSTRAINT == 0 {
         lv.p5 = SQLITE_STMTSTATUS_FULLSCAN_STEP;
     }
-    if omit_table {
-        None
-    } else {
-        Some(idx)
-    }
+    if omit_table { None } else { Some(idx) }
 }
 
 /// `sqlite3ExprCodeLoadIndexColumn` for an index on table columns.
@@ -1800,7 +1796,7 @@ pub fn construct_automatic_index(
         let c = super::exprcode::expr_compare_coll(p, &x);
         if !c
             .as_ref()
-            .map_or(true, |c| c.name.eq_ignore_ascii_case("BINARY"))
+            .is_none_or(|c| c.name.eq_ignore_ascii_case("BINARY"))
         {
             use_bloom = false;
         }

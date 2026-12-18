@@ -8,7 +8,7 @@ use super::exec::oe;
 use super::mem::Mem;
 use super::program::{State, Vdbe};
 use crate::btree::trans;
-use crate::connection::{flags, Connection, DBFLAG_SCHEMA_CHANGE};
+use crate::connection::{Connection, DBFLAG_SCHEMA_CHANGE, flags};
 use crate::error::{ErrorCode, Result};
 use crate::os::{AccessCheck, FileName, IoCap, OpenFlags, SyncFlags};
 use crate::pager::journal_mode;

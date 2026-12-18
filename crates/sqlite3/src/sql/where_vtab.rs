@@ -2,15 +2,15 @@
 //! `whereLoopAddVirtualOne` and `whereLoopAddVirtual` of `where.c`).
 
 use crate::util::logest::{log_est, log_est_from_double};
-use crate::vtab::{constraint_op as cop, scan_flag, IndexConstraint, IndexInfo, IndexOrderBy};
+use crate::vtab::{IndexConstraint, IndexInfo, IndexOrderBy, constraint_op as cop, scan_flag};
 
 use super::ast::*;
 use super::schema::column_coll;
 use super::tk;
 use super::where_::{
-    constraint_compatible_with_outer_join, Planner, TermRef, WhereLoop, WhereOrSet,
+    Planner, TermRef, WhereLoop, WhereOrSet, constraint_compatible_with_outer_join,
 };
-use super::whereint::{maskbit, term, wo, ws, Bitmask, WhereClause, WhereTerm};
+use super::whereint::{Bitmask, WhereClause, WhereTerm, maskbit, term, wo, ws};
 
 /// `SQLITE_BIG_DBL`
 const BIG_DBL: f64 = 1e99;

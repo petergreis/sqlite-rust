@@ -5,7 +5,7 @@
 //! Rust computes `acosh`, `asinh` and `atanh` itself, with results that can
 //! differ from libm's in the last bit; these call libm.
 
-extern "C" {
+unsafe extern "C" {
     #[link_name = "acosh"]
     fn c_acosh(x: f64) -> f64;
     #[link_name = "asinh"]

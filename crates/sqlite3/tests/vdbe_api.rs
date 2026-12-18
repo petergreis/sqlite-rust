@@ -7,7 +7,7 @@ use std::sync::Arc;
 use sqlite3::connection::{Connection, Preparer, PreparerHook};
 use sqlite3::error::ErrorCode;
 use sqlite3::utf::Encoding;
-use sqlite3::vdbe::api::{prep, stmtstatus, Statement};
+use sqlite3::vdbe::api::{Statement, prep, stmtstatus};
 use sqlite3::vdbe::opcodes::op;
 use sqlite3::vdbe::{ReadyParams, Step, Vdbe};
 

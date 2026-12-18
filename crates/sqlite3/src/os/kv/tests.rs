@@ -111,7 +111,8 @@ fn journal_round_trip() {
     assert_eq!(j2.read(&mut [0u8; 2], 12), Err(ErrorCode::IOERR_SHORT_READ));
     vfs.delete(b"local-journal", false).unwrap();
     assert!(!vfs.access(b"local-journal", AccessCheck::Exists).unwrap());
-    assert!(vfs
-        .open(Some(&FileName::new(&b"x"[..])), OpenFlags::MAIN_DB)
-        .is_err());
+    assert!(
+        vfs.open(Some(&FileName::new(&b"x"[..])), OpenFlags::MAIN_DB)
+            .is_err()
+    );
 }

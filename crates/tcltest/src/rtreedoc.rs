@@ -8,9 +8,9 @@ use std::sync::Arc;
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
 use sqlite3::ext::rtree::RtreeQueryInfo;
-use sqlite3::printf::{mprintf, Arg};
+use sqlite3::printf::{Arg, mprintf};
 
-use crate::{int, s, send, serve_until_ret, Lent};
+use crate::{Lent, int, s, send, serve_until_ret};
 
 /// The doubles as text ("%!.17g"), separated by spaces.
 fn doubles(a: &[f64]) -> Vec<u8> {

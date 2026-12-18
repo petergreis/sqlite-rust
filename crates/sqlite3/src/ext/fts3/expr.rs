@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::error::ErrorCode;
 
 use super::eval::PhraseState;
-use super::tokenizer::{open_tokenizer, Tokenizer, TokenizerModule};
+use super::tokenizer::{Tokenizer, TokenizerModule, open_tokenizer};
 
 /// `FTSQUERY_NEAR`
 pub const NEAR: i32 = 1;

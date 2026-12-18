@@ -6,12 +6,12 @@ use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::func::FuncContext;
-use sqlite3::vdbe::mem::{datatype, Mem};
+use sqlite3::vdbe::mem::{Mem, datatype};
 use sqlite3::vtab::{
-    constraint_op as op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op as op,
 };
 
-use crate::{call_back_lent, s, Frame};
+use crate::{Frame, call_back_lent, s};
 
 /// A call of TCL proc `proc` (`op` "call" or "lcall"): the fields after
 /// "ret", without their tags.

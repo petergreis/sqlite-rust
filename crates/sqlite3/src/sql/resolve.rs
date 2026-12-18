@@ -20,13 +20,13 @@ use super::expr::{
     order_by_aggregate_error, vector_size,
 };
 use super::exprinfo::{
-    expr_can_be_null, expr_compare, expr_is_integer, references_src_list, window_compare, with_tab,
-    AFF_DEFER,
+    AFF_DEFER, expr_can_be_null, expr_compare, expr_is_integer, references_src_list,
+    window_compare, with_tab,
 };
 use super::parse::Parse;
-use super::schema::{colflag, tf, Table};
+use super::schema::{Table, colflag, tf};
 use super::tk;
-use super::walker::{walk_expr, walk_expr_list, walk_expr_nn, walk_select, Walker, Wrc};
+use super::walker::{Walker, Wrc, walk_expr, walk_expr_list, walk_expr_nn, walk_select};
 
 /// `NC_*`: name-context flags.
 pub mod ncf {
@@ -169,7 +169,7 @@ pub fn skip_collate_and_likely_mut(e: &mut Expr) -> &mut Expr {
             ExprX::List(l) => {
                 return skip_collate_and_likely_mut(
                     l.a[0].expr.as_deref_mut().expect("an argument"),
-                )
+                );
             }
             _ => unreachable!(),
         }
@@ -603,7 +603,7 @@ impl Resolver<'_, '_> {
             if cnt == 0 && z_db.is_none() && self.p.b_returning {
                 if let Some(tt) = self.p.trigger_tab.as_deref() {
                     let ok = self.stack[k].nc_flags & ncf::U_BASE_REG != 0
-                        && z_tab.as_deref().map_or(true, |zt| {
+                        && z_tab.as_deref().is_none_or(|zt| {
                             str_icmp(zt, &tt.name) == 0
                                 || is_valid_schema_table_name(zt, &tt.name, false)
                         });
@@ -1180,7 +1180,7 @@ pub fn window_update(
     }
     if win.e_frm_type == tk::RANGE
         && (win.start.is_some() || win.end.is_some())
-        && win.order_by.as_ref().map_or(true, |o| o.a.len() != 1)
+        && win.order_by.as_ref().is_none_or(|o| o.a.len() != 1)
     {
         p.error_msg("RANGE with offset PRECEDING/FOLLOWING requires one ORDER BY expression");
     } else if d.flags & func::WINDOW != 0 {
@@ -1243,7 +1243,7 @@ impl Walker for Resolver<'_, '_> {
                 }
                 if e.left
                     .as_deref()
-                    .map_or(true, |l| expr_can_be_null(self.p.db, l))
+                    .is_none_or(|l| expr_can_be_null(self.p.db, l))
                 {
                     return Wrc::Prune;
                 }
@@ -2062,12 +2062,12 @@ pub fn create_column_expr(
             t.cols.len(),
         )
     });
-    let (i_pkey, gen, n_col) = info.unwrap_or((-1, false, 0));
+    let (i_pkey, generated, n_col) = info.unwrap_or((-1, false, 0));
     if i_pkey == i_col as i16 {
         e.i_column = -1;
     } else {
         e.i_column = i_col as i16;
-        if gen {
+        if generated {
             it.col_used = if n_col >= 64 {
                 u64::MAX
             } else {

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use sqlite3::connection::Connection;
-use sqlite3::vdbe::trace::{TraceEvent, TRACE_CLOSE, TRACE_PROFILE, TRACE_ROW, TRACE_STMT};
+use sqlite3::vdbe::trace::{TRACE_CLOSE, TRACE_PROFILE, TRACE_ROW, TRACE_STMT, TraceEvent};
 
 type Out = Arc<Mutex<Vec<String>>>;
 

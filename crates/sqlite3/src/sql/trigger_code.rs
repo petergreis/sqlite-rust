@@ -4,21 +4,21 @@
 //!
 //! RETURNING (which C builds as a trigger) comes later in step 7.
 
-use super::ast::{oe, Expr, ExprList, ExprListItem, SrcItem, SrcList, TabRef};
+use super::ast::{Expr, ExprList, ExprListItem, SrcItem, SrcList, TabRef, oe};
 use super::delete::delete_from;
 use super::exprcode::if_false;
 use super::insert::insert;
 use super::parse::Parse;
 use super::resolve::{NameCtx, Resolver};
-use super::schema::{Table, Trigger, TriggerStep, TRIGGER_AFTER, TRIGGER_BEFORE};
-use super::selectcode::{select_code, srt, SelectDest};
+use super::schema::{TRIGGER_AFTER, TRIGGER_BEFORE, Table, Trigger, TriggerStep};
+use super::selectcode::{SelectDest, select_code, srt};
 use super::tk;
 use super::update::update;
 use crate::connection::flags as cflags;
 use crate::util::bstr::bstr;
 use crate::util::strings::str_icmp;
 use crate::vdbe::opcodes::op;
-use crate::vdbe::program::{SubProgram, SubRef, P4};
+use crate::vdbe::program::{P4, SubProgram, SubRef};
 use std::sync::Arc;
 
 /// A trigger program coded for the statement (`TriggerPrg`).
@@ -527,7 +527,7 @@ fn is_asterisk_term(p: &mut Parse, e: &Expr) -> bool {
     if e.op != tk::DOT {
         return false;
     }
-    if e.right.as_deref().map_or(true, |r| r.op != tk::ASTERISK) {
+    if e.right.as_deref().is_none_or(|r| r.op != tk::ASTERISK) {
         return false;
     }
     p.error_msg("RETURNING may not use \"TABLE.*\" wildcards");
@@ -571,7 +571,7 @@ fn expand_returning(p: &mut Parse, list: &ExprList, tab: &Table) -> ExprList {
 /// `sqlite3ProcessReturningSubqueries`: subqueries that read `tab` are
 /// correlated (their values change from row to row).
 fn process_returning_subqueries(l: &mut ExprList, tab: &Table) {
-    use super::walker::{walk_expr_list, Walker, Wrc};
+    use super::walker::{Walker, Wrc, walk_expr_list};
     struct Mark<'t> {
         tab: &'t Table,
         hit: bool,

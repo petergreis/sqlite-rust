@@ -11,7 +11,7 @@
 
 use std::sync::Arc;
 
-use super::mem::{self, flags as mf, int_float_compare, mem_compare, CollSeq, Mem};
+use super::mem::{self, CollSeq, Mem, flags as mf, int_float_compare, mem_compare};
 use crate::error::{ErrorCode, Result};
 use crate::utf::Encoding;
 use crate::util::varint::{get_varint32, put_varint, varint_len};
@@ -442,7 +442,7 @@ impl UnpackedRecord {
                 .key_info
                 .coll
                 .first()
-                .map_or(true, |c| c.as_ref().map_or(true, |c| c.is_binary));
+                .is_none_or(|c| c.as_ref().is_none_or(|c| c.is_binary));
             if f0 & (mf::REAL | mf::INT_REAL | mf::NULL | mf::BLOB) == 0 && binary {
                 self.fast = Fast::Str(self.mem[0].z.clone());
             }

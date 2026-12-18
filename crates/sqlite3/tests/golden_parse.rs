@@ -2,8 +2,8 @@
 //! code.
 
 mod common;
-use common::{records, show, unhex, Mismatches};
-use sqlite3::parse::{get_token, incomplete, ParserTokens, TokenizeOptions};
+use common::{Mismatches, records, show, unhex};
+use sqlite3::parse::{ParserTokens, TokenizeOptions, get_token, incomplete};
 
 /// Raw token stream in the golden-file format: `type:len,` per token.
 fn raw_tokens(sql: &[u8]) -> String {

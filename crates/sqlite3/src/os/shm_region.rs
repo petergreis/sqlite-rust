@@ -7,8 +7,8 @@
 //! access is atomic, because other connections use the memory
 //! concurrently.
 
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use sqlite3_os_sys::shared_mem::SharedMemory;
 

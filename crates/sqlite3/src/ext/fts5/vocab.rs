@@ -1,25 +1,25 @@
 //! `fts5_vocab.c`: the `fts5vocab` virtual-table module, which lists the
 //! terms of an FTS5 table's index.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::config::{dequote, DETAIL_COLUMNS, DETAIL_FULL, DETAIL_NONE};
-use super::index::{query, Fts5Iter, Structure};
+use super::config::{DETAIL_COLUMNS, DETAIL_FULL, DETAIL_NONE, dequote};
+use super::index::{Fts5Iter, Structure, query};
 use super::main::Table;
-use super::{fast_get_varint32, mprintf, pos2column, pos2offset, poslist_next64, Fts5Global};
+use super::{Fts5Global, fast_get_varint32, mprintf, pos2column, pos2offset, poslist_next64};
 use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::printf::Arg;
 use crate::utf::Encoding;
 use crate::util::strings::str_icmp;
+use crate::vdbe::Mem;
 use crate::vdbe::api::Statement;
 use crate::vdbe::exec::Step;
 use crate::vdbe::func::FuncContext;
 use crate::vdbe::mem::datatype;
-use crate::vdbe::Mem;
 use crate::vtab::{
-    constraint_op as op, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op as op,
 };
 
 const VOCAB_COL: i32 = 0;
@@ -477,11 +477,7 @@ impl VocabCursor {
 /// `sqlite3Fts5IterTerm`: the term, without its index byte.
 fn iter_term(it: &Fts5Iter) -> &[u8] {
     let t = it.term();
-    if t.is_empty() {
-        t
-    } else {
-        &t[1..]
-    }
+    if t.is_empty() { t } else { &t[1..] }
 }
 
 /// `fts5VocabValueText`: the text of a TEXT value.

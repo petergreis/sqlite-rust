@@ -31,8 +31,8 @@
 
 use crate::status::{self, StatusOp};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// `SQLITE_MAX_ALLOCATION_SIZE`: requests larger than this fail.
 pub const MAX_ALLOCATION_SIZE: u64 = 2_147_483_391;
@@ -431,11 +431,7 @@ pub fn memdebug_fail(countdown: i32, repeat: i32) -> (i32, i32) {
 pub fn memdebug_pending() -> i32 {
     MEMFAULT.with(|m| {
         let m = m.borrow();
-        if m.enable {
-            m.countdown
-        } else {
-            -1
-        }
+        if m.enable { m.countdown } else { -1 }
     })
 }
 

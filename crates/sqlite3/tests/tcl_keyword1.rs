@@ -7,7 +7,7 @@
 //! an identifier.  The SQL part will be added once the parser and VDBE are
 //! ported.
 
-use sqlite3::parse::{keyword_code, Tk};
+use sqlite3::parse::{Tk, keyword_code};
 
 const KWLIST: &[&str] = &[
     "abort",

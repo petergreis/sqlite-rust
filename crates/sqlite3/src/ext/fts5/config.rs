@@ -3,13 +3,13 @@
 
 use std::sync::Arc;
 
-use super::{is_bareword, mprintf, Fts5Global, TokenFn, Tokenizer};
+use super::{Fts5Global, TokenFn, Tokenizer, is_bareword, mprintf};
 use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::printf::Arg;
 use crate::util::strings::{str_icmp, strnicmp};
-use crate::vdbe::mem::datatype;
 use crate::vdbe::Mem;
+use crate::vdbe::mem::datatype;
 
 /// `FTS5_DEFAULT_PAGE_SIZE`
 const DEFAULT_PAGE_SIZE: i32 = 4050;
@@ -734,13 +734,7 @@ impl Fts5Config {
         let is = |k: &str| str_icmp(key, k.as_bytes()) == 0;
         let is_int = v.value_numeric_type() == datatype::INTEGER;
         let iv = v.int_value() as i32;
-        let int_val = |dflt: i32| -> i32 {
-            if is_int {
-                iv
-            } else {
-                dflt
-            }
-        };
+        let int_val = |dflt: i32| -> i32 { if is_int { iv } else { dflt } };
         let mut bad = false;
         if is("pgsz") {
             let pgsz = int_val(0);

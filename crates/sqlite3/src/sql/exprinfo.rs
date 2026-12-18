@@ -8,7 +8,7 @@ use crate::vdbe::mem::aff;
 
 use super::ast::*;
 use super::parse::Parse;
-use super::schema::{affinity_type, column_coll, Table};
+use super::schema::{Table, affinity_type, column_coll};
 use super::tk;
 
 /// `f` on the table `t` refers to (`None` for the owner of a

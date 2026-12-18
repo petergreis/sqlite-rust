@@ -6,17 +6,17 @@ use std::sync::{Arc, Mutex};
 use super::main::lock_table;
 use super::table::*;
 use super::write::{
-    MultiSegReader, SegFilter, SEGCURSOR_ALL, SEGMENT_IGNORE_EMPTY, SEGMENT_REQUIRE_POS,
-    SEGMENT_SCAN,
+    MultiSegReader, SEGCURSOR_ALL, SEGMENT_IGNORE_EMPTY, SEGMENT_REQUIRE_POS, SEGMENT_SCAN,
+    SegFilter,
 };
 use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::utf::Encoding;
+use crate::vdbe::Mem;
 use crate::vdbe::func::FuncContext;
 use crate::vdbe::mem::datatype;
-use crate::vdbe::Mem;
 use crate::vtab::{
-    constraint_op as op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op as op,
 };
 
 /// `FTS3_AUX_SCHEMA`

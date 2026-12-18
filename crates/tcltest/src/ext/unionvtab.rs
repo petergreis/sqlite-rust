@@ -13,13 +13,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
 use sqlite3::os::OpenFlags;
-use sqlite3::printf::{mprintf, Arg};
+use sqlite3::printf::{Arg, mprintf};
 use sqlite3::vdbe::func::FuncContext;
 use sqlite3::vdbe::mem::Mem;
 use sqlite3::vdbe::{Statement, Step};
 use sqlite3::vtab::{
-    constraint_op as op, scan_flag, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError,
-    VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op as op,
+    scan_flag,
 };
 
 /// `SWARMVTAB_MAX_OPEN`

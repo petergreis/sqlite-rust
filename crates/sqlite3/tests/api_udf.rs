@@ -3,15 +3,15 @@
 //! `sqlite3_create_collation_v2`, `sqlite3_collation_needed`).  The
 //! expected results are what the C library gives for the same calls.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
 use sqlite3::sql::callback::{DETERMINISTIC, UTF16, UTF16_ALIGNED};
 use sqlite3::utf::Encoding;
-use sqlite3::vdbe::func::{AggregateFunction, FuncContext, FuncImpl};
 use sqlite3::vdbe::Mem;
+use sqlite3::vdbe::func::{AggregateFunction, FuncContext, FuncImpl};
 
 fn run(db: &mut Connection, sql: &str) -> Vec<String> {
     let mut out = Vec::new();

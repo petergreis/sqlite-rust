@@ -67,8 +67,7 @@ fn authorizer_as_c() {
             );
         }
         if let Some((rc, ra, rb, ret)) = s.rule {
-            if rc == code && ra.map_or(true, |x| a == Some(x)) && rb.map_or(true, |x| b == Some(x))
-            {
+            if rc == code && ra.is_none_or(|x| a == Some(x)) && rb.is_none_or(|x| b == Some(x)) {
                 return ret;
             }
         }
@@ -113,7 +112,11 @@ fn authorizer_as_c() {
     run(&mut db, o, "BEGIN; SAVEPOINT s; RELEASE s; COMMIT");
     run(&mut db, o, "ATTACH ':memory:' AS aux; DETACH aux");
     run(&mut db, o, "ANALYZE; REINDEX t");
-    run(&mut db, o, "ALTER TABLE t ADD COLUMN d; ALTER TABLE t RENAME COLUMN d TO e; ALTER TABLE t DROP COLUMN e");
+    run(
+        &mut db,
+        o,
+        "ALTER TABLE t ADD COLUMN d; ALTER TABLE t RENAME COLUMN d TO e; ALTER TABLE t DROP COLUMN e",
+    );
     run(&mut db, o, "PRAGMA user_version");
     run(
         &mut db,

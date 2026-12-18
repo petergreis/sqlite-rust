@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
-use sqlite3::vdbe::func::{FuncContext, FuncImpl, ScalarFn};
 use sqlite3::vdbe::Mem;
+use sqlite3::vdbe::func::{FuncContext, FuncImpl, ScalarFn};
 use sqlite3::vtab::{
-    constraint_op as cop, scan_flag, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError,
-    VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op as cop,
+    scan_flag,
 };
 
 type Out = Arc<Mutex<Vec<String>>>;

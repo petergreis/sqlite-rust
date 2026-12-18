@@ -18,7 +18,7 @@ use super::mprintf;
 use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::printf::Arg;
-use crate::vdbe::api::{prep, Statement};
+use crate::vdbe::api::{Statement, prep};
 use crate::vdbe::blob::Blob;
 use crate::vdbe::exec::Step;
 
@@ -352,9 +352,9 @@ impl Structure {
     pub(super) fn extend_level(&mut self, i_lvl: usize, n: usize, b_insert: bool) {
         let segs = &mut self.levels[i_lvl].segs;
         if b_insert {
-            segs.splice(0..0, std::iter::repeat(Seg::default()).take(n));
+            segs.splice(0..0, std::iter::repeat_n(Seg::default(), n));
         } else {
-            segs.extend(std::iter::repeat(Seg::default()).take(n));
+            segs.extend(std::iter::repeat_n(Seg::default(), n));
         }
     }
 }
@@ -1007,10 +1007,6 @@ impl DlidxIter {
                 it.last(ix);
             }
         }
-        if ix.ok() {
-            Some(it)
-        } else {
-            None
-        }
+        if ix.ok() { Some(it) } else { None }
     }
 }

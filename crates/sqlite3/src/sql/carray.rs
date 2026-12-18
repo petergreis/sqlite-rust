@@ -13,11 +13,11 @@ use std::sync::Arc;
 use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::utf::Encoding;
+use crate::vdbe::Mem;
 use crate::vdbe::api::Statement;
 use crate::vdbe::func::FuncContext;
-use crate::vdbe::Mem;
 use crate::vtab::{
-    constraint_op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op,
 };
 
 /// The elements of a carray, by type (`CARRAY_INT32` ... `CARRAY_BLOB`).

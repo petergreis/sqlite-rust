@@ -8,7 +8,7 @@
 //! slices: the end of the slice counts as the terminator, and so does an
 //! embedded NUL byte, exactly as it would in C.
 
-use super::ctype::{is_quote, UPPER_TO_LOWER};
+use super::ctype::{UPPER_TO_LOWER, is_quote};
 use std::cmp::Ordering;
 
 /// Byte `i` of `z`, or 0 past the end (the C terminator).

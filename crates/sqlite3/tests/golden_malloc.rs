@@ -5,9 +5,9 @@
 //! binary with a single test.
 
 mod common;
-use common::{records, Mismatches};
-use sqlite3::malloc::{hard_heap_limit64, heap_nearly_full, soft_heap_limit64, Charge};
-use sqlite3::status::{status64, StatusOp};
+use common::{Mismatches, records};
+use sqlite3::malloc::{Charge, hard_heap_limit64, heap_nearly_full, soft_heap_limit64};
+use sqlite3::status::{StatusOp, status64};
 
 #[test]
 fn heap_accounting_matches_c() {

@@ -85,7 +85,7 @@ upstream/                   report and patch for the printf.c bug, for the SQLit
 GETTING_STARTED.md          installing and using the library
 docs/API.md                 the C API and its Rust counterparts
 PORTING.md                  roadmap and status
-.github/workflows/          CI: unix.yml (Linux, macOS with Swift, Rust 1.75), windows.yml
+.github/workflows/          CI: unix.yml (Linux, macOS with Swift, Rust 1.85), windows.yml
 ```
 
 ## Building and testing
@@ -102,14 +102,14 @@ The `sqlite3` crate has no `unsafe` and depends only on `os-sys`.
 `unsafe` code is in two crates only: `crates/os-sys` (the system calls;
 it depends only on `libc`, or `windows-sys` on Windows) and
 `crates/capi` (the C interface's raw pointers).  Each unsafe block there
-has a `// SAFETY:` comment, enforced by clippy.  Needs Rust 1.75 or later
-(checked by CI).  The interop tests use `python3` (its built-in `sqlite3`
+has a `// SAFETY:` comment, enforced by clippy.  Needs Rust 1.85 or later
+(checked by CI) and uses the 2024 edition.  The interop tests use `python3` (its built-in `sqlite3`
 module is C SQLite) and are skipped if it is missing; the C interface's
 test needs a C compiler.
 
 CI (`.github/workflows/`) runs format, clippy, docs and every test on
 Linux, the tests, the TCL suite and the Swift package on macOS, a build
-with Rust 1.75, and the library's tests on Windows.  The TCL logs were
+with Rust 1.85, and the library's tests on Windows.  The TCL logs were
 recorded with C on Linux; on macOS nine of them stop early by design,
 where C would too: SQLite makes unnamed temporary files with `O_TMPFILE`
 only on Linux, elsewhere it names them randomly, and the random values

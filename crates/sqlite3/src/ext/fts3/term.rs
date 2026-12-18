@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex};
 use super::main::lock_table;
 use super::table::*;
 use super::write::{
-    MultiSegReader, SegFilter, SEGCURSOR_ALL, SEGMENT_IGNORE_EMPTY, SEGMENT_REQUIRE_POS,
-    SEGMENT_SCAN,
+    MultiSegReader, SEGCURSOR_ALL, SEGMENT_IGNORE_EMPTY, SEGMENT_REQUIRE_POS, SEGMENT_SCAN,
+    SegFilter,
 };
 use crate::connection::Connection;
 use crate::error::ErrorCode;
-use crate::vdbe::func::FuncContext;
 use crate::vdbe::Mem;
+use crate::vdbe::func::FuncContext;
 use crate::vtab::{CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult};
 
 /// `FTS3_TERMS_SCHEMA`
@@ -137,7 +137,7 @@ impl TermCursor {
     fn next_inner(&mut self, w: &mut W<'_>) -> R<()> {
         self.rowid += 1;
         let a_end = self.csr.n_doclist.saturating_sub(1);
-        if self.next.map_or(true, |p| p >= a_end) {
+        if self.next.is_none_or(|p| p >= a_end) {
             if !w.seg_reader_step(&mut self.csr)? {
                 self.is_eof = true;
                 return Ok(());

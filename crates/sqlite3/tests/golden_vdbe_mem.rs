@@ -12,8 +12,8 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use sqlite3::utf::Encoding;
-use sqlite3::vdbe::mem::{flags as mf, mem_compare, CollSeq, Mem};
-use sqlite3::vdbe::record::{make_record, KeyInfo, UnpackedRecord};
+use sqlite3::vdbe::mem::{CollSeq, Mem, flags as mf, mem_compare};
+use sqlite3::vdbe::record::{KeyInfo, UnpackedRecord, make_record};
 
 fn unhex(s: &str) -> Vec<u8> {
     if s == "-" {

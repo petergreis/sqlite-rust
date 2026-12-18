@@ -14,11 +14,11 @@ use crate::error::ErrorCode;
 use crate::utf::Encoding;
 use crate::vdbe::api::Statement;
 use crate::vdbe::func::FuncContext;
-use crate::vdbe::mem::{datatype, Mem};
+use crate::vdbe::mem::{Mem, datatype};
 use crate::vdbe::opcodes::{op, opcode_name};
-use crate::vdbe::program::{display_p4, Lister, Op, P4};
+use crate::vdbe::program::{Lister, Op, P4, display_p4};
 use crate::vtab::{
-    constraint_op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op,
 };
 
 /// The module: `tables_used()` if `tables_used`, else `bytecode()`.

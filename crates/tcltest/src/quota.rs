@@ -16,7 +16,7 @@ use sqlite3::os::{
 };
 
 use crate::test1func::quota_strglob;
-use crate::{int, s, send, serve_until_ret, Lent};
+use crate::{Lent, int, s, send, serve_until_ret};
 
 /// `quotaFile`: a file of a group.
 struct QFile {
@@ -793,11 +793,7 @@ impl QuotaFile {
             1 => SeekFrom::Current(offset),
             _ => SeekFrom::End(offset),
         };
-        if self.f.seek(pos).is_ok() {
-            0
-        } else {
-            -1
-        }
+        if self.f.seek(pos).is_ok() { 0 } else { -1 }
     }
 
     /// `sqlite3_quota_rewind`

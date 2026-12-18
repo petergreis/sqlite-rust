@@ -16,10 +16,10 @@
 mod common;
 use std::path::{Path, PathBuf};
 
-use common::{data_path, Mismatches};
+use common::{Mismatches, data_path};
 use sqlite3::error::ErrorCode;
-use sqlite3::os::{set_prng_seed, vfs_find, FileName, OpenFlags};
-use sqlite3::pager::{journal_mode, pager_flags, Pager, SAVEPOINT_RELEASE};
+use sqlite3::os::{FileName, OpenFlags, set_prng_seed, vfs_find};
+use sqlite3::pager::{Pager, SAVEPOINT_RELEASE, journal_mode, pager_flags};
 use sqlite3::pcache::PageId;
 
 fn fnv(a: &[u8]) -> u64 {

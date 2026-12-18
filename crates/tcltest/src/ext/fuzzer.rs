@@ -12,14 +12,14 @@ use std::sync::Arc;
 
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
-use sqlite3::printf::{mprintf, Arg};
+use sqlite3::printf::{Arg, mprintf};
 use sqlite3::utf::Encoding;
+use sqlite3::vdbe::Step;
 use sqlite3::vdbe::func::FuncContext;
 use sqlite3::vdbe::mem::Mem;
-use sqlite3::vdbe::Step;
 use sqlite3::vtab::{
-    config, constraint_op as op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError,
-    VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, config,
+    constraint_op as op,
 };
 
 /// `FUZZER_MX_LENGTH`
@@ -427,7 +427,7 @@ impl Cursor {
                 let Some(&x) = self.queue[i].front() else {
                     continue;
                 };
-                if best.map_or(true, |(b, _)| self.stems[b].cost_x > self.stems[x].cost_x) {
+                if best.is_none_or(|(b, _)| self.stems[b].cost_x > self.stems[x].cost_x) {
                     best = Some((x, i));
                 }
             }

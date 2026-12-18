@@ -305,7 +305,7 @@ impl FileName {
 
     /// `sqlite3_uri_int64`
     pub fn uri_int64(&self, key: &[u8], default: i64) -> i64 {
-        use crate::util::num::{dec_or_hex_to_i64, AtoiStatus};
+        use crate::util::num::{AtoiStatus, dec_or_hex_to_i64};
         match self.uri_parameter(key) {
             Some(v) => match dec_or_hex_to_i64(v) {
                 (n, AtoiStatus::Ok) => n,

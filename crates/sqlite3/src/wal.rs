@@ -26,8 +26,8 @@
 //!   (`SQLITE_ENABLE_SETLK_TIMEOUT`) and Windows structured exception
 //!   handling, none of which are in a default build.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::error::{ErrorCode, Result};
 use crate::os::shm_region::ShmMemory;
@@ -35,7 +35,7 @@ use crate::os::{
     FileControl, FileName, IoCap, LockLevel, OpenFlags, ShmLockOp, ShmRegion, SyncFlags, Vfs,
     VfsFile,
 };
-use crate::pcache::{flags as pg, PageCache, PageId, Pgno};
+use crate::pcache::{PageCache, PageId, Pgno, flags as pg};
 
 /// `SQLITE_CHECKPOINT_NOOP`
 pub const CHECKPOINT_NOOP: i32 = -1;
@@ -1025,7 +1025,7 @@ impl Wal {
             if rc == Err(ErrorCode::BUSY) {
                 // A writer is running recovery, or the header is being
                 // changed.  Retry unless recovery holds the lock.
-                if self.wi_data.first().map_or(true, Option::is_none) {
+                if self.wi_data.first().is_none_or(Option::is_none) {
                     rc = Err(WAL_RETRY);
                 } else {
                     match self.lock_shared(db, WAL_RECOVER_LOCK) {
@@ -1594,7 +1594,7 @@ impl Wal {
                 .iter()
                 .enumerate()
                 .skip(1)
-                .filter(|(_, &f)| f != 0)
+                .filter(|&(_, &f)| f != 0)
                 .map(|(p, &f)| (p as u32, f))
                 .collect());
         }

@@ -12,7 +12,7 @@ use sqlite3::error::ErrorCode;
 use sqlite3::sql::callback::{DETERMINISTIC, RESULT_SUBTYPE};
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::func::{ConnFnResult, FuncContext, FuncImpl};
-use sqlite3::vdbe::mem::{datatype, Mem};
+use sqlite3::vdbe::mem::{Mem, datatype};
 
 use crate::{call_back_lent, real, s, tagged};
 
@@ -188,7 +188,7 @@ fn fields(ctx: &FuncContext<'_>, rec: &[u8], upto: Option<usize>) -> Vec<Mem> {
     let end = n_hdr as usize;
     let mut body = end;
     let mut out = Vec::new();
-    while h < end && upto.map_or(true, |u| out.len() <= u) {
+    while h < end && upto.is_none_or(|u| out.len() <= u) {
         let (t, n) = varint(&rec[h..]);
         h += n;
         let mut a = rec.to_vec();

@@ -8,10 +8,10 @@ use super::tokenizer::{Tokenizer, TokenizerModule};
 use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::printf::Arg;
-use crate::vdbe::api::{prep, Statement};
+use crate::vdbe::Mem;
+use crate::vdbe::api::{Statement, prep};
 use crate::vdbe::blob::Blob;
 use crate::vdbe::exec::Step;
-use crate::vdbe::Mem;
 
 /// What most functions here return.
 pub(crate) type R<T> = Result<T, ErrorCode>;
@@ -361,11 +361,7 @@ impl W<'_> {
 
 /// An `ErrorCode` as a result.
 pub(crate) fn ok(rc: ErrorCode) -> R<()> {
-    if rc == ErrorCode::OK {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    if rc == ErrorCode::OK { Ok(()) } else { Err(rc) }
 }
 
 /// A result as an `ErrorCode`.

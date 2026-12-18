@@ -646,9 +646,10 @@ fn read_only_fallback_and_attribute() {
         .unwrap()
         .readonly = true;
     let v = WinVfs::new("t", Arc::clone(&os), false, false);
-    assert!(!v
-        .access(b"C:\\work\\ro.db", AccessCheck::ReadWrite)
-        .unwrap());
+    assert!(
+        !v.access(b"C:\\work\\ro.db", AccessCheck::ReadWrite)
+            .unwrap()
+    );
     assert!(v.access(b"C:\\work\\ro.db", AccessCheck::Read).unwrap());
     let (mut f, out) = v
         .open(Some(&FileName::new("C:\\work\\ro.db")), MAIN_RW)

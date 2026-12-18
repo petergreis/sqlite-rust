@@ -81,11 +81,7 @@ struct DevsymFile(Box<dyn VfsFile>, bool);
 
 impl Vfs for Devsym {
     fn name(&self) -> &str {
-        if self.0 {
-            "writecrash"
-        } else {
-            "devsym"
-        }
+        if self.0 { "writecrash" } else { "devsym" }
     }
     fn max_pathname(&self) -> usize {
         MAX_PATHNAME

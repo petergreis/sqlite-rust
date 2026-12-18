@@ -10,11 +10,11 @@
 // index is an error already reported, hence the unit error.)
 #![allow(clippy::needless_range_loop, clippy::result_unit_err)]
 
-use super::ast::{ep, oe, Expr, ExprList, ExprY, SrcList, SrcU4, TabRef};
+use super::ast::{Expr, ExprList, ExprY, SrcList, SrcU4, TabRef, ep, oe};
 use super::expr::{expr_and, p_expr};
 use super::parse::Parse;
 use super::resolve::{NameCtx, Resolver};
-use super::schema::{colflag, FKey, Table, Trigger, TriggerStep};
+use super::schema::{FKey, Table, Trigger, TriggerStep, colflag};
 use super::tk;
 use crate::connection::flags as cflags;
 use crate::error::ErrorCode;
@@ -30,11 +30,7 @@ const P5_CONSTRAINT_FK: u16 = 4;
 
 /// `COLUMN_MASK`
 fn column_mask(x: i32) -> u32 {
-    if x > 31 {
-        0xffff_ffff
-    } else {
-        1u32 << x
-    }
+    if x > 31 { 0xffff_ffff } else { 1u32 << x }
 }
 
 /// `sqlite3FkReferences`: the foreign keys whose parent is `tab`, as
@@ -624,11 +620,7 @@ pub fn fk_required(p: &Parse, tab: &Table, a_change: Option<&[i32]>, chng_rowid:
             }
         }
     }
-    if have {
-        ret
-    } else {
-        0
-    }
+    if have { ret } else { 0 }
 }
 
 /// `fkActionTrigger`: the trigger that does the ON DELETE (or, with
@@ -772,7 +764,7 @@ pub fn fk_actions(
         let Some((from, fk)) = child_fkey(p, tab.i_db, &child, pos) else {
             continue;
         };
-        if a_change.map_or(true, |a| parent_is_modified(tab, &fk, a, chng_rowid)) {
+        if a_change.is_none_or(|a| parent_is_modified(tab, &fk, a, chng_rowid)) {
             if let Some(t) = action_trigger(p, tab, &from, pos, &fk, changes) {
                 super::trigger_code::code_row_trigger_direct(p, &t, tab, reg_old, oe::ABORT, 0);
             }

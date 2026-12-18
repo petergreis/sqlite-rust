@@ -9,7 +9,7 @@ use sqlite3::error::ErrorCode;
 use sqlite3::vdbe::func::FuncContext;
 use sqlite3::vdbe::mem::Mem;
 use sqlite3::vtab::{
-    config, constraint_op as op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabResult, config, constraint_op as op,
 };
 
 struct WholeNumber;

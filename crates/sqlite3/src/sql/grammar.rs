@@ -27,7 +27,7 @@ use super::ast::*;
 use super::build;
 use super::expr::*;
 use super::parse::Parse;
-use super::schema::{idxtype, TriggerStep};
+use super::schema::{TriggerStep, idxtype};
 use super::select::*;
 use super::tk;
 use super::treeview::TreeView;
@@ -1888,7 +1888,7 @@ impl<'p, 'a> Actions for Grammar<'p, 'a> {
     fn syntax_error(&mut self, _major: u16, minor: &Minor) {
         let t = minor.tok();
         let at_end =
-            t.z.map_or(true, |z| self.p.sql.get(z).map_or(true, |&c| c == 0));
+            t.z.is_none_or(|z| self.p.sql.get(z).is_none_or(|&c| c == 0));
         if at_end {
             self.p.error_msg("incomplete input");
         } else {

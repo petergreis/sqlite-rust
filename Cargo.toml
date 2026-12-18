@@ -4,8 +4,8 @@ members = ["crates/sqlite3", "crates/os-sys", "crates/tcltest", "crates/capi"]
 
 [workspace.package]
 version = "0.1.0"
-edition = "2021"
-rust-version = "1.75"
+edition = "2024"
+rust-version = "1.85"
 license = "blessing"
 repository = "https://sqlite.org/src"
 description = "An idiomatic Rust port of SQLite 3.54.1, in progress"

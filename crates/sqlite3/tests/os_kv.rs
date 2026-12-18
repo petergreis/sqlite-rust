@@ -85,7 +85,11 @@ fn kvvfs_records() {
         "CREATE TABLE t1(a INTEGER PRIMARY KEY, b TEXT, c BLOB)",
     );
     dump(o);
-    run(&mut db, o, "INSERT INTO t1 VALUES(1,'one',zeroblob(10)),(2,'two',x'00010203000000ff'),(3,printf('%.*c',3000,'x'),zeroblob(5000))");
+    run(
+        &mut db,
+        o,
+        "INSERT INTO t1 VALUES(1,'one',zeroblob(10)),(2,'two',x'00010203000000ff'),(3,printf('%.*c',3000,'x'),zeroblob(5000))",
+    );
     run(&mut db, o, "SELECT a, length(b), hex(c) FROM t1 WHERE a<3");
     dump(o);
     run(

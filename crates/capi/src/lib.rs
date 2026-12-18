@@ -29,8 +29,8 @@
 
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
-use std::ffi::{c_char, c_int, c_void, CStr};
-use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::ffi::{CStr, c_char, c_int, c_void};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::ptr;
 
 use port::connection::{Connection, InterruptHandle};
@@ -220,22 +220,22 @@ fn malloc_str(v: &[u8]) -> *mut c_char {
 // The library
 // ---------------------------------------------------------------------------
 
-static VERSION: &[u8] = b"3.54.1\0";
+static VERSION: &CStr = c"3.54.1";
 
 /// `sqlite3_libversion`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_libversion() -> *const c_char {
-    VERSION.as_ptr().cast()
+    VERSION.as_ptr()
 }
 
 /// `sqlite3_libversion_number`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_libversion_number() -> c_int {
     port::SQLITE_VERSION_NUMBER
 }
 
 /// `sqlite3_sourceid`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_sourceid() -> *const c_char {
     static ID: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
     ID.get_or_init(|| {
@@ -248,25 +248,25 @@ pub extern "C" fn sqlite3_sourceid() -> *const c_char {
 }
 
 /// `sqlite3_threadsafe`: 2, multi-thread (see the crate documentation).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_threadsafe() -> c_int {
     2
 }
 
 /// `sqlite3_initialize`: nothing to do.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_initialize() -> c_int {
     SQLITE_OK
 }
 
 /// `sqlite3_shutdown`: nothing to do.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_shutdown() -> c_int {
     SQLITE_OK
 }
 
 /// `sqlite3_errstr`: the English text of a result code.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_errstr(rc: c_int) -> *const c_char {
     static TEXTS: std::sync::Mutex<Option<HashMap<c_int, &'static [u8]>>> =
         std::sync::Mutex::new(None);
@@ -285,7 +285,7 @@ pub extern "C" fn sqlite3_errstr(rc: c_int) -> *const c_char {
 }
 
 /// `sqlite3_complete`: does the text end a complete SQL statement?
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_complete(sql: *const c_char) -> c_int {
     // SAFETY: a NUL-terminated string, as the C API requires.
     let Some(s) = (unsafe { cstr(sql) }) else {
@@ -295,7 +295,7 @@ pub unsafe extern "C" fn sqlite3_complete(sql: *const c_char) -> c_int {
 }
 
 /// `sqlite3_sleep`: sleep for at least `ms` milliseconds.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_sleep(ms: c_int) -> c_int {
     guard(0, || match port::os::vfs_find(None) {
         Some(v) => v.sleep(ms.max(0).saturating_mul(1000)) / 1000,
@@ -308,7 +308,7 @@ pub extern "C" fn sqlite3_sleep(ms: c_int) -> c_int {
 // ---------------------------------------------------------------------------
 
 /// `sqlite3_malloc`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_malloc(n: c_int) -> *mut c_void {
     if n <= 0 {
         return ptr::null_mut();
@@ -318,7 +318,7 @@ pub extern "C" fn sqlite3_malloc(n: c_int) -> *mut c_void {
 }
 
 /// `sqlite3_malloc64`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "C" fn sqlite3_malloc64(n: sqlite3_uint64) -> *mut c_void {
     if n == 0 || n > isize::MAX as u64 {
         return ptr::null_mut();
@@ -328,7 +328,7 @@ pub extern "C" fn sqlite3_malloc64(n: sqlite3_uint64) -> *mut c_void {
 }
 
 /// `sqlite3_realloc`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_realloc(p: *mut c_void, n: c_int) -> *mut c_void {
     if n <= 0 {
         // SAFETY: `p` is null or from these functions, as C requires.
@@ -340,7 +340,7 @@ pub unsafe extern "C" fn sqlite3_realloc(p: *mut c_void, n: c_int) -> *mut c_voi
 }
 
 /// `sqlite3_realloc64`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_realloc64(p: *mut c_void, n: sqlite3_uint64) -> *mut c_void {
     if n == 0 {
         // SAFETY: `p` is null or from these functions, as C requires.
@@ -355,7 +355,7 @@ pub unsafe extern "C" fn sqlite3_realloc64(p: *mut c_void, n: sqlite3_uint64) ->
 }
 
 /// `sqlite3_free`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_free(p: *mut c_void) {
     // SAFETY: `p` is null or from these functions, as C requires.
     unsafe { libc::free(p) }

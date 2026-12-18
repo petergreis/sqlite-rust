@@ -1390,15 +1390,15 @@ fn pad_field(
     let body = std::mem::take(out);
     let adj = usize::from(has_sign);
     let it: Box<dyn Iterator<Item = u8>> = if left {
-        Box::new(body.into_iter().chain(std::iter::repeat(b' ').take(n_pad)))
+        Box::new(body.into_iter().chain(std::iter::repeat_n(b' ', n_pad)))
     } else if !zero {
-        Box::new(std::iter::repeat(b' ').take(n_pad).chain(body))
+        Box::new(std::iter::repeat_n(b' ', n_pad).chain(body))
     } else {
         let (sign, digits) = body.split_at(adj.min(body.len()));
         let (sign, digits) = (sign.to_vec(), digits.to_vec());
         Box::new(
             sign.into_iter()
-                .chain(std::iter::repeat(b'0').take(n_pad))
+                .chain(std::iter::repeat_n(b'0', n_pad))
                 .chain(digits),
         )
     };

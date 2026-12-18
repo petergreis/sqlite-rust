@@ -4,7 +4,7 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 
-use tcltest::{encode, Frame, Io};
+use tcltest::{Frame, Io, encode};
 
 struct Stdio {
     input: BufReader<std::io::Stdin>,

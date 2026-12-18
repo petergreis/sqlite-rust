@@ -12,10 +12,10 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use sqlite3::btree::{Btree, DbConfig};
-use sqlite3::os::{vfs_find, FileName, OpenFlags};
+use sqlite3::os::{FileName, OpenFlags, vfs_find};
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::mem::{CollSeq, Mem};
-use sqlite3::vdbe::record::{KeyInfo, SharedKeyInfo, UnpackedRecord, KEYINFO_ORDER_DESC};
+use sqlite3::vdbe::record::{KEYINFO_ORDER_DESC, KeyInfo, SharedKeyInfo, UnpackedRecord};
 
 fn python_ok() -> bool {
     let ok = Command::new("python3")

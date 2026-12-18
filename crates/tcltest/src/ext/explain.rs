@@ -6,10 +6,10 @@ use std::sync::Arc;
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
 use sqlite3::vdbe::func::FuncContext;
-use sqlite3::vdbe::mem::{datatype, Mem};
+use sqlite3::vdbe::mem::{Mem, datatype};
 use sqlite3::vdbe::{Statement, Step};
 use sqlite3::vtab::{
-    constraint_op as op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op as op,
 };
 
 /// `EXPLN_COLUMN_SQL`

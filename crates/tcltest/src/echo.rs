@@ -13,12 +13,12 @@ use sqlite3::utf::Encoding;
 use sqlite3::vdbe::api::Statement;
 use sqlite3::vdbe::exec::Step;
 use sqlite3::vdbe::func::{FuncContext, FuncImpl};
-use sqlite3::vdbe::mem::{datatype, Mem};
+use sqlite3::vdbe::mem::{Mem, datatype};
 use sqlite3::vtab::{
-    constraint_op as op, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op as op,
 };
 
-use crate::{call_back_lent, s, Frame};
+use crate::{Frame, call_back_lent, s};
 
 /// The connection a method runs on, lent to the script (a trace on
 /// `::echo_module` may run SQL).
@@ -396,7 +396,7 @@ impl VTab for EchoTab {
             let i_col = c.i_column;
             let indexed = usize::try_from(i_col)
                 .ok()
-                .map_or(true, |i| self.a_index.get(i).copied().unwrap_or(false));
+                .is_none_or(|i| self.a_index.get(i).copied().unwrap_or(false));
             if !indexed {
                 continue;
             }
@@ -439,7 +439,7 @@ impl VTab for EchoTab {
             let ob = info.order_by[0];
             let ok = usize::try_from(ob.i_column)
                 .ok()
-                .map_or(true, |i| self.a_index.get(i).copied().unwrap_or(false));
+                .is_none_or(|i| self.a_index.get(i).copied().unwrap_or(false));
             if ok {
                 let new_col: Vec<u8> = match usize::try_from(ob.i_column) {
                     Ok(i) => self.a_col.get(i).cloned().unwrap_or_default(),

@@ -194,9 +194,9 @@ fn schema_files_match_c() {
 #[test]
 fn locate_reads_and_cookie_checks() {
     use sqlite3::error::ErrorCode;
-    use sqlite3::sql::build::{locate_table, LOCATE_NOERR, LOCATE_VIEW};
-    use sqlite3::sql::prepare::schema_is_valid;
     use sqlite3::sql::Parse;
+    use sqlite3::sql::build::{LOCATE_NOERR, LOCATE_VIEW, locate_table};
+    use sqlite3::sql::prepare::schema_is_valid;
 
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/schema_files");
     let work = std::env::temp_dir().join(format!("schema_locate_{}", std::process::id()));

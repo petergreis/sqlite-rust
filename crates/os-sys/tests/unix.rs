@@ -11,7 +11,7 @@
 //! available.
 #![cfg(unix)]
 
-use sqlite3_os_sys::lock::{get_lock, set_lock, LockKind};
+use sqlite3_os_sys::lock::{LockKind, get_lock, set_lock};
 use sqlite3_os_sys::lock_bytes::*;
 use sqlite3_os_sys::shm::SharedMapping;
 use sqlite3_os_sys::sync::full_fsync;
@@ -167,17 +167,21 @@ fn locks_conflict_between_processes() {
         "should be busy"
     );
     // Neighbouring bytes are free: these are byte-range locks.
-    assert!(get_lock(f.as_fd(), LockKind::Write, PENDING_BYTE, 1)
-        .unwrap()
-        .is_none());
+    assert!(
+        get_lock(f.as_fd(), LockKind::Write, PENDING_BYTE, 1)
+            .unwrap()
+            .is_none()
+    );
     assert!(set_lock(f.as_fd(), LockKind::Write, SHARED_FIRST, SHARED_SIZE).unwrap());
     assert!(set_lock(f.as_fd(), LockKind::Unlock, SHARED_FIRST, SHARED_SIZE).unwrap());
     drop(h);
 
     // Once the helper exits its lock is gone.
-    assert!(get_lock(f.as_fd(), LockKind::Write, RESERVED_BYTE, 1)
-        .unwrap()
-        .is_none());
+    assert!(
+        get_lock(f.as_fd(), LockKind::Write, RESERVED_BYTE, 1)
+            .unwrap()
+            .is_none()
+    );
     assert!(set_lock(f.as_fd(), LockKind::Write, RESERVED_BYTE, 1).unwrap());
 
     // Shared locks are compatible with each other.
@@ -209,9 +213,11 @@ fn locks_in_one_process_never_conflict() {
     // POSIX locks belong to the process: the second descriptor is not
     // blocked and F_GETLK does not report our own lock.
     assert!(set_lock(f2.as_fd(), LockKind::Write, PENDING_BYTE, 1).unwrap());
-    assert!(get_lock(f2.as_fd(), LockKind::Write, PENDING_BYTE, 1)
-        .unwrap()
-        .is_none());
+    assert!(
+        get_lock(f2.as_fd(), LockKind::Write, PENDING_BYTE, 1)
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

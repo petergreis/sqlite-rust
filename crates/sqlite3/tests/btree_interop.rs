@@ -6,9 +6,9 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use sqlite3::btree::{cursor_state, Btree, DbConfig};
+use sqlite3::btree::{Btree, DbConfig, cursor_state};
 use sqlite3::error::ErrorCode;
-use sqlite3::os::{vfs_find, FileName, OpenFlags};
+use sqlite3::os::{FileName, OpenFlags, vfs_find};
 
 fn python_ok() -> bool {
     let ok = Command::new("python3")
@@ -186,7 +186,7 @@ fn sees_changes_between_transactions() {
 mod btree_common;
 
 use btree_common::gen_bytes;
-use sqlite3::btree::{meta, BtreePayload};
+use sqlite3::btree::{BtreePayload, meta};
 use sqlite3::util::varint::put_varint;
 use std::sync::Arc;
 

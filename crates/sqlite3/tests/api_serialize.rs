@@ -5,11 +5,11 @@
 use std::sync::{Arc, Mutex};
 
 use sqlite3::connection::Connection;
+use sqlite3::os::OpenFlags;
 use sqlite3::os::memdb::{
     DESERIALIZE_FREEONCLOSE as FREE, DESERIALIZE_READONLY as RO, DESERIALIZE_RESIZEABLE as RS,
     SERIALIZE_NOCOPY,
 };
-use sqlite3::os::OpenFlags;
 
 type Out = Arc<Mutex<Vec<String>>>;
 
@@ -54,11 +54,7 @@ fn dup(p: &[u8], cap: usize) -> Vec<u8> {
 }
 
 fn ptr(p: &Option<Vec<u8>>) -> &'static str {
-    if p.is_some() {
-        "ptr"
-    } else {
-        "NULL"
-    }
+    if p.is_some() { "ptr" } else { "NULL" }
 }
 
 #[test]
@@ -70,7 +66,11 @@ fn serialize_as_c() {
     let out: Out = Arc::new(Mutex::new(Vec::new()));
     let o = &out;
     let mut a = Connection::open_default("f.db").unwrap();
-    run(&mut a, o, "PRAGMA page_size=1024; CREATE TABLE t(x,y); WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<50) INSERT INTO t SELECT i, printf('%0100d',i) FROM c");
+    run(
+        &mut a,
+        o,
+        "PRAGMA page_size=1024; CREATE TABLE t(x,y); WITH RECURSIVE c(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM c WHERE i<50) INSERT INTO t SELECT i, printf('%0100d',i) FROM c",
+    );
     let (p, n) = a.serialize(Some("main"), 0);
     let p = p.unwrap();
     push(o, format!("ser main {n} {}", sum(&p)));
@@ -89,7 +89,11 @@ fn serialize_as_c() {
     );
     let f = b.db_filename(Some("main")).unwrap();
     push(o, format!("filename [{}]", String::from_utf8_lossy(&f)));
-    run(&mut b, o, "SELECT count(*), sum(x), length(group_concat(y)) FROM t; PRAGMA page_size; PRAGMA integrity_check");
+    run(
+        &mut b,
+        o,
+        "SELECT count(*), sum(x), length(group_concat(y)) FROM t; PRAGMA page_size; PRAGMA integrity_check",
+    );
     run(&mut b, o, "INSERT INTO t VALUES(51, randomblob(5000))");
     run(
         &mut b,

@@ -9,7 +9,7 @@
 use super::mem::flags as mf;
 use super::program::Vdbe;
 use crate::connection::Connection;
-use crate::parse::{get_token, Tk};
+use crate::parse::{Tk, get_token};
 use crate::printf::{Arg, StrAccum};
 use crate::utf::Encoding;
 

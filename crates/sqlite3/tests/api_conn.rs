@@ -109,7 +109,11 @@ fn connection_api_as_c() {
     run(&mut db, o, "PRAGMA foreign_keys");
     let v = db.db_config(op::ENABLE_TRIGGER, 0).unwrap();
     push(o, format!("trigger {v}"));
-    run(&mut db, o, "CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT NOT NULL COLLATE nocase, c); CREATE TABLE l(x); CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO l VALUES(1); END; INSERT INTO t(b) VALUES('x'); SELECT count(*) FROM l");
+    run(
+        &mut db,
+        o,
+        "CREATE TABLE t(a INTEGER PRIMARY KEY AUTOINCREMENT, b TEXT NOT NULL COLLATE nocase, c); CREATE TABLE l(x); CREATE TRIGGER tr AFTER INSERT ON t BEGIN INSERT INTO l VALUES(1); END; INSERT INTO t(b) VALUES('x'); SELECT count(*) FROM l",
+    );
     db.db_config(op::ENABLE_TRIGGER, 1).unwrap();
     db.db_config(op::ENABLE_VIEW, 0).unwrap();
     run(&mut db, o, "CREATE VIEW vv AS SELECT 1; SELECT * FROM vv");

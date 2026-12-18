@@ -7,7 +7,7 @@
 //! that the text ends with `;`.  A `CREATE TRIGGER` statement must end with
 //! `;END;`.
 
-use crate::utf::{utf16_to_8, Encoding};
+use crate::utf::{Encoding, utf16_to_8};
 use crate::util::ctype::is_id_char;
 use crate::util::strings::{at, strnicmp};
 

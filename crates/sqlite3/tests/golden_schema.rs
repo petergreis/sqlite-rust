@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 
 use sqlite3::connection::{Connection, Db};
-use sqlite3::sql::prepare::{init_from_rows, SchemaRows};
+use sqlite3::sql::prepare::{SchemaRows, init_from_rows};
 use sqlite3::sql::schema_dump::dump_schema;
 use sqlite3::utf::Encoding;
 

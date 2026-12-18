@@ -14,7 +14,7 @@
 
 use std::sync::Arc;
 
-use super::{os_open, FileName, OpenFlags, SyncFlags, Vfs, VfsFile};
+use super::{FileName, OpenFlags, SyncFlags, Vfs, VfsFile, os_open};
 use crate::error::{ErrorCode, Result};
 use crate::malloc::MemBuf;
 

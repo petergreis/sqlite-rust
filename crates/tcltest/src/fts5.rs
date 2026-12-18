@@ -13,18 +13,18 @@ use std::sync::{Arc, Mutex};
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
 use sqlite3::ext::fts5::{
-    AuxFunction, AuxResult, Fts5Context, Fts5Global, TokenFn, Tokenizer, TokenizerModule,
-    TOKENIZE_AUX, TOKENIZE_DOCUMENT, TOKENIZE_PREFIX, TOKENIZE_QUERY, TOKEN_COLOCATED,
+    AuxFunction, AuxResult, Fts5Context, Fts5Global, TOKEN_COLOCATED, TOKENIZE_AUX,
+    TOKENIZE_DOCUMENT, TOKENIZE_PREFIX, TOKENIZE_QUERY, TokenFn, Tokenizer, TokenizerModule,
 };
-use sqlite3::printf::{mprintf, Arg};
+use sqlite3::printf::{Arg, mprintf};
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::func::{FuncContext, FuncImpl};
 use sqlite3::vdbe::mem::Mem;
 use sqlite3::vtab::{
-    constraint_op as op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op as op,
 };
 
-use crate::{int, mem, num, recv, s, send, value, with_db, Frame, Lent};
+use crate::{Frame, Lent, int, mem, num, recv, s, send, value, with_db};
 
 thread_local! {
     /// The numbers of the next "f5t_N" and "f5t_2_N" handles.

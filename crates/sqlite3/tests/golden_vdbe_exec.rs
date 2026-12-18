@@ -12,9 +12,9 @@ use std::sync::Arc;
 
 use sqlite3::connection::Connection;
 use sqlite3::utf::Encoding;
-use sqlite3::vdbe::mem::{flags as mf, CollSeq, Mem};
+use sqlite3::vdbe::mem::{CollSeq, Mem, flags as mf};
 use sqlite3::vdbe::record::KeyInfo;
-use sqlite3::vdbe::{Op, ReadyParams, Step, Vdbe, P4};
+use sqlite3::vdbe::{Op, P4, ReadyParams, Step, Vdbe};
 
 fn unhex(s: &str) -> Vec<u8> {
     if s == "-" || s == "N" {

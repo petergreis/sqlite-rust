@@ -12,4 +12,4 @@ pub mod tokenize;
 pub use complete::{complete, complete16, incomplete};
 pub use keywords::{keyword_check, keyword_code, keyword_count, keyword_name};
 pub use token::Tk;
-pub use tokenize::{get_token, tokens, ParserTokens, Token, TokenizeError, TokenizeOptions};
+pub use tokenize::{ParserTokens, Token, TokenizeError, TokenizeOptions, get_token, tokens};

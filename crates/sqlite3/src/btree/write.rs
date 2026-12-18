@@ -657,11 +657,7 @@ impl Shared {
                     } else {
                         let abs = |v: u32| -> i32 {
                             let x = v as i32;
-                            if x == i32::MIN {
-                                i32::MAX
-                            } else {
-                                x.abs()
-                            }
+                            if x == i32::MIN { i32::MAX } else { x.abs() }
                         };
                         let mut dist = abs(get4(d, 8).wrapping_sub(nearby));
                         for i in 1..k {

@@ -10,8 +10,8 @@ use sqlite3::utf::Encoding;
 use sqlite3::vdbe::func::{FuncContext, FuncImpl};
 use sqlite3::vdbe::mem::Mem;
 use sqlite3::vtab::{
-    config, constraint_op as op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError,
-    VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, config,
+    constraint_op as op,
 };
 
 struct Prefixes;

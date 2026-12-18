@@ -159,14 +159,14 @@ pub fn get_token(z: &[u8]) -> (usize, Tk) {
                 b'>' => (2, Tk::Ne),
                 b'<' => (2, Tk::Lshift),
                 _ => (1, Tk::Lt),
-            }
+            };
         }
         cc::GT => {
             return match at(z, 1) {
                 b'=' => (2, Tk::Ge),
                 b'>' => (2, Tk::Rshift),
                 _ => (1, Tk::Gt),
-            }
+            };
         }
         cc::BANG => {
             return if at(z, 1) != b'=' {

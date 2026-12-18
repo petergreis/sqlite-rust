@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
 use sqlite3::ext::fts5::{
-    self, AuxFunction, AuxResult, Fts5Context, Fts5Global, TokenFn, Tokenizer, TokenizerModule,
-    TOKENIZE_QUERY, TOKEN_COLOCATED,
+    self, AuxFunction, AuxResult, Fts5Context, Fts5Global, TOKEN_COLOCATED, TOKENIZE_QUERY,
+    TokenFn, Tokenizer, TokenizerModule,
 };
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::Mem;
@@ -272,12 +272,18 @@ fn fts5() {
     for (d, detail) in ["full", "columns", "none"].iter().enumerate() {
         for s in [
             format!("CREATE VIRTUAL TABLE t{d} USING fts5(a, b, tokenize=syn, detail={detail})"),
-            format!("INSERT INTO t{d} VALUES('The colour of the big sea', 'a large boat'), ('Green colour', 'big big ship'), ('nothing here', 'at all')"),
+            format!(
+                "INSERT INTO t{d} VALUES('The colour of the big sea', 'a large boat'), ('Green colour', 'big big ship'), ('nothing here', 'at all')"
+            ),
             format!("SELECT rowid, probe(t{d}, 'x', 2) FROM t{d} WHERE t{d} MATCH 'color OR big'"),
             format!("SELECT rowid, probe(t{d}) FROM t{d} WHERE t{d} MATCH 'colour' ORDER BY rank"),
-            format!("SELECT rowid, probe(t{d}) FROM t{d} WHERE t{d} MATCH 'b:big' ORDER BY rowid DESC"),
+            format!(
+                "SELECT rowid, probe(t{d}) FROM t{d} WHERE t{d} MATCH 'b:big' ORDER BY rowid DESC"
+            ),
             format!("SELECT rowid, probe(t{d}) FROM t{d} WHERE t{d} MATCH 'gr*'"),
-            format!("SELECT rowid, highlight(t{d}, 0, '[', ']'), highlight(t{d}, 1, '[', ']') FROM t{d} WHERE t{d} MATCH 'big'"),
+            format!(
+                "SELECT rowid, highlight(t{d}, 0, '[', ']'), highlight(t{d}, 1, '[', ']') FROM t{d} WHERE t{d} MATCH 'big'"
+            ),
             format!("SELECT rowid, bm25(t{d}) FROM t{d} WHERE t{d} MATCH 'colour' ORDER BY rank"),
         ] {
             run(&mut db, o, &s);

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
-use sqlite3::ext::rtree::{RtreeQueryInfo, FULLY_WITHIN, NOT_WITHIN, PARTLY_WITHIN};
+use sqlite3::ext::rtree::{FULLY_WITHIN, NOT_WITHIN, PARTLY_WITHIN, RtreeQueryInfo};
 use sqlite3::utf::Encoding;
 
 /// `Circle`: a box (`aBox`) is xmin, xmax, ymin, ymax.

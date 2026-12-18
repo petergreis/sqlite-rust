@@ -8,15 +8,15 @@ use super::ast::{Expr, SrcList, TabRef};
 use super::codegen::JUMPIFNULL;
 use super::exprcode::{code_get_column_of_table, if_false_dup};
 use super::parse::Parse;
-use super::resolve::{ncf, NameCtx, Resolver};
-use super::schema::{Index, Table, Trigger, TRIGGER_AFTER, TRIGGER_BEFORE, XN_EXPR};
+use super::resolve::{NameCtx, Resolver, ncf};
+use super::schema::{Index, TRIGGER_AFTER, TRIGGER_BEFORE, Table, Trigger, XN_EXPR};
 use super::tk;
-use super::trigger_code::{code_row_trigger, trigger_colmask, triggers_exist, TRIGGER_BOTH};
-use super::where_::{self, wf2, ONEPASS_MULTI, ONEPASS_OFF, ONEPASS_SINGLE};
+use super::trigger_code::{TRIGGER_BOTH, code_row_trigger, trigger_colmask, triggers_exist};
+use super::where_::{self, ONEPASS_MULTI, ONEPASS_OFF, ONEPASS_SINGLE, wf2};
 use crate::connection::flags as cflags;
 use crate::vdbe::exec::{OPFLAG_NCHANGE, OPFLAG_SAVEPOSITION};
 use crate::vdbe::opcodes::op;
-use crate::vdbe::program::{SchemaObject, P4};
+use crate::vdbe::program::{P4, SchemaObject};
 use std::sync::Arc;
 
 /// `OPFLAG_AUXDELETE`
@@ -143,7 +143,7 @@ pub fn open_table_and_indices(
     let mut i_base = if i_base < 0 { p.n_tab } else { i_base };
     let mut i_data_cur = i_base;
     i_base += 1;
-    if tab.has_rowid() && to_open.map_or(true, |a| a[0]) {
+    if tab.has_rowid() && to_open.is_none_or(|a| a[0]) {
         p.open_table(i_data_cur, i_db, tab, opcode);
     } else {
         p.table_lock(i_db, tab.tnum, opcode == op::OPEN_WRITE, &tab.name);
@@ -157,7 +157,7 @@ pub fn open_table_and_indices(
             i_data_cur = cur;
             p5 = 0;
         }
-        if to_open.map_or(true, |a| a[i + 1]) {
+        if to_open.is_none_or(|a| a[i + 1]) {
             p.vdbe().add_op3(opcode, cur, ix.tnum as i32, i_db as i32);
             p.set_p4_key_info(ix);
             p.vdbe().change_p5(p5);

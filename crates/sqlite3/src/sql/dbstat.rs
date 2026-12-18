@@ -10,15 +10,15 @@ use std::sync::Arc;
 use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::os::FileControl;
-use crate::printf::{mprintf_internal, Arg};
+use crate::printf::{Arg, mprintf_internal};
 use crate::util::varint::{get_varint, get_varint32};
+use crate::vdbe::Mem;
 use crate::vdbe::api::Statement;
 use crate::vdbe::exec::Step;
 use crate::vdbe::func::FuncContext;
-use crate::vdbe::Mem;
 use crate::vtab::{
-    config, constraint_op, scan_flag, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError,
-    VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, config, constraint_op,
+    scan_flag,
 };
 
 /// `DBSTAT_PAGE_PADDING_BYTES`: zeros after each page copy, so a corrupt
@@ -526,7 +526,7 @@ impl Module for DbstatModule {
                         return Err(VtabError::error(format!(
                             "no such database: {}",
                             String::from_utf8_lossy(a)
-                        )))
+                        )));
                     }
                 }
             }

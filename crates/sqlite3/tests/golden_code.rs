@@ -19,12 +19,12 @@
 
 use std::collections::HashMap;
 
-use sqlite3::connection::{flags, Connection, Db};
-use sqlite3::sql::prepare::{init_from_rows, SchemaRows};
-use sqlite3::sql::{run_parser, Parse};
+use sqlite3::connection::{Connection, Db, flags};
+use sqlite3::sql::prepare::{SchemaRows, init_from_rows};
+use sqlite3::sql::{Parse, run_parser};
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::opcodes::opcode_name;
-use sqlite3::vdbe::program::{display_p4, Vdbe};
+use sqlite3::vdbe::program::{Vdbe, display_p4};
 
 fn fnv(z: &[u8]) -> u64 {
     z.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &b| {
@@ -67,7 +67,7 @@ fn hex(z: Option<&[u8]>) -> String {
 
 /// The listing of a program, as code_golden.c prints it.
 fn listing(v: &Vdbe) -> String {
-    use sqlite3::vdbe::program::{Op, SubProgram, P4};
+    use sqlite3::vdbe::program::{Op, P4, SubProgram};
     use std::sync::Arc;
     fn line(s: &mut String, o: &Op) {
         // (A P4_VTAB shows the object's address: printed as "vtab".)
@@ -315,9 +315,9 @@ fn programs_match_c() {
             db.flags &= !flags::DEFER_FKS;
         }
         // The schema cookies and generations C's program saw.
-        for (d, (cookie, gen)) in db.dbs.iter_mut().zip(&cookies) {
+        for (d, (cookie, generation)) in db.dbs.iter_mut().zip(&cookies) {
             d.schema_cookie = *cookie;
-            d.generation = *gen;
+            d.generation = *generation;
         }
         for (d, s) in db.dbs.iter_mut().zip(&sharable) {
             d.sharable = *s;

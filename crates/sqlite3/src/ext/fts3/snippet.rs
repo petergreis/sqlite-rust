@@ -1,16 +1,16 @@
 //! `fts3_snippet.c`: the `snippet()`, `offsets()` and `matchinfo()`
 //! functions.
 
-use super::doclist::{get_varint, get_varint32, get_varint_bounded, rd};
-use super::eval::{expr_phrases, CursorState};
+use super::doclist::{get_varint, get_varint_bounded, get_varint32, rd};
+use super::eval::{CursorState, expr_phrases};
 use super::main::code_err;
 use super::table::*;
 use super::tokenizer::open_tokenizer;
 use crate::error::ErrorCode;
 use crate::utf::Encoding;
+use crate::vdbe::Mem;
 use crate::vdbe::func::ConnFnResult;
 use crate::vdbe::mem::datatype;
-use crate::vdbe::Mem;
 
 // matchinfo() format characters (`FTS3_MATCHINFO_*`).
 const MI_NPHRASE: u8 = b'p';
@@ -796,7 +796,7 @@ impl W<'_> {
                     if its[i].read.is_none() {
                         n_this = 0;
                     } else {
-                        if adv.map_or(true, |a| its[i].pos < its[a].pos) {
+                        if adv.is_none_or(|a| its[i].pos < its[a].pos) {
                             adv = Some(i);
                         }
                         if n_this == 0 || (i > 0 && its[i].pos == its[i - 1].pos) {

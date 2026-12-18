@@ -2,8 +2,8 @@
 //! `OP_VColumn`, `OP_VNext`, `OP_VUpdate`, ...): what they do, as methods
 //! the interpreter calls.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::connection::Connection;
 use crate::error::ErrorCode;
@@ -12,7 +12,7 @@ use crate::vtab::{VTabCursor, VTable, VtabError, VtabResult};
 
 use super::cursor::{CurKind, VdbeCursor};
 use super::func::FuncContext;
-use super::mem::{flags as mf, Mem};
+use super::mem::{Mem, flags as mf};
 use super::program::{FuncDef, Vdbe};
 
 /// An open virtual-table cursor (`sqlite3_vtab_cursor` and its table).

@@ -1,7 +1,7 @@
 //! Compares the `util.c` ports with output from the C functions.
 
 mod common;
-use common::{hex, records, show, unhex, Mismatches};
+use common::{Mismatches, hex, records, show, unhex};
 use sqlite3::utf::Encoding;
 use sqlite3::util::logest::{log_est, log_est_add, log_est_from_double, log_est_to_int};
 use sqlite3::util::num::{atof, atoi64, dec_or_hex_to_i64, fp_decode, get_int32, get_uint32};

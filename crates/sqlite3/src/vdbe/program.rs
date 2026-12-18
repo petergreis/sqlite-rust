@@ -18,13 +18,13 @@
 
 use std::sync::Arc;
 
-use super::mem::{flags as mf, CollSeq, Mem, MAX_LENGTH};
+use super::mem::{CollSeq, MAX_LENGTH, Mem, flags as mf};
 use super::opcodes::{
-    op, opcode_name, opcode_property, opcode_synopsis, MX_JUMP_OPCODE, OPFLG_JUMP,
+    MX_JUMP_OPCODE, OPFLG_JUMP, op, opcode_name, opcode_property, opcode_synopsis,
 };
-use super::record::{KeyInfo, KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC};
+use super::record::{KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC, KeyInfo};
 use crate::error::ErrorCode;
-use crate::printf::{snprintf, Arg, StrAccum};
+use crate::printf::{Arg, StrAccum, snprintf};
 
 /// `P4_*`: the C codes of the P4 kinds, as [`P4::type_code`] reports them.
 pub mod p4type {

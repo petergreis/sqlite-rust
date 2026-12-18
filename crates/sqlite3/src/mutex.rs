@@ -351,12 +351,12 @@ pub fn leave(m: Option<&SqliteMutex>) {
 
 /// `sqlite3_mutex_held` on a possibly-NULL mutex: true for NULL.
 pub fn held(m: Option<&SqliteMutex>) -> bool {
-    m.map_or(true, SqliteMutex::held)
+    m.is_none_or(SqliteMutex::held)
 }
 
 /// `sqlite3_mutex_notheld` on a possibly-NULL mutex: true for NULL.
 pub fn notheld(m: Option<&SqliteMutex>) -> bool {
-    m.map_or(true, SqliteMutex::notheld)
+    m.is_none_or(SqliteMutex::notheld)
 }
 
 #[cfg(test)]

@@ -6,7 +6,7 @@ use super::ast::*;
 use super::parse::Parse;
 use super::schema::TriggerStep;
 use super::tk;
-use super::walker::{walk_expr, walk_expr_list, walk_select, Walker, Wrc};
+use super::walker::{Walker, Wrc, walk_expr, walk_expr_list, walk_select};
 use crate::util::bstr::bstr;
 use crate::vdbe::func::FuncImpl;
 use crate::vdbe::opcodes::op;

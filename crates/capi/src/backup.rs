@@ -5,7 +5,7 @@ use std::ptr;
 
 use port::backup::Backup;
 
-use crate::{conn, cstr, guard, inner, sqlite3, SQLITE_MISUSE, SQLITE_OK};
+use crate::{SQLITE_MISUSE, SQLITE_OK, conn, cstr, guard, inner, sqlite3};
 
 /// A backup in progress (`sqlite3_backup*`).
 pub struct sqlite3_backup {
@@ -15,7 +15,7 @@ pub struct sqlite3_backup {
 }
 
 /// `sqlite3_backup_init`: null on error, which is left in `dest`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_backup_init(
     dest: *mut sqlite3,
     dest_name: *const c_char,
@@ -57,7 +57,7 @@ pub unsafe extern "C" fn sqlite3_backup_init(
 }
 
 /// `sqlite3_backup_step`: copy up to `n` pages (all if negative).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_backup_step(p: *mut sqlite3_backup, n: c_int) -> c_int {
     if p.is_null() {
         return SQLITE_MISUSE;
@@ -75,7 +75,7 @@ pub unsafe extern "C" fn sqlite3_backup_step(p: *mut sqlite3_backup, n: c_int) -
 }
 
 /// `sqlite3_backup_finish`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_backup_finish(p: *mut sqlite3_backup) -> c_int {
     if p.is_null() {
         return SQLITE_OK;
@@ -99,7 +99,7 @@ pub unsafe extern "C" fn sqlite3_backup_finish(p: *mut sqlite3_backup) -> c_int 
 }
 
 /// `sqlite3_backup_remaining`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_backup_remaining(p: *mut sqlite3_backup) -> c_int {
     if p.is_null() {
         return 0;
@@ -109,7 +109,7 @@ pub unsafe extern "C" fn sqlite3_backup_remaining(p: *mut sqlite3_backup) -> c_i
 }
 
 /// `sqlite3_backup_pagecount`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_backup_pagecount(p: *mut sqlite3_backup) -> c_int {
     if p.is_null() {
         return 0;

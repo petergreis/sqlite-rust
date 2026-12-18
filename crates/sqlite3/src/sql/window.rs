@@ -5,7 +5,7 @@ use crate::util::bstr::bstr;
 use crate::util::strings::str_icmp;
 
 use super::ast::*;
-use super::expr::{expr_alloc, is_constant, PExpr};
+use super::expr::{PExpr, expr_alloc, is_constant};
 use super::parse::Parse;
 use super::tk;
 

@@ -5,7 +5,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use super::ast::{ep, jt, Expr, ExprList, Select, SrcList};
+use super::ast::{Expr, ExprList, Select, SrcList, ep, jt};
 use super::exprinfo::{expr_affinity, expr_compare};
 use super::parse::Parse;
 use super::schema::{Index, LogEst, Table};
@@ -199,11 +199,7 @@ fn or_insert(set: &mut WhereOrSet, prereq: Bitmask, r_run: LogEst, n_out: LogEst
 
 /// `estLog`
 pub fn est_log(n: LogEst) -> LogEst {
-    if n <= 10 {
-        0
-    } else {
-        log_est(n as u64) - 33
-    }
+    if n <= 10 { 0 } else { log_est(n as u64) - 33 }
 }
 
 /// What the planner knows of a FROM clause and its WHERE clause.
@@ -1527,11 +1523,7 @@ fn is_covering_index(ctx: &WhereCtx, idx: &Index, i_tab_cur: i32) -> u32 {
             return 0;
         }
     }
-    if b_expr {
-        ws::EXPRIDX
-    } else {
-        ws::IDX_ONLY
-    }
+    if b_expr { ws::EXPRIDX } else { ws::IDX_ONLY }
 }
 
 /// An `IndexedExpr` of `pParse->pIdxPartExpr`: a column a partial
@@ -1645,7 +1637,7 @@ fn part_idx_expr_record(
             return;
         }
         let c = super::exprcode::expr_compare_coll(p, part);
-        if !c.map_or(true, |c| c.is_binary) || l.i_column < 0 {
+        if !c.is_none_or(|c| c.is_binary) || l.i_column < 0 {
             return;
         }
         let aff = tab.cols[l.i_column as usize].affinity;
@@ -1683,7 +1675,7 @@ fn part_idx_expr_mask(p: &mut Parse, tab: &Table, part: &Expr, mask: &mut Bitmas
             return;
         }
         let c = super::exprcode::expr_compare_coll(p, part);
-        if !c.map_or(true, |c| c.is_binary) {
+        if !c.is_none_or(|c| c.is_binary) {
             return;
         }
         if l.i_column < 0 {
@@ -2643,11 +2635,7 @@ impl Planner<'_, '_, '_> {
                 }
             }
         }
-        if sol.b_star_used {
-            18
-        } else {
-            12
-        }
+        if sol.b_star_used { 18 } else { 12 }
     }
 
     /// `wherePathSolver`
@@ -3213,7 +3201,7 @@ fn expr_is_deterministic(e: &Expr) -> bool {
             Some(w) => {
                 list_exprs(w.partition.as_deref()).all(expr_is_deterministic)
                     && list_exprs(w.order_by.as_deref()).all(expr_is_deterministic)
-                    && w.filter.as_deref().map_or(true, expr_is_deterministic)
+                    && w.filter.as_deref().is_none_or(expr_is_deterministic)
             }
             None => true,
         }

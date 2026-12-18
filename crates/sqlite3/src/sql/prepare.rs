@@ -6,7 +6,7 @@
 //! ([`SchemaRows`], for tests).
 
 use crate::connection::{
-    flags, limit, Connection, DBFLAG_ENCODING_FIXED, DBFLAG_SCHEMA_CHANGE, DBFLAG_SCHEMA_KNOWN_OK,
+    Connection, DBFLAG_ENCODING_FIXED, DBFLAG_SCHEMA_CHANGE, DBFLAG_SCHEMA_KNOWN_OK, flags, limit,
 };
 use crate::error::ErrorCode;
 use crate::utf::Encoding;

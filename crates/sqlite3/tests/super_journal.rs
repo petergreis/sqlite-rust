@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use sqlite3::connection::Connection;
 use sqlite3::error::Result;
-use sqlite3::os::{vfs_find, vfs_register, AccessCheck, FileName, OpenFlags, Vfs, VfsFile};
+use sqlite3::os::{AccessCheck, FileName, OpenFlags, Vfs, VfsFile, vfs_find, vfs_register};
 
 /// The default VFS, noting every name opened or checked.
 struct Recorder {

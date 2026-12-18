@@ -7,7 +7,7 @@ use crate::util::num::atoi;
 use crate::util::strings::str_icmp;
 
 use super::build::{default_row_est, find_table_db};
-use super::schema::{tf, Index, LogEst, Table};
+use super::schema::{Index, LogEst, Table, tf};
 
 /// The words after the numbers of a stat1 row (`decodeIntArray`'s tail).
 #[derive(Debug, Default)]

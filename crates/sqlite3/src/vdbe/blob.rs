@@ -19,10 +19,10 @@ use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::pcache::Pgno;
 
-use super::api::{vdbe_reset, MAX_SCHEMA_RETRY};
-use super::cursor::{btree, BtSrc};
+use super::api::{MAX_SCHEMA_RETRY, vdbe_reset};
+use super::cursor::{BtSrc, btree};
 use super::opcodes::op;
-use super::program::{OpTemplate, Vdbe, P4};
+use super::program::{OpTemplate, P4, Vdbe};
 use super::record::serial_type_len;
 use super::{ReadyParams, Statement};
 
@@ -315,11 +315,7 @@ impl Blob {
     /// `sqlite3_blob_bytes`: the size of the value (0 once the handle is
     /// invalid).
     pub fn bytes(&self) -> i32 {
-        if self.stmt.is_some() {
-            self.n_byte
-        } else {
-            0
-        }
+        if self.stmt.is_some() { self.n_byte } else { 0 }
     }
 
     /// `sqlite3_blob_reopen`: move the handle to row `row` of the same

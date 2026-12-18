@@ -5,7 +5,7 @@
 //! stream that `sqlite3RunParser` would build stops with the same
 //! "unrecognized token" error.
 
-use sqlite3::parse::{tokens, ParserTokens, Tk, TokenizeOptions};
+use sqlite3::parse::{ParserTokens, Tk, TokenizeOptions, tokens};
 
 /// The first tokenizer error for `sql`, as SQLite would report it.
 fn tokenize_error(sql: &str) -> Option<String> {

@@ -5,8 +5,8 @@
 use std::sync::{Arc, Mutex};
 
 use super::{
-    at, fgv32, gv, gv32, query, segment_rowid, tail, tombstone_rowid, DlidxIter, Fts5Data, Ix, Seg,
-    Structure, DATA_ZERO_PADDING,
+    DATA_ZERO_PADDING, DlidxIter, Fts5Data, Ix, Seg, Structure, at, fgv32, gv, gv32, query,
+    segment_rowid, tail, tombstone_rowid,
 };
 use crate::error::ErrorCode;
 use crate::ext::fts5::config::{CURRENT_VERSION, DETAIL_COLUMNS, DETAIL_FULL, DETAIL_NONE};
@@ -1106,11 +1106,7 @@ pub(crate) struct Fts5Iter {
 
 /// `TOMBSTONE_KEYSIZE`
 fn tombstone_keysize(pg: &Fts5Data) -> usize {
-    if pg.p[0] == 4 {
-        4
-    } else {
-        8
-    }
+    if pg.p[0] == 4 { 4 } else { 8 }
 }
 
 /// `TOMBSTONE_NSLOT`
@@ -1222,11 +1218,7 @@ impl Fts5Iter {
                     1
                 };
             }
-            if res < 0 {
-                i1
-            } else {
-                i2
-            }
+            if res < 0 { i1 } else { i2 }
         };
         self.first[i_out].b_term_eq = res_eq;
         self.first[i_out].i_first = i_res as u16;

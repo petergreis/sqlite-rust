@@ -10,7 +10,7 @@ use sqlite3::error::ErrorCode;
 use sqlite3::sql::callback::DETERMINISTIC;
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::func::{ConnFnResult, FuncContext, FuncImpl};
-use sqlite3::vdbe::mem::{datatype, Mem};
+use sqlite3::vdbe::mem::{Mem, datatype};
 
 thread_local! {
     /// `nondeterministicFunction`'s `static int cnt`.

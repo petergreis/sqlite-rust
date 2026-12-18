@@ -212,11 +212,7 @@ fn strtoll(z: &[u8]) -> i64 {
             .saturating_add(i64::from(d));
         i += 1;
     }
-    if neg {
-        -v
-    } else {
-        v
-    }
+    if neg { -v } else { v }
 }
 
 /// `KVVfsFile`: a database or its journal.

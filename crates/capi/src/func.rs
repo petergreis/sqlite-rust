@@ -11,8 +11,8 @@ use port::vdbe::func::{AggregateFunction, FuncContext, FuncImpl};
 use port::vdbe::mem::Mem;
 
 use crate::{
-    bytes, conn, cstr, destroy, guard, sqlite3, sqlite3_destructor, sqlite3_int64, sqlite3_uint64,
-    SQLITE_MISUSE,
+    SQLITE_MISUSE, bytes, conn, cstr, destroy, guard, sqlite3, sqlite3_destructor, sqlite3_int64,
+    sqlite3_uint64,
 };
 
 /// A function's call context (`sqlite3_context*`): valid during the call.
@@ -201,7 +201,7 @@ unsafe fn create(
 }
 
 /// `sqlite3_create_function`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_create_function(
     db: *mut sqlite3,
     name: *const c_char,
@@ -221,7 +221,7 @@ pub unsafe extern "C" fn sqlite3_create_function(
 }
 
 /// `sqlite3_create_function_v2`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_create_function_v2(
     db: *mut sqlite3,
     name: *const c_char,
@@ -243,7 +243,7 @@ pub unsafe extern "C" fn sqlite3_create_function_v2(
 }
 
 /// `sqlite3_create_window_function`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_create_window_function(
     db: *mut sqlite3,
     name: *const c_char,
@@ -266,7 +266,7 @@ pub unsafe extern "C" fn sqlite3_create_window_function(
 }
 
 /// `sqlite3_create_collation_v2`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_create_collation_v2(
     db: *mut sqlite3,
     name: *const c_char,
@@ -316,7 +316,7 @@ pub unsafe extern "C" fn sqlite3_create_collation_v2(
 }
 
 /// `sqlite3_create_collation`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_create_collation(
     db: *mut sqlite3,
     name: *const c_char,
@@ -347,7 +347,7 @@ unsafe fn fctx<'a>(c: *mut sqlite3_context) -> Option<&'a mut FuncContext<'stati
 }
 
 /// `sqlite3_user_data`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_user_data(c: *mut sqlite3_context) -> *mut c_void {
     if c.is_null() {
         return ptr::null_mut();
@@ -358,7 +358,7 @@ pub unsafe extern "C" fn sqlite3_user_data(c: *mut sqlite3_context) -> *mut c_vo
 
 /// `sqlite3_context_db_handle`: the connection may be read only through
 /// the context while the function runs.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_context_db_handle(c: *mut sqlite3_context) -> *mut sqlite3 {
     if c.is_null() {
         return ptr::null_mut();
@@ -373,7 +373,7 @@ struct AggBytes(Vec<u64>);
 
 /// `sqlite3_aggregate_context`: `n` zeroed bytes kept across the calls of
 /// one aggregate (null for `n <= 0` before the first `n > 0` call).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_aggregate_context(
     c: *mut sqlite3_context,
     n: c_int,
@@ -395,7 +395,7 @@ pub unsafe extern "C" fn sqlite3_aggregate_context(
 }
 
 /// `sqlite3_result_null`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_null(c: *mut sqlite3_context) {
     // SAFETY: the context of a call in progress.
     if let Some(ctx) = unsafe { fctx(c) } {
@@ -404,7 +404,7 @@ pub unsafe extern "C" fn sqlite3_result_null(c: *mut sqlite3_context) {
 }
 
 /// `sqlite3_result_int`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_int(c: *mut sqlite3_context, v: c_int) {
     // SAFETY: the context of a call in progress.
     if let Some(ctx) = unsafe { fctx(c) } {
@@ -413,7 +413,7 @@ pub unsafe extern "C" fn sqlite3_result_int(c: *mut sqlite3_context, v: c_int) {
 }
 
 /// `sqlite3_result_int64`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_int64(c: *mut sqlite3_context, v: sqlite3_int64) {
     // SAFETY: the context of a call in progress.
     if let Some(ctx) = unsafe { fctx(c) } {
@@ -422,7 +422,7 @@ pub unsafe extern "C" fn sqlite3_result_int64(c: *mut sqlite3_context, v: sqlite
 }
 
 /// `sqlite3_result_double`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_double(c: *mut sqlite3_context, v: c_double) {
     // SAFETY: the context of a call in progress.
     if let Some(ctx) = unsafe { fctx(c) } {
@@ -431,7 +431,7 @@ pub unsafe extern "C" fn sqlite3_result_double(c: *mut sqlite3_context, v: c_dou
 }
 
 /// `sqlite3_result_text`: `n` negative reads up to the NUL.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_text(
     c: *mut sqlite3_context,
     z: *const c_char,
@@ -452,7 +452,7 @@ pub unsafe extern "C" fn sqlite3_result_text(
 }
 
 /// `sqlite3_result_blob`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_blob(
     c: *mut sqlite3_context,
     z: *const c_void,
@@ -473,7 +473,7 @@ pub unsafe extern "C" fn sqlite3_result_blob(
 }
 
 /// `sqlite3_result_zeroblob`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_zeroblob(c: *mut sqlite3_context, n: c_int) {
     // SAFETY: the context of a call in progress.
     if let Some(ctx) = unsafe { fctx(c) } {
@@ -482,7 +482,7 @@ pub unsafe extern "C" fn sqlite3_result_zeroblob(c: *mut sqlite3_context, n: c_i
 }
 
 /// `sqlite3_result_zeroblob64`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_zeroblob64(
     c: *mut sqlite3_context,
     n: sqlite3_uint64,
@@ -495,7 +495,7 @@ pub unsafe extern "C" fn sqlite3_result_zeroblob64(
 }
 
 /// `sqlite3_result_value`: a copy of `v`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_value(c: *mut sqlite3_context, v: *mut sqlite3_value) {
     // SAFETY: the context of a call in progress.
     let Some(ctx) = (unsafe { fctx(c) }) else {
@@ -509,7 +509,7 @@ pub unsafe extern "C" fn sqlite3_result_value(c: *mut sqlite3_context, v: *mut s
 }
 
 /// `sqlite3_result_error`: `n` negative reads up to the NUL.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_error(c: *mut sqlite3_context, z: *const c_char, n: c_int) {
     // SAFETY: `n` bytes or a NUL-terminated string, as the C API requires.
     let msg = unsafe { bytes(z.cast(), i64::from(n)) }.unwrap_or(b"");
@@ -520,7 +520,7 @@ pub unsafe extern "C" fn sqlite3_result_error(c: *mut sqlite3_context, z: *const
 }
 
 /// `sqlite3_result_error_code`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_error_code(c: *mut sqlite3_context, code: c_int) {
     // SAFETY: the context of a call in progress.
     if let Some(ctx) = unsafe { fctx(c) } {
@@ -529,7 +529,7 @@ pub unsafe extern "C" fn sqlite3_result_error_code(c: *mut sqlite3_context, code
 }
 
 /// `sqlite3_result_error_toobig`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_error_toobig(c: *mut sqlite3_context) {
     // SAFETY: the context of a call in progress.
     if let Some(ctx) = unsafe { fctx(c) } {
@@ -538,7 +538,7 @@ pub unsafe extern "C" fn sqlite3_result_error_toobig(c: *mut sqlite3_context) {
 }
 
 /// `sqlite3_result_error_nomem`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_result_error_nomem(c: *mut sqlite3_context) {
     // SAFETY: the context of a call in progress.
     if let Some(ctx) = unsafe { fctx(c) } {
@@ -564,42 +564,42 @@ unsafe fn mem<'a>(v: *mut sqlite3_value) -> Option<&'a mut Mem> {
 }
 
 /// `sqlite3_value_type`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_value_type(v: *mut sqlite3_value) -> c_int {
     // SAFETY: an argument of a call in progress.
     unsafe { mem(v) }.map_or(5, |m| m.value_type())
 }
 
 /// `sqlite3_value_int`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_value_int(v: *mut sqlite3_value) -> c_int {
     // SAFETY: an argument of a call in progress.
     unsafe { mem(v) }.map_or(0, |m| m.int_value() as c_int)
 }
 
 /// `sqlite3_value_int64`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_value_int64(v: *mut sqlite3_value) -> sqlite3_int64 {
     // SAFETY: an argument of a call in progress.
     unsafe { mem(v) }.map_or(0, |m| m.int_value())
 }
 
 /// `sqlite3_value_double`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_value_double(v: *mut sqlite3_value) -> c_double {
     // SAFETY: an argument of a call in progress.
     unsafe { mem(v) }.map_or(0.0, |m| m.real_value())
 }
 
 /// `sqlite3_value_bytes`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_value_bytes(v: *mut sqlite3_value) -> c_int {
     // SAFETY: an argument of a call in progress.
     unsafe { mem(v) }.map_or(0, |m| m.value_bytes(Encoding::Utf8))
 }
 
 /// `sqlite3_value_text`: valid until the function returns.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_value_text(v: *mut sqlite3_value) -> *const u8 {
     // SAFETY: an argument of a call in progress.
     let Some(m) = (unsafe { mem(v) }) else {
@@ -614,7 +614,7 @@ pub unsafe extern "C" fn sqlite3_value_text(v: *mut sqlite3_value) -> *const u8 
 }
 
 /// `sqlite3_value_blob`: valid until the function returns.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_value_blob(v: *mut sqlite3_value) -> *const c_void {
     // SAFETY: an argument of a call in progress.
     let Some(m) = (unsafe { mem(v) }) else {

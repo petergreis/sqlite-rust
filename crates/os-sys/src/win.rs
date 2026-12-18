@@ -14,28 +14,28 @@
 use std::ptr::NonNull;
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, LocalFree, BOOL, FILETIME, HANDLE, INVALID_HANDLE_VALUE,
+    BOOL, CloseHandle, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, LocalFree,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, DeleteFileW, FlushFileBuffers, GetDriveTypeW, GetFileAttributesExW,
-    GetFileExInfoStandard, GetFileSizeEx, GetFullPathNameW, GetTempPathW, LockFileEx, ReadFile,
-    SetEndOfFile, SetFilePointerEx, UnlockFileEx, WriteFile, FILE_BEGIN, LOCKFILE_EXCLUSIVE_LOCK,
-    LOCKFILE_FAIL_IMMEDIATELY, WIN32_FILE_ATTRIBUTE_DATA,
+    CreateFileW, DeleteFileW, FILE_BEGIN, FlushFileBuffers, GetDriveTypeW, GetFileAttributesExW,
+    GetFileExInfoStandard, GetFileSizeEx, GetFullPathNameW, GetTempPathW, LOCKFILE_EXCLUSIVE_LOCK,
+    LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, ReadFile, SetEndOfFile, SetFilePointerEx, UnlockFileEx,
+    WIN32_FILE_ATTRIBUTE_DATA, WriteFile,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{
-    FormatMessageW, FORMAT_MESSAGE_ALLOCATE_BUFFER, FORMAT_MESSAGE_FROM_SYSTEM,
-    FORMAT_MESSAGE_IGNORE_INSERTS,
+    FORMAT_MESSAGE_ALLOCATE_BUFFER, FORMAT_MESSAGE_FROM_SYSTEM, FORMAT_MESSAGE_IGNORE_INSERTS,
+    FormatMessageW,
 };
+use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_READ, FILE_MAP_WRITE,
-    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY, PAGE_READWRITE,
+    CreateFileMappingW, FILE_MAP_READ, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+    PAGE_READONLY, PAGE_READWRITE, UnmapViewOfFile,
 };
 use windows_sys::Win32::System::Performance::QueryPerformanceCounter;
 use windows_sys::Win32::System::SystemInformation::{
     GetSystemInfo, GetSystemTimeAsFileTime, GetTickCount64, SYSTEM_INFO,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, Sleep};
-use windows_sys::Win32::System::IO::OVERLAPPED;
 
 use crate::shared_mem::SharedMemory;
 use crate::time::LocalTime;
@@ -57,11 +57,7 @@ pub fn get_last_error() -> Error {
 }
 
 fn check(ok: BOOL) -> Result<(), Error> {
-    if ok != 0 {
-        Ok(())
-    } else {
-        Err(last_error())
-    }
+    if ok != 0 { Ok(()) } else { Err(last_error()) }
 }
 
 /// `path` plus a terminating NUL.
@@ -146,7 +142,7 @@ pub fn write_at(h: RawHandle, buf: &[u8], offset: u64) -> Result<usize, Error> {
 /// `SetFilePointerEx(h, size, NULL, FILE_BEGIN)` then `SetEndOfFile(h)`.
 pub fn set_end_of_file(h: RawHandle, size: u64) -> Result<(), Error> {
     let size = i64::try_from(size).map_err(|_| 87u32)?; // ERROR_INVALID_PARAMETER
-                                                        // SAFETY: the new-position pointer may be null.
+    // SAFETY: the new-position pointer may be null.
     check(unsafe { SetFilePointerEx(h as HANDLE, size, std::ptr::null_mut(), FILE_BEGIN) })?;
     // SAFETY: no pointers are involved.
     check(unsafe { SetEndOfFile(h as HANDLE) })
@@ -478,7 +474,7 @@ struct Tm {
     tm_isdst: i32,
 }
 
-extern "C" {
+unsafe extern "C" {
     /// `_localtime64_s` from the C runtime (what `localtime()` calls in
     /// `os_win.c` builds).
     fn _localtime64_s(tm: *mut Tm, t: *const i64) -> i32;

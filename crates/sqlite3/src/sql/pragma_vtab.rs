@@ -4,18 +4,18 @@
 
 use std::sync::Arc;
 
-use crate::connection::{limit, Connection};
+use crate::connection::{Connection, limit};
 use crate::error::ErrorCode;
-use crate::printf::{mprintf_internal, Arg};
+use crate::printf::{Arg, mprintf_internal};
+use crate::vdbe::Mem;
 use crate::vdbe::api::Statement;
 use crate::vdbe::exec::Step;
 use crate::vdbe::func::FuncContext;
-use crate::vdbe::Mem;
 use crate::vtab::{
-    constraint_op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op,
 };
 
-use super::pragma_tab::{flg as pragflg, PragmaName, PRAG_CNAME};
+use super::pragma_tab::{PRAG_CNAME, PragmaName, flg as pragflg};
 
 /// `pragmaVtabModule` with its `pAux`, the pragma.
 #[derive(Debug)]

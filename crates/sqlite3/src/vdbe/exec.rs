@@ -13,22 +13,22 @@
 //! this), so the results are the same.
 
 use super::cursor::{
-    btree, column, cursor_restore, finish_moveto, BtSrc, ColumnArgs, ColumnErr, CurKind, EphBtree,
-    VdbeCursor, CACHE_STALE,
+    BtSrc, CACHE_STALE, ColumnArgs, ColumnErr, CurKind, EphBtree, VdbeCursor, btree, column,
+    cursor_restore, finish_moveto,
 };
-use super::frame::{take_frame_registers, Frame};
-use super::func::{delete_aux_data, FuncContext, FuncImpl};
+use super::frame::{Frame, take_frame_registers};
+use super::func::{FuncContext, FuncImpl, delete_aux_data};
 use super::halt::{SAVEPOINT_BEGIN, SAVEPOINT_RELEASE, SAVEPOINT_ROLLBACK};
-use super::mem::{aff, flags as mf, mem_compare, Mem, MemObject};
+use super::mem::{Mem, MemObject, aff, flags as mf, mem_compare};
 use super::mem::{int_float_compare, real_to_i64};
 use super::opcodes::op;
-use super::program::{State, Vdbe, P4};
-use super::record::{idx_rowid, SharedKeyInfo, UnpackedRecord};
-use super::record::{make_record_into, KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC};
+use super::program::{P4, State, Vdbe};
+use super::record::{KEYINFO_ORDER_BIGNULL, KEYINFO_ORDER_DESC, make_record_into};
+use super::record::{SharedKeyInfo, UnpackedRecord, idx_rowid};
 use super::sort::{Sorter, SorterConfig};
-use crate::btree::{self as btree_c, meta, Btree, BtreePayload};
-use crate::connection::{flags as cflags, Savepoint, DBFLAG_SCHEMA_CHANGE};
-use crate::connection::{limit, Connection};
+use crate::btree::{self as btree_c, Btree, BtreePayload, meta};
+use crate::connection::{Connection, limit};
+use crate::connection::{DBFLAG_SCHEMA_CHANGE, Savepoint, flags as cflags};
 use crate::error::ErrorCode;
 use crate::os::OpenFlags;
 use crate::utf::Encoding;
@@ -1238,11 +1238,13 @@ impl Vdbe {
                                 self.n_stmt_def_imm_cons = db.n_deferred_imm_cons;
                             }
                         }
-                        let gen = match self.ops[pc].p4 {
+                        let generation = match self.ops[pc].p4 {
                             P4::Int32(g) => g,
                             _ => 0,
                         };
-                        if p5 != 0 && (i_meta != i64::from(p3) || db.dbs[i_db].generation != gen) {
+                        if p5 != 0
+                            && (i_meta != i64::from(p3) || db.dbs[i_db].generation != generation)
+                        {
                             self.set_error("database schema has changed");
                             // The schema changed under this connection: read it
                             // again before the next statement is prepared.
@@ -2349,11 +2351,7 @@ impl Vdbe {
                         let mask: u16 = if (p3 as u32) < c.n_hdr_parsed {
                             let t = c.a_type[p3 as usize];
                             if t >= 12 {
-                                if t & 1 != 0 {
-                                    0x04
-                                } else {
-                                    0x08
-                                }
+                                if t & 1 != 0 { 0x04 } else { 0x08 }
                             } else {
                                 const M: [u16; 12] = [
                                     0x10, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x02, 0x01, 0x01,

@@ -19,8 +19,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::utf::Encoding;
-use crate::vdbe::func::{FuncContext, FuncImpl};
 use crate::vdbe::Mem;
+use crate::vdbe::func::{FuncContext, FuncImpl};
 
 pub mod doclist;
 pub(crate) mod eval;

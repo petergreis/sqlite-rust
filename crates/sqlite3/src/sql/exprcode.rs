@@ -4,23 +4,23 @@
 
 use std::sync::Arc;
 
-use crate::util::num::{atof, dec_or_hex_to_i64, AtoiStatus, SMALLEST_INT64};
+use crate::util::num::{AtoiStatus, SMALLEST_INT64, atof, dec_or_hex_to_i64};
 use crate::util::strings::strnicmp;
-use crate::vdbe::mem::{aff, CollSeq};
+use crate::vdbe::mem::{CollSeq, aff};
 use crate::vdbe::opcodes::op;
-use crate::vdbe::program::{SubrtnSig, P4};
+use crate::vdbe::program::{P4, SubrtnSig};
 
 use super::ast::*;
 use super::codegen::{
-    coll_seq, ecel, expr_coll, find_func_def, funcflag, inline, inline_id, key_info_alloc,
-    JUMPIFNULL, NULLEQ,
+    JUMPIFNULL, NULLEQ, coll_seq, ecel, expr_coll, find_func_def, funcflag, inline, inline_id,
+    key_info_alloc,
 };
 use super::expr::{expr_dup, func, skip_collate_and_likely, truth_value};
-use super::exprinfo::{expr_affinity, expr_can_be_null, expr_compare, AFF_FLEXNUM};
+use super::exprinfo::{AFF_FLEXNUM, expr_affinity, expr_can_be_null, expr_compare};
 use super::parse::Parse;
 use super::resolve::skip_collate_and_likely_mut;
 use super::schema::affinity_type;
-use super::selectcode::{select_code, srt, SelectDest};
+use super::selectcode::{SelectDest, select_code, srt};
 use super::tk;
 
 /// `ExprAlwaysTrue`
@@ -1474,11 +1474,7 @@ pub fn if_true(p: &mut Parse, e: &mut Expr, dest: i32, jump_if_null: i32) {
 fn split_operands(e: &mut Expr, rhs_first: bool) -> (&mut Expr, &mut Expr) {
     let l = e.left.as_deref_mut().expect("an operand");
     let r = e.right.as_deref_mut().expect("an operand");
-    if rhs_first {
-        (r, l)
-    } else {
-        (l, r)
-    }
+    if rhs_first { (r, l) } else { (l, r) }
 }
 
 /// The comparison case of `sqlite3ExprIfTrue` and `IfFalse`: the
@@ -1877,7 +1873,7 @@ fn is_candidate_for_in_opt(e: &Expr) -> Option<&Select> {
     let l = s.e_list.as_deref()?;
     if l.a
         .iter()
-        .any(|it| it.expr.as_deref().map_or(true, |x| x.op != tk::COLUMN))
+        .any(|it| it.expr.as_deref().is_none_or(|x| x.op != tk::COLUMN))
     {
         return None;
     }
@@ -2218,7 +2214,7 @@ pub(crate) fn code_rhs_of_in(p: &mut Parse, e: &mut Expr, i_tab: i32, allow_bloo
                     )
                 };
                 let c = binary_compare_coll(p, &lhs, Some(&rhs));
-                if !c.as_ref().map_or(true, |c| c.is_binary) {
+                if !c.as_ref().is_none_or(|c| c.is_binary) {
                     allow_bloom = false;
                 }
                 key_info.as_mut().expect("a key").coll[i] = c;
@@ -2498,7 +2494,7 @@ pub fn value_from_expr(
     affinity: u8,
 ) -> Option<crate::vdbe::mem::Mem> {
     use crate::utf::Encoding;
-    use crate::vdbe::mem::{flags as mf, Mem};
+    use crate::vdbe::mem::{Mem, flags as mf};
     let mut e = e;
     let mut o;
     loop {

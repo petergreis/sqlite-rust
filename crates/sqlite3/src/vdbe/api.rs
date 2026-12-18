@@ -16,14 +16,14 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use crate::connection::{flags as dbflags, limit, Connection};
+use crate::connection::{Connection, flags as dbflags, limit};
 use crate::error::ErrorCode;
 use crate::utf::Encoding;
 
-use super::exec::Step;
-use super::mem::{flags as mf, MemObject, PointerValue};
-use super::program::{ListRow, Lister, State, Vdbe};
 use super::Mem;
+use super::exec::Step;
+use super::mem::{MemObject, PointerValue, flags as mf};
+use super::program::{ListRow, Lister, State, Vdbe};
 
 /// `SQLITE_PREPARE_*` flags.
 pub mod prep {
@@ -147,11 +147,7 @@ impl Vdbe {
 /// The `expmask` bit of 0-based parameter `i`: parameters past 31 share
 /// the top bit.
 fn var_bit(i: i32) -> u32 {
-    if i >= 31 {
-        0x8000_0000
-    } else {
-        1u32 << i
-    }
+    if i >= 31 { 0x8000_0000 } else { 1u32 << i }
 }
 
 /// `checkProfileCallback`: report a finished run's time to the profile

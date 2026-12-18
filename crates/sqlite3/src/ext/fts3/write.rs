@@ -3,16 +3,16 @@
 //! special INSERT commands and `xUpdate`.
 
 use super::doclist::{
-    first_filter, get_varint, get_varint32, get_varint_u, put_varint, rd, varint_len, VARINT_MAX,
+    VARINT_MAX, first_filter, get_varint, get_varint_u, get_varint32, put_varint, rd, varint_len,
 };
 use super::table::*;
 use super::tokenizer::open_tokenizer;
 use crate::error::ErrorCode;
 use crate::printf::Arg;
 use crate::utf::Encoding;
+use crate::vdbe::Mem;
 use crate::vdbe::api::Statement;
 use crate::vdbe::mem::datatype;
-use crate::vdbe::Mem;
 
 /// `FTS_MAX_APPENDABLE_HEIGHT`
 const MAX_APPENDABLE_HEIGHT: usize = 16;

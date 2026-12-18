@@ -2,26 +2,26 @@
 //!
 //! Not yet: virtual tables (Phase 8).
 
-use super::ast::{ep, oe, sf, Expr, ExprList, SrcList};
+use super::ast::{Expr, ExprList, SrcList, ep, oe, sf};
 use super::delete::{
     begin_write_operation, code_change_count, generate_row_index_delete, is_read_only, multi_write,
     open_table_and_indices, src_list_lookup,
 };
 use super::exprcode::{code_get_column_of_table, expr_code};
 use super::insert::{
-    autoincrement_end, complete_insertion, compute_generated_columns,
-    expr_references_updated_column, generate_constraint_checks, ConstraintChecks,
+    ConstraintChecks, autoincrement_end, complete_insertion, compute_generated_columns,
+    expr_references_updated_column, generate_constraint_checks,
 };
 use super::parse::Parse;
 use super::resolve::ncf;
 use super::resolve::{NameCtx, Resolver};
-use super::schema::{colflag, Index, Table, XN_EXPR};
+use super::schema::{Index, Table, XN_EXPR, colflag};
 use super::schema::{TRIGGER_AFTER, TRIGGER_BEFORE};
-use super::selectcode::{select_code, srt, SelectDest};
+use super::selectcode::{SelectDest, select_code, srt};
 use super::tk;
-use super::trigger_code::{code_row_trigger, trigger_colmask, triggers_exist, TRIGGER_BOTH};
+use super::trigger_code::{TRIGGER_BOTH, code_row_trigger, trigger_colmask, triggers_exist};
 use super::upsert::UpsertUpd;
-use super::where_::{self, wf2, ONEPASS_MULTI, ONEPASS_OFF, ONEPASS_SINGLE};
+use super::where_::{self, ONEPASS_MULTI, ONEPASS_OFF, ONEPASS_SINGLE, wf2};
 use crate::connection::flags as cflags;
 use crate::util::bstr::bstr;
 use crate::vdbe::exec::{OPFLAG_ISUPDATE, OPFLAG_SAVEPOSITION};
@@ -516,7 +516,7 @@ fn update_body(
                 && has_fk == 0
                 && !chng_key
                 && !b_replace
-                && where_.as_deref().map_or(true, |w| !w.has(ep::SUBQUERY))
+                && where_.as_deref().is_none_or(|w| !w.has(ep::SUBQUERY))
             {
                 flags |= wf2::ONEPASS_MULTIROW;
             }

@@ -1,8 +1,8 @@
 //! Compares the `utf.c` port with output from the C code.
 
 mod common;
-use common::{hex, records, unhex, Mismatches};
-use sqlite3::utf::{translate, utf16_byte_len, utf8_char_len, utf8_read, Encoding};
+use common::{Mismatches, hex, records, unhex};
+use sqlite3::utf::{Encoding, translate, utf8_char_len, utf8_read, utf16_byte_len};
 
 #[test]
 fn utf_matches_c() {

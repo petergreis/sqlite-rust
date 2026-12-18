@@ -2,7 +2,7 @@
 //! random sequences of inserts and removes.
 
 mod common;
-use common::{records, Mismatches};
+use common::{Mismatches, records};
 use sqlite3::hash::Hash;
 
 #[test]

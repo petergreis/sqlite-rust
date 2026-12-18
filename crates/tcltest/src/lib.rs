@@ -47,11 +47,11 @@ use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
 use sqlite3::os::OpenFlags;
 use sqlite3::utf::Encoding;
+use sqlite3::vdbe::Mem;
 use sqlite3::vdbe::api::Statement;
 use sqlite3::vdbe::exec::Step;
 use sqlite3::vdbe::func::FuncImpl;
 use sqlite3::vdbe::mem::datatype;
-use sqlite3::vdbe::Mem;
 
 /// A message: its fields.
 pub type Frame = Vec<Vec<u8>>;
@@ -1682,7 +1682,7 @@ fn handle(f: Frame, lent: &mut Lent<'_>) -> Result<(), Frame> {
             )
         }
         b"carray" => {
-            use sqlite3::sql::carray::{carray_bind, CarrayData};
+            use sqlite3::sql::carray::{CarrayData, carray_bind};
             let dec = |v: &Vec<u8>| String::from_utf8_lossy(v).parse::<i64>().unwrap_or(0);
             let (h, idx, fl, ty) = (
                 num(&f, 1) as usize,

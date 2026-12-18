@@ -3,8 +3,8 @@
 //! table show of the records of a `%_data` table.
 
 use super::{
-    at, get_u16, get_u32, get_u64, gv, gv32, DlidxLvl, Fts5Data, Structure, AVERAGES_ROWID,
-    DATA_DLI_B, DATA_HEIGHT_B, DATA_ID_B, DATA_PAGE_B, DATA_ZERO_PADDING,
+    AVERAGES_ROWID, DATA_DLI_B, DATA_HEIGHT_B, DATA_ID_B, DATA_PAGE_B, DATA_ZERO_PADDING, DlidxLvl,
+    Fts5Data, Structure, at, get_u16, get_u32, get_u64, gv, gv32,
 };
 use crate::error::ErrorCode;
 

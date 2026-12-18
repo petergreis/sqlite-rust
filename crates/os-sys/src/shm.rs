@@ -39,7 +39,7 @@ impl SharedMapping {
         let file_len = file.metadata()?.len();
         if offset
             .checked_add(len as u64)
-            .map_or(true, |end| end > file_len)
+            .is_none_or(|end| end > file_len)
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,

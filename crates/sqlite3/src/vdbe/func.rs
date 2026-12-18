@@ -12,7 +12,7 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
-use super::mem::{flags as mf, CollSeq, Mem, MemObject};
+use super::mem::{CollSeq, Mem, MemObject, flags as mf};
 use super::program::FuncDef;
 use crate::error::ErrorCode;
 use crate::utf::Encoding;

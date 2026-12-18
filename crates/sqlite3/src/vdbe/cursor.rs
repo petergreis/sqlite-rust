@@ -8,8 +8,8 @@
 
 use std::sync::Arc;
 
-use super::mem::{flags as mf, Mem};
-use super::record::{serial_get_into, serial_type_len, KeyInfo};
+use super::mem::{Mem, flags as mf};
+use super::record::{KeyInfo, serial_get_into, serial_type_len};
 use crate::btree::{Btree, CursorId};
 use crate::connection::Db;
 use crate::error::{ErrorCode, Result};

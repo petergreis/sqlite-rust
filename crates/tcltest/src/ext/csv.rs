@@ -5,13 +5,13 @@
 
 use std::sync::Arc;
 
-use sqlite3::connection::{limit, Connection};
+use sqlite3::connection::{Connection, limit};
 use sqlite3::error::ErrorCode;
 use sqlite3::vdbe::func::FuncContext;
 use sqlite3::vdbe::mem::Mem;
 use sqlite3::vtab::{
-    config, constraint_op as op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError,
-    VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, config,
+    constraint_op as op,
 };
 
 /// C's `EOF`
@@ -277,11 +277,7 @@ fn atoi(z: &[u8]) -> i64 {
         .fold(0i64, |a, &c| {
             a.wrapping_mul(10).wrapping_add(i64::from(c - b'0'))
         });
-    if neg {
-        -n
-    } else {
-        n
-    }
+    if neg { -n } else { n }
 }
 
 /// `%w`: double the double quotes; NULL is "(NULL)".

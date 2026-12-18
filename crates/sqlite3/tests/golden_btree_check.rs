@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use btree_common::TestKeyInfo;
 use sqlite3::btree::{Btree, DbConfig, KeyInfo};
-use sqlite3::os::{vfs_find, FileName, OpenFlags};
+use sqlite3::os::{FileName, OpenFlags, vfs_find};
 
 struct Rng(u64);
 impl Rng {

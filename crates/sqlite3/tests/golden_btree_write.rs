@@ -18,10 +18,10 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use btree_common::{build_record, fnv, fnv_add, gen_bytes, unpack, TestKey, TestKeyInfo};
-use sqlite3::btree::{self, bts, Btree, BtreePayload, CursorId, DbConfig, KeyInfo};
+use btree_common::{TestKey, TestKeyInfo, build_record, fnv, fnv_add, gen_bytes, unpack};
+use sqlite3::btree::{self, Btree, BtreePayload, CursorId, DbConfig, KeyInfo, bts};
 use sqlite3::error::{ErrorCode, Result};
-use sqlite3::os::{vfs_find, FileName, OpenFlags};
+use sqlite3::os::{FileName, OpenFlags, vfs_find};
 use sqlite3::pager::{SAVEPOINT_RELEASE, SAVEPOINT_ROLLBACK};
 
 fn code<T>(r: &Result<T>) -> i32 {

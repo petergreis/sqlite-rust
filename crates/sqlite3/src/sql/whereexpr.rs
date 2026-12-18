@@ -5,7 +5,7 @@
 
 use std::cell::Cell;
 
-use super::ast::{ep, jt, sf, Expr, ExprList, ExprX, Select, SrcList};
+use super::ast::{Expr, ExprList, ExprX, Select, SrcList, ep, jt, sf};
 use super::exprinfo::{expr_affinity, expr_can_be_null, expr_compare, with_tab};
 use super::parse::Parse;
 use super::schema::LogEst;

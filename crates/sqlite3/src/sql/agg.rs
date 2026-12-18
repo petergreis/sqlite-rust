@@ -88,7 +88,7 @@ use super::ast::ep;
 use super::exprinfo::expr_compare;
 use super::parse::Parse;
 use super::tk;
-use super::walker::{walk_expr, Walker, Wrc};
+use super::walker::{Walker, Wrc, walk_expr};
 
 /// The walk of `sqlite3ExprAnalyzeAggregates`.
 struct Analyzer<'r, 'a> {

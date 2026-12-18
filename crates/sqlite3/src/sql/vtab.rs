@@ -7,8 +7,8 @@
 //! [`super::schema::Schema::vtabs`] by name (and, for an eponymous table,
 //! in [`Connection::epo_vtabs`]); [`get_vtable`] finds it.
 
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use crate::connection::Connection;
 use crate::error::ErrorCode;
@@ -20,8 +20,8 @@ use crate::vdbe::program::P4;
 use crate::vtab::{CreateKind, ModuleEntry, VTable, VtabCtx, VtabError, VtabResult};
 
 use super::ast::Token;
-use super::parse::{parse_mode, Parse};
-use super::schema::{colflag, tf, Table, TableKind};
+use super::parse::{Parse, parse_mode};
+use super::schema::{Table, TableKind, colflag, tf};
 
 /// The connected object of virtual table `t` (`sqlite3GetVTable`).
 pub fn get_vtable(db: &Connection, t: &Table) -> Option<Arc<VTable>> {

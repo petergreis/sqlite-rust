@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use sqlite3::connection::{limit, Connection};
+use sqlite3::connection::{Connection, limit};
 use sqlite3::error::ErrorCode;
 use sqlite3::sql::callback::{DETERMINISTIC, INNOCUOUS};
 use sqlite3::utf::Encoding;

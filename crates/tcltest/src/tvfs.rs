@@ -134,11 +134,7 @@ fn result_code(z: &[u8]) -> Option<i32> {
 }
 
 fn rc_result(rc: i32) -> Result<()> {
-    if rc == 0 {
-        Ok(())
-    } else {
-        Err(ErrorCode(rc))
-    }
+    if rc == 0 { Ok(()) } else { Err(ErrorCode(rc)) }
 }
 
 /// A word of a TCL list (as `Tcl_ListObj` prints the plain words the URI
@@ -695,11 +691,7 @@ impl VfsFile for TvfsFile {
 
     fn sector_size(&mut self) -> i32 {
         let s = lock(&self.st).sectorsize;
-        if s >= 0 {
-            s
-        } else {
-            self.real.sector_size()
-        }
+        if s >= 0 { s } else { self.real.sector_size() }
     }
 
     fn device_characteristics(&mut self) -> IoCap {

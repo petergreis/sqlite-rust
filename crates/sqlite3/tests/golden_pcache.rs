@@ -9,8 +9,8 @@
 //! the operations and requires the same results and states.
 
 mod common;
-use common::{data_path, Mismatches};
-use sqlite3::pcache::{flags, PageCache, PageId, Pgno};
+use common::{Mismatches, data_path};
+use sqlite3::pcache::{PageCache, PageId, Pgno, flags};
 
 type Cache = PageCache<[u8; 8]>;
 

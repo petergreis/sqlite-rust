@@ -12,7 +12,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use crate::btree::backup::{backup_apply_updates, backup_step, BackupState, BackupStep};
+use crate::btree::backup::{BackupState, BackupStep, backup_apply_updates, backup_step};
 use crate::btree::trans;
 use crate::connection::Connection;
 use crate::error::ErrorCode;

@@ -32,6 +32,11 @@ a rounding off-by-one in `fp_decode` failed the FpDecode test.
 * No `unsafe` in the `sqlite3` crate (`unsafe_code = "forbid"`).  The few
   system calls that need it live in `crates/os-sys`; see "Open decisions",
   item 1.
+* Rust 1.85 or later, edition 2024 (`rust-version` in `Cargo.toml`; CI
+  checks it).  1.85 is the compiler Debian 13 ships; until December 2026
+  the minimum was 1.75 (Ubuntu 24.04's).  In the two crates with `unsafe`,
+  the edition makes it explicit: `unsafe extern` blocks and
+  `#[unsafe(no_mangle)]` on each C function.
 * Behaviour that can be observed must match C exactly: the file format,
   query results, error text, floating-point formatting and parsing, and the
   leniency of the text decoders.

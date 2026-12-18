@@ -10,7 +10,7 @@ use sqlite3::error::ErrorCode;
 use sqlite3::sql::callback::{DETERMINISTIC, INNOCUOUS};
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::func::{AggregateFunction, FuncContext, FuncImpl};
-use sqlite3::vdbe::mem::{datatype, Mem};
+use sqlite3::vdbe::mem::{Mem, datatype};
 
 /// `SQLITE_DECIMAL_MAX_DIGIT`
 const MAX_DIGIT: i64 = 10_000_000;

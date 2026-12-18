@@ -8,14 +8,14 @@ use std::path::Path;
 
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
-use sqlite3::printf::{mprintf, Arg};
+use sqlite3::printf::{Arg, mprintf};
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::api::Statement;
 use sqlite3::vdbe::exec::Step;
 use sqlite3::vdbe::func::FuncContext;
 use sqlite3::vdbe::mem::Mem;
 use sqlite3::vtab::{
-    constraint_op as op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op as op,
 };
 
 fn err(rc: ErrorCode) -> VtabError {
@@ -428,7 +428,7 @@ impl VTabCursor for FsCursor {
     }
 
     fn eof(&self) -> bool {
-        self.stmt.as_ref().map_or(true, |s| s.data_count() == 0)
+        self.stmt.as_ref().is_none_or(|s| s.data_count() == 0)
     }
 
     fn column(&mut self, db: &mut Connection, ctx: &mut FuncContext<'_>, i: i32) -> VtabResult<()> {

@@ -15,17 +15,17 @@
 use std::sync::Arc;
 
 use super::{
-    lock, ok, read_int64, verr, Cell, Constraint, Cursor, Rtree, RtreeVtab, PARTLY_WITHIN,
-    RTREE_COORD_REAL32, RTREE_GE, RTREE_LE, RTREE_MAX_AUX_COLUMN,
+    Cell, Constraint, Cursor, PARTLY_WITHIN, RTREE_COORD_REAL32, RTREE_GE, RTREE_LE,
+    RTREE_MAX_AUX_COLUMN, Rtree, RtreeVtab, lock, ok, read_int64, verr,
 };
 use crate::connection::Connection;
 use crate::error::ErrorCode;
-use crate::printf::{mprintf_internal, Arg};
+use crate::printf::{Arg, mprintf_internal};
 use crate::sql::callback;
+use crate::vdbe::Mem;
 use crate::vdbe::func::{AggregateFunction, FuncContext, FuncImpl};
 use crate::vdbe::mem::datatype;
-use crate::vdbe::Mem;
-use crate::vtab::{constraint_op, scan_flag, IndexInfo, Module, VTab, VtabError, VtabResult};
+use crate::vtab::{IndexInfo, Module, VTab, VtabError, VtabResult, constraint_op, scan_flag};
 
 /// The first header byte of a polygon in this machine's byte order (C's
 /// `*(unsigned char*)&x` with `x = 1`).

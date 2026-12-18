@@ -11,8 +11,8 @@ use port::error::ErrorCode;
 use port::os::OpenFlags;
 
 use crate::{
-    conn, cstr, guard, inner, keep, malloc_str, sqlite3, sqlite3_int64, sqlite3_stmt, DbInner,
-    SendPtr, SQLITE_BUSY, SQLITE_MISUSE, SQLITE_OK,
+    DbInner, SQLITE_BUSY, SQLITE_MISUSE, SQLITE_OK, SendPtr, conn, cstr, guard, inner, keep,
+    malloc_str, sqlite3, sqlite3_int64, sqlite3_stmt,
 };
 
 /// Make a handle for `r`, the result of opening.
@@ -44,7 +44,7 @@ fn new_handle(r: Result<Connection, (ErrorCode, String)>) -> (*mut sqlite3, c_in
 }
 
 /// `sqlite3_open`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut sqlite3) -> c_int {
     // SAFETY: forwarded with the default flags.
     unsafe { sqlite3_open_v2(filename, pp_db, 0x6, ptr::null()) }
@@ -52,7 +52,7 @@ pub unsafe extern "C" fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut 
 
 /// `sqlite3_open_v2`: the handle is made even when opening fails, so
 /// `sqlite3_errmsg` can say why; close it with `sqlite3_close`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_open_v2(
     filename: *const c_char,
     pp_db: *mut *mut sqlite3,
@@ -94,7 +94,7 @@ unsafe fn really_close(db: *mut sqlite3) -> c_int {
 
 /// `sqlite3_close`: `SQLITE_BUSY` (and the connection stays open) while
 /// statements or backups are left.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_close(db: *mut sqlite3) -> c_int {
     // SAFETY: null or a live handle, as the C API requires.
     let Some(i) = (unsafe { inner(db) }) else {
@@ -115,7 +115,7 @@ pub unsafe extern "C" fn sqlite3_close(db: *mut sqlite3) -> c_int {
 
 /// `sqlite3_close_v2`: with statements or backups left, the connection
 /// closes when the last of them is finalized or finished.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_close_v2(db: *mut sqlite3) -> c_int {
     // SAFETY: null or a live handle, as the C API requires.
     let Some(i) = (unsafe { inner(db) }) else {
@@ -145,37 +145,37 @@ pub(crate) unsafe fn close_if_unused(db: *mut sqlite3) {
 }
 
 /// `sqlite3_errcode`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_errcode(db: *mut sqlite3) -> c_int {
     // SAFETY: null or a live handle, as the C API requires.
     match unsafe { inner(db) } {
         None => crate::SQLITE_NOMEM,
         Some(i) => match &i.conn {
             Some(c) => c.errcode().0,
-            None => i.open_err.0 .0 & 0xff,
+            None => i.open_err.0.0 & 0xff,
         },
     }
 }
 
 /// `sqlite3_extended_errcode`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_extended_errcode(db: *mut sqlite3) -> c_int {
     // SAFETY: null or a live handle, as the C API requires.
     match unsafe { inner(db) } {
         None => crate::SQLITE_NOMEM,
         Some(i) => match &i.conn {
             Some(c) => c.extended_errcode().0,
-            None => i.open_err.0 .0,
+            None => i.open_err.0.0,
         },
     }
 }
 
 /// `sqlite3_errmsg`: valid until the next call on the connection.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {
     // SAFETY: null or a live handle, as the C API requires.
     let Some(i) = (unsafe { inner(db) }) else {
-        return b"out of memory\0".as_ptr().cast();
+        return c"out of memory".as_ptr();
     };
     let msg = match &i.conn {
         Some(c) => c.errmsg(),
@@ -186,14 +186,14 @@ pub unsafe extern "C" fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char {
 
 /// `sqlite3_error_offset`: the byte offset of the error in the SQL text,
 /// or -1.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_error_offset(db: *mut sqlite3) -> c_int {
     // SAFETY: null or a live handle, as the C API requires.
     unsafe { conn(db) }.map_or(-1, |c| c.error_offset())
 }
 
 /// `sqlite3_extended_result_codes`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_extended_result_codes(db: *mut sqlite3, onoff: c_int) -> c_int {
     // SAFETY: null or a live handle, as the C API requires.
     match unsafe { conn(db) } {
@@ -211,7 +211,7 @@ pub type sqlite3_callback =
 
 /// `sqlite3_exec`: run each statement of `sql`; on error, `*errmsg` (if
 /// given) gets a message to free with `sqlite3_free`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_exec(
     db: *mut sqlite3,
     sql: *const c_char,
@@ -293,7 +293,7 @@ pub unsafe extern "C" fn sqlite3_exec(
 
 /// `sqlite3_get_table`: the rows of `sql` as strings, the column names
 /// first; free them with `sqlite3_free_table`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_get_table(
     db: *mut sqlite3,
     sql: *const c_char,
@@ -363,7 +363,7 @@ pub unsafe extern "C" fn sqlite3_get_table(
 }
 
 /// `sqlite3_free_table`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_free_table(result: *mut *mut c_char) {
     if result.is_null() {
         return;
@@ -381,49 +381,49 @@ pub unsafe extern "C" fn sqlite3_free_table(result: *mut *mut c_char) {
 }
 
 /// `sqlite3_changes`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_changes(db: *mut sqlite3) -> c_int {
     // SAFETY: null or a live handle, as the C API requires.
     unsafe { conn(db) }.map_or(0, |c| c.changes() as c_int)
 }
 
 /// `sqlite3_changes64`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_changes64(db: *mut sqlite3) -> sqlite3_int64 {
     // SAFETY: null or a live handle, as the C API requires.
     unsafe { conn(db) }.map_or(0, |c| c.changes())
 }
 
 /// `sqlite3_total_changes`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_total_changes(db: *mut sqlite3) -> c_int {
     // SAFETY: null or a live handle, as the C API requires.
     unsafe { conn(db) }.map_or(0, |c| c.total_changes() as c_int)
 }
 
 /// `sqlite3_total_changes64`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_total_changes64(db: *mut sqlite3) -> sqlite3_int64 {
     // SAFETY: null or a live handle, as the C API requires.
     unsafe { conn(db) }.map_or(0, |c| c.total_changes())
 }
 
 /// `sqlite3_last_insert_rowid`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_last_insert_rowid(db: *mut sqlite3) -> sqlite3_int64 {
     // SAFETY: null or a live handle, as the C API requires.
     unsafe { conn(db) }.map_or(0, |c| c.last_insert_rowid())
 }
 
 /// `sqlite3_get_autocommit`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_get_autocommit(db: *mut sqlite3) -> c_int {
     // SAFETY: null or a live handle, as the C API requires.
     unsafe { conn(db) }.map_or(0, |c| c_int::from(c.get_autocommit()))
 }
 
 /// `sqlite3_db_filename`: valid while the database stays attached.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_db_filename(
     db: *mut sqlite3,
     z_db_name: *const c_char,
@@ -448,7 +448,7 @@ pub unsafe extern "C" fn sqlite3_db_filename(
 }
 
 /// `sqlite3_db_readonly`: 1 read-only, 0 read-write, -1 no such database.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_db_readonly(db: *mut sqlite3, z_db_name: *const c_char) -> c_int {
     // SAFETY: null or a live handle, as the C API requires.
     let Some(c) = (unsafe { conn(db) }) else {
@@ -460,7 +460,7 @@ pub unsafe extern "C" fn sqlite3_db_readonly(db: *mut sqlite3, z_db_name: *const
 }
 
 /// `sqlite3_busy_timeout`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int {
     // SAFETY: null or a live handle, as the C API requires.
     match unsafe { conn(db) } {
@@ -473,7 +473,7 @@ pub unsafe extern "C" fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_
 }
 
 /// `sqlite3_busy_handler`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_busy_handler(
     db: *mut sqlite3,
     handler: Option<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>,
@@ -495,7 +495,7 @@ pub unsafe extern "C" fn sqlite3_busy_handler(
 }
 
 /// `sqlite3_interrupt`: may be called from any thread.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_interrupt(db: *mut sqlite3) {
     if !db.is_null() {
         // SAFETY: a live handle; `interrupt` is outside the cell, so a
@@ -505,7 +505,7 @@ pub unsafe extern "C" fn sqlite3_interrupt(db: *mut sqlite3) {
 }
 
 /// `sqlite3_is_interrupted`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_is_interrupted(db: *mut sqlite3) -> c_int {
     if db.is_null() {
         return 0;
@@ -515,7 +515,7 @@ pub unsafe extern "C" fn sqlite3_is_interrupted(db: *mut sqlite3) -> c_int {
 }
 
 /// `sqlite3_commit_hook`: returns the previous hook's argument.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_commit_hook(
     db: *mut sqlite3,
     hook: Option<unsafe extern "C" fn(*mut c_void) -> c_int>,
@@ -543,7 +543,7 @@ pub unsafe extern "C" fn sqlite3_commit_hook(
 }
 
 /// `sqlite3_rollback_hook`: returns the previous hook's argument.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_rollback_hook(
     db: *mut sqlite3,
     hook: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -571,7 +571,7 @@ pub unsafe extern "C" fn sqlite3_rollback_hook(
 }
 
 /// `sqlite3_update_hook`: returns the previous hook's argument.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_update_hook(
     db: *mut sqlite3,
     hook: Option<
@@ -607,7 +607,7 @@ pub unsafe extern "C" fn sqlite3_update_hook(
 
 /// `sqlite3_next_stmt`: the statement after `stmt` (the first if null)
 /// among those of the connection not yet finalized.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_next_stmt(
     db: *mut sqlite3,
     stmt: *mut sqlite3_stmt,

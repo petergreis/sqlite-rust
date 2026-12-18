@@ -6,12 +6,12 @@ use std::ptr;
 
 use port::connection::Connection;
 use port::utf::Encoding;
-use port::vdbe::exec::Step;
 use port::vdbe::Statement;
+use port::vdbe::exec::Step;
 
 use crate::{
-    bytes, conn, cstr, destroy, guard, inner, keep, malloc_str, sqlite3, sqlite3_destructor,
-    sqlite3_int64, sqlite3_stmt, sqlite3_uint64, SQLITE_DONE, SQLITE_MISUSE, SQLITE_OK, SQLITE_ROW,
+    SQLITE_DONE, SQLITE_MISUSE, SQLITE_OK, SQLITE_ROW, bytes, conn, cstr, destroy, guard, inner,
+    keep, malloc_str, sqlite3, sqlite3_destructor, sqlite3_int64, sqlite3_stmt, sqlite3_uint64,
 };
 
 /// The statement of a handle and the connection it runs on.
@@ -112,7 +112,7 @@ unsafe fn prepare(
 
 /// `sqlite3_prepare` (legacy: an error is `SQLITE_ERROR` until reset, and
 /// a schema change is not retried)
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_prepare(
     db: *mut sqlite3,
     z_sql: *const c_char,
@@ -125,7 +125,7 @@ pub unsafe extern "C" fn sqlite3_prepare(
 }
 
 /// `sqlite3_prepare_v2`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_prepare_v2(
     db: *mut sqlite3,
     z_sql: *const c_char,
@@ -138,7 +138,7 @@ pub unsafe extern "C" fn sqlite3_prepare_v2(
 }
 
 /// `sqlite3_prepare_v3`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_prepare_v3(
     db: *mut sqlite3,
     z_sql: *const c_char,
@@ -152,7 +152,7 @@ pub unsafe extern "C" fn sqlite3_prepare_v3(
 }
 
 /// `sqlite3_step`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_step(p: *mut sqlite3_stmt) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     let Some((s, c)) = (unsafe { parts(p) }) else {
@@ -168,7 +168,7 @@ pub unsafe extern "C" fn sqlite3_step(p: *mut sqlite3_stmt) -> c_int {
 }
 
 /// `sqlite3_reset`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_reset(p: *mut sqlite3_stmt) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     let Some((s, c)) = (unsafe { parts(p) }) else {
@@ -180,7 +180,7 @@ pub unsafe extern "C" fn sqlite3_reset(p: *mut sqlite3_stmt) -> c_int {
 }
 
 /// `sqlite3_finalize`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_finalize(p: *mut sqlite3_stmt) -> c_int {
     if p.is_null() {
         return SQLITE_OK;
@@ -204,7 +204,7 @@ pub unsafe extern "C" fn sqlite3_finalize(p: *mut sqlite3_stmt) -> c_int {
 }
 
 /// `sqlite3_clear_bindings`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_clear_bindings(p: *mut sqlite3_stmt) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     let Some((s, c)) = (unsafe { parts(p) }) else {
@@ -214,7 +214,7 @@ pub unsafe extern "C" fn sqlite3_clear_bindings(p: *mut sqlite3_stmt) -> c_int {
 }
 
 /// `sqlite3_db_handle`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_db_handle(p: *mut sqlite3_stmt) -> *mut sqlite3 {
     if p.is_null() {
         return ptr::null_mut();
@@ -248,7 +248,7 @@ unsafe fn with<T>(
 // ---------------------------------------------------------------------------
 
 /// `sqlite3_bind_blob`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_blob(
     p: *mut sqlite3_stmt,
     i: c_int,
@@ -261,7 +261,7 @@ pub unsafe extern "C" fn sqlite3_bind_blob(
 }
 
 /// `sqlite3_bind_blob64`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_blob64(
     p: *mut sqlite3_stmt,
     i: c_int,
@@ -284,21 +284,21 @@ pub unsafe extern "C" fn sqlite3_bind_blob64(
 }
 
 /// `sqlite3_bind_double`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_double(p: *mut sqlite3_stmt, i: c_int, v: c_double) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, SQLITE_MISUSE, |st, c| st.bind_double(c, i, v).0) }
 }
 
 /// `sqlite3_bind_int`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_int(p: *mut sqlite3_stmt, i: c_int, v: c_int) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, SQLITE_MISUSE, |st, c| st.bind_int(c, i, v).0) }
 }
 
 /// `sqlite3_bind_int64`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_int64(
     p: *mut sqlite3_stmt,
     i: c_int,
@@ -309,14 +309,14 @@ pub unsafe extern "C" fn sqlite3_bind_int64(
 }
 
 /// `sqlite3_bind_null`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_null(p: *mut sqlite3_stmt, i: c_int) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, SQLITE_MISUSE, |st, c| st.bind_null(c, i).0) }
 }
 
 /// `sqlite3_bind_text`: `n` negative reads up to the NUL.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_text(
     p: *mut sqlite3_stmt,
     i: c_int,
@@ -340,7 +340,7 @@ pub unsafe extern "C" fn sqlite3_bind_text(
 
 /// `sqlite3_bind_text64`, with the text's encoding (`SQLITE_UTF8`,
 /// `SQLITE_UTF16LE`, `SQLITE_UTF16BE` or `SQLITE_UTF16`).
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_text64(
     p: *mut sqlite3_stmt,
     i: c_int,
@@ -372,14 +372,14 @@ pub unsafe extern "C" fn sqlite3_bind_text64(
 }
 
 /// `sqlite3_bind_zeroblob`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_zeroblob(p: *mut sqlite3_stmt, i: c_int, n: c_int) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, SQLITE_MISUSE, |st, c| st.bind_zeroblob(c, i, n).0) }
 }
 
 /// `sqlite3_bind_zeroblob64`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_zeroblob64(
     p: *mut sqlite3_stmt,
     i: c_int,
@@ -390,14 +390,14 @@ pub unsafe extern "C" fn sqlite3_bind_zeroblob64(
 }
 
 /// `sqlite3_bind_parameter_count`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_parameter_count(p: *mut sqlite3_stmt) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, 0, |st, _| st.bind_parameter_count()) }
 }
 
 /// `sqlite3_bind_parameter_name`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_parameter_name(
     p: *mut sqlite3_stmt,
     i: c_int,
@@ -414,7 +414,7 @@ pub unsafe extern "C" fn sqlite3_bind_parameter_name(
 }
 
 /// `sqlite3_bind_parameter_index`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_bind_parameter_index(
     p: *mut sqlite3_stmt,
     name: *const c_char,
@@ -432,49 +432,49 @@ pub unsafe extern "C" fn sqlite3_bind_parameter_index(
 // ---------------------------------------------------------------------------
 
 /// `sqlite3_column_count`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_count(p: *mut sqlite3_stmt) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, 0, |st, _| st.column_count()) }
 }
 
 /// `sqlite3_data_count`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_data_count(p: *mut sqlite3_stmt) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, 0, |st, _| st.data_count()) }
 }
 
 /// `sqlite3_column_type`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_type(p: *mut sqlite3_stmt, i: c_int) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, 5, |st, c| st.column_type(c, i)) }
 }
 
 /// `sqlite3_column_int`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_int(p: *mut sqlite3_stmt, i: c_int) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, 0, |st, c| st.column_int(c, i)) }
 }
 
 /// `sqlite3_column_int64`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_int64(p: *mut sqlite3_stmt, i: c_int) -> sqlite3_int64 {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, 0, |st, c| st.column_int64(c, i)) }
 }
 
 /// `sqlite3_column_double`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_double(p: *mut sqlite3_stmt, i: c_int) -> c_double {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, 0.0, |st, c| st.column_double(c, i)) }
 }
 
 /// `sqlite3_column_bytes`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_bytes(p: *mut sqlite3_stmt, i: c_int) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, 0, |st, c| st.column_bytes(c, i)) }
@@ -499,7 +499,7 @@ fn keep_value(s: &mut sqlite3_stmt, i: c_int, v: Option<Vec<u8>>) -> *const c_vo
 }
 
 /// `sqlite3_column_text`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_text(p: *mut sqlite3_stmt, i: c_int) -> *const u8 {
     // SAFETY: null or a live statement, as the C API requires.
     let Some((s, c)) = (unsafe { parts(p) }) else {
@@ -510,7 +510,7 @@ pub unsafe extern "C" fn sqlite3_column_text(p: *mut sqlite3_stmt, i: c_int) -> 
 }
 
 /// `sqlite3_column_blob`: null for an empty blob.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_blob(p: *mut sqlite3_stmt, i: c_int) -> *const c_void {
     // SAFETY: null or a live statement, as the C API requires.
     let Some((s, c)) = (unsafe { parts(p) }) else {
@@ -551,21 +551,21 @@ unsafe fn column_meta(p: *mut sqlite3_stmt, kind: u8, i: c_int) -> *const c_char
 }
 
 /// `sqlite3_column_name`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_name(p: *mut sqlite3_stmt, i: c_int) -> *const c_char {
     // SAFETY: forwarded.
     unsafe { column_meta(p, NAME, i) }
 }
 
 /// `sqlite3_column_decltype`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_decltype(p: *mut sqlite3_stmt, i: c_int) -> *const c_char {
     // SAFETY: forwarded.
     unsafe { column_meta(p, DECLTYPE, i) }
 }
 
 /// `sqlite3_column_database_name`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_database_name(
     p: *mut sqlite3_stmt,
     i: c_int,
@@ -575,7 +575,7 @@ pub unsafe extern "C" fn sqlite3_column_database_name(
 }
 
 /// `sqlite3_column_table_name`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_table_name(
     p: *mut sqlite3_stmt,
     i: c_int,
@@ -585,7 +585,7 @@ pub unsafe extern "C" fn sqlite3_column_table_name(
 }
 
 /// `sqlite3_column_origin_name`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_column_origin_name(
     p: *mut sqlite3_stmt,
     i: c_int,
@@ -599,7 +599,7 @@ pub unsafe extern "C" fn sqlite3_column_origin_name(
 // ---------------------------------------------------------------------------
 
 /// `sqlite3_sql`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_sql(p: *mut sqlite3_stmt) -> *const c_char {
     // SAFETY: null or a live statement, as the C API requires.
     let Some((s, _)) = (unsafe { parts(p) }) else {
@@ -613,7 +613,7 @@ pub unsafe extern "C" fn sqlite3_sql(p: *mut sqlite3_stmt) -> *const c_char {
 }
 
 /// `sqlite3_expanded_sql`: free the result with `sqlite3_free`.
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_expanded_sql(p: *mut sqlite3_stmt) -> *mut c_char {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe {
@@ -625,21 +625,21 @@ pub unsafe extern "C" fn sqlite3_expanded_sql(p: *mut sqlite3_stmt) -> *mut c_ch
 }
 
 /// `sqlite3_stmt_readonly`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_stmt_readonly(p: *mut sqlite3_stmt) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, 1, |st, _| c_int::from(st.readonly())) }
 }
 
 /// `sqlite3_stmt_busy`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_stmt_busy(p: *mut sqlite3_stmt) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, 0, |st, _| c_int::from(st.busy())) }
 }
 
 /// `sqlite3_stmt_isexplain`
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn sqlite3_stmt_isexplain(p: *mut sqlite3_stmt) -> c_int {
     // SAFETY: null or a live statement, as the C API requires.
     unsafe { with(p, 0, |st, _| st.isexplain()) }

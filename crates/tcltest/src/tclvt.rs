@@ -14,10 +14,10 @@ use sqlite3::vdbe::exec::Step;
 use sqlite3::vdbe::func::{FuncContext, FuncImpl};
 use sqlite3::vdbe::mem::Mem;
 use sqlite3::vtab::{
-    constraint_op as op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op as op,
 };
 
-use crate::{call_back_lent, int, s, Frame};
+use crate::{Frame, call_back_lent, int, s};
 
 thread_local! {
     /// The number of the next xBestIndex handle ("bestindexN").

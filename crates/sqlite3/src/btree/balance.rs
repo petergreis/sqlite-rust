@@ -8,7 +8,7 @@
 //! Its bytes are read at the moment C would dereference the pointer, so
 //! the pages come out byte for byte the same.
 
-use super::write::{defragment_page, drop_cell, free_space, page_find_slot, BTALLOC_ANY};
+use super::write::{BTALLOC_ANY, defragment_page, drop_cell, free_space, page_find_slot};
 use super::*;
 use crate::util::varint::put_varint;
 

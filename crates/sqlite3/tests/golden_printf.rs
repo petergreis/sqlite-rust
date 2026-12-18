@@ -3,8 +3,8 @@
 //! (S<size>) and a growable builder with a small length limit (A<limit>).
 
 mod common;
-use common::{records, show, unhex, Mismatches};
-use sqlite3::printf::{Arg, StrAccum, SQLITE_MAX_LENGTH};
+use common::{Mismatches, records, show, unhex};
+use sqlite3::printf::{Arg, SQLITE_MAX_LENGTH, StrAccum};
 
 /// 64-bit FNV-1a, which the harness records for results over 200 bytes.
 fn fnv1a(b: &[u8]) -> u64 {

@@ -10,7 +10,7 @@ use std::path::PathBuf;
 
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
-use sqlite3::os::{vfs_find, AccessCheck, FileName, LockLevel, OpenFlags, SyncFlags};
+use sqlite3::os::{AccessCheck, FileName, LockLevel, OpenFlags, SyncFlags, vfs_find};
 
 fn scratch(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("sqlite-rs-win-{}-{name}", std::process::id()));

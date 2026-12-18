@@ -8,13 +8,13 @@ use std::sync::Arc;
 
 use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
-use sqlite3::printf::{mprintf, Arg};
+use sqlite3::printf::{Arg, mprintf};
 use sqlite3::utf::Encoding;
-use sqlite3::vdbe::func::FuncContext;
-use sqlite3::vdbe::mem::{datatype, Mem};
 use sqlite3::vdbe::Step;
+use sqlite3::vdbe::func::FuncContext;
+use sqlite3::vdbe::mem::{Mem, datatype};
 use sqlite3::vtab::{
-    constraint_op as op, CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    CreateKind, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op as op,
 };
 
 const COL_ID: i32 = 0;
@@ -269,8 +269,8 @@ impl VTabCursor for Cursor {
         let mut queue = VecDeque::new();
         tree.insert(root, 0);
         queue.push_back((root, 0i64));
-        while let Some((id, gen)) = queue.pop_front() {
-            if gen >= mx_gen {
+        while let Some((id, depth)) = queue.pop_front() {
+            if depth >= mx_gen {
                 continue;
             }
             st.bind_int64(db, 1, id);
@@ -278,8 +278,8 @@ impl VTabCursor for Cursor {
                 if st.column_type(db, 0) == datatype::INTEGER {
                     let new = st.column_int64(db, 0);
                     if let std::collections::btree_map::Entry::Vacant(e) = tree.entry(new) {
-                        e.insert(gen + 1);
-                        queue.push_back((new, gen + 1));
+                        e.insert(depth + 1);
+                        queue.push_back((new, depth + 1));
                     }
                 }
             }
@@ -306,7 +306,7 @@ impl VTabCursor for Cursor {
         ctx: &mut FuncContext<'_>,
         i: i32,
     ) -> VtabResult<()> {
-        let (id, gen) = self.rows[self.pos];
+        let (id, depth) = self.rows[self.pos];
         let pick = |own: &Option<Vec<u8>>, default: &Option<Vec<u8>>| {
             own.clone().or_else(|| default.clone())
         };
@@ -316,7 +316,7 @@ impl VTabCursor for Cursor {
                 return Ok(());
             }
             COL_DEPTH => {
-                ctx.result_int(gen);
+                ctx.result_int(depth);
                 return Ok(());
             }
             COL_TABLENAME => pick(&self.names.table, &self.vtab.table),

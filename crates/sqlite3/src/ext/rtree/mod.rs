@@ -17,17 +17,17 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::connection::Connection;
 use crate::error::ErrorCode;
-use crate::printf::{mprintf_internal, Arg};
-use crate::vdbe::api::{prep, Statement};
+use crate::printf::{Arg, mprintf_internal};
+use crate::vdbe::Mem;
+use crate::vdbe::api::{Statement, prep};
 use crate::vdbe::blob::Blob;
 use crate::vdbe::exec::Step;
 use crate::vdbe::func::{FuncContext, FuncImpl};
 use crate::vdbe::mem::datatype;
-use crate::vdbe::Mem;
 pub mod geopoly;
 
 use crate::vtab::{
-    constraint_op, scan_flag, IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult,
+    IndexInfo, Module, VTab, VTabCursor, VtabError, VtabResult, constraint_op, scan_flag,
 };
 
 /// `RTREE_MAX_DIMENSIONS`
@@ -1464,11 +1464,7 @@ impl VTabCursor for Cursor {
 // ---------------------------------------------------------------------------
 
 fn ok(rc: ErrorCode) -> Result<(), ErrorCode> {
-    if rc == ErrorCode::OK {
-        Ok(())
-    } else {
-        Err(rc)
-    }
+    if rc == ErrorCode::OK { Ok(()) } else { Err(rc) }
 }
 
 impl Rtree {

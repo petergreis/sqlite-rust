@@ -5,10 +5,10 @@
 use std::sync::Arc;
 
 use crate::btree::{Btree, DbConfig};
-use crate::connection::{flags, Connection, PreparerHook};
+use crate::connection::{Connection, PreparerHook, flags};
 use crate::error::ErrorCode;
 use crate::os::{FileName, OpenFlags};
-use crate::sql::prepare::{prepare, SqlPreparer};
+use crate::sql::prepare::{SqlPreparer, prepare};
 use crate::utf::Encoding;
 use crate::vdbe::api::prep;
 use crate::vdbe::{Statement, Step};

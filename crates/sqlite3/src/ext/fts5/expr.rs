@@ -6,11 +6,11 @@
 //! from phrases to nodes) is kept here in arenas: [`Fts5Expr::nodes`] and
 //! [`Fts5Expr::phrases`], linked by index.
 
-use super::config::{dequote, Fts5Config, DETAIL_FULL, DETAIL_NONE};
-use super::index::{query, Colset, Fts5Iter, Ix};
+use super::config::{DETAIL_FULL, DETAIL_NONE, Fts5Config, dequote};
+use super::index::{Colset, Fts5Iter, Ix, query};
 use super::{
-    is_bareword, mprintf, poslist_next64, poslist_safe_append, PoslistReader, PoslistWriter,
-    TOKENIZE_DOCUMENT, TOKENIZE_PREFIX, TOKENIZE_QUERY, TOKEN_COLOCATED,
+    PoslistReader, PoslistWriter, TOKEN_COLOCATED, TOKENIZE_DOCUMENT, TOKENIZE_PREFIX,
+    TOKENIZE_QUERY, is_bareword, mprintf, poslist_next64, poslist_safe_append,
 };
 use crate::error::ErrorCode;
 use crate::printf::Arg;
@@ -54,7 +54,7 @@ pub(crate) struct Term {
 
 impl Term {
     fn eof(&self) -> bool {
-        self.iter.as_ref().map_or(true, |i| i.base.b_eof)
+        self.iter.as_ref().is_none_or(|i| i.base.b_eof)
     }
 
     fn rowid(&self) -> i64 {
@@ -634,7 +634,7 @@ fn add_token(ph: &mut Option<Phrase>, tflags: i32, tok: &[u8], b_tokendata: bool
 // The parser (Lemon's tables for fts5parse.y)
 // ---------------------------------------------------------------------------
 
-const YYNOCODE: i32 = 27;
+// (Lemon's YYNOCODE is 27; this parser never needs it.)
 const YY_MAX_SHIFT: i32 = 34;
 const YY_MIN_SHIFTREDUCE: i32 = 52;
 const YY_MAX_SHIFTREDUCE: i32 = 79;
@@ -973,8 +973,6 @@ impl Parser {
         }
     }
 }
-
-const _: i32 = YYNOCODE;
 
 // ---------------------------------------------------------------------------
 // Making expressions

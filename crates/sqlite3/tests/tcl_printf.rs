@@ -8,7 +8,7 @@
 //! * printf-malloc-*: inject `malloc()` failures; Rust aborts instead.
 //! * printf-16.* to printf-20.*: run SQL; they wait for the engine.
 
-use sqlite3::printf::{mprintf, snprintf, Arg};
+use sqlite3::printf::{Arg, mprintf, snprintf};
 
 /// A call to one of the TCL test commands from `src/test1.c`.
 #[derive(Debug)]

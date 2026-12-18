@@ -2,9 +2,9 @@
 //! engine of `sqlite3_backup_step` and `sqlite3BtreeCopyFile`, the last
 //! step of VACUUM.
 
-use super::{trans, Btree};
+use super::{Btree, trans};
 use crate::error::{ErrorCode, Result};
-use crate::pager::{self, journal_mode, PENDING_BYTE};
+use crate::pager::{self, PENDING_BYTE, journal_mode};
 use crate::pcache::Pgno;
 
 /// The progress of a backup (the copying part of `sqlite3_backup`).

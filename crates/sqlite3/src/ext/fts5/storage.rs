@@ -3,18 +3,18 @@
 //! and index entries together.
 
 use super::config::{
-    decode_locale_value, Fts5Config, CONTENT_EXTERNAL, CONTENT_NONE, CONTENT_NORMAL,
-    CONTENT_UNINDEXED, CURRENT_VERSION, DETAIL_COLUMNS, DETAIL_FULL, DETAIL_NONE,
+    CONTENT_EXTERNAL, CONTENT_NONE, CONTENT_NORMAL, CONTENT_UNINDEXED, CURRENT_VERSION,
+    DETAIL_COLUMNS, DETAIL_FULL, DETAIL_NONE, Fts5Config, decode_locale_value,
 };
 use super::index::{Fts5Index, Ix};
-use super::{mprintf, Termset, TOKENIZE_DOCUMENT, TOKEN_COLOCATED};
+use super::{TOKEN_COLOCATED, TOKENIZE_DOCUMENT, Termset, mprintf};
 use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::printf::Arg;
-use crate::vdbe::api::{prep, Statement};
+use crate::vdbe::Mem;
+use crate::vdbe::api::{Statement, prep};
 use crate::vdbe::exec::Step;
 use crate::vdbe::mem::datatype;
-use crate::vdbe::Mem;
 
 /// `FTS5_MAX_TOKEN_SIZE`
 const MAX_TOKEN_SIZE: usize = 32768;
@@ -861,11 +861,7 @@ impl St<'_> {
         }
         self.s.stmts[e] = Some(ins);
         let r = self.db.last_rowid;
-        if rc == ErrorCode::OK {
-            Ok(r)
-        } else {
-            Err(rc)
-        }
+        if rc == ErrorCode::OK { Ok(r) } else { Err(rc) }
     }
 
     /// `sqlite3Fts5StorageIndexInsert`
@@ -943,11 +939,7 @@ impl St<'_> {
                     n = st.column_int64(self.db, 0);
                 }
                 let rc = st.finalize(self.db);
-                if rc == ErrorCode::OK {
-                    Ok(n)
-                } else {
-                    Err(rc)
-                }
+                if rc == ErrorCode::OK { Ok(n) } else { Err(rc) }
             }
             Ok((None, _)) => Ok(0),
             Err(rc) => Err(rc),

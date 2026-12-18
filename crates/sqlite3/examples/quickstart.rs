@@ -14,9 +14,9 @@ use sqlite3::connection::Connection;
 use sqlite3::error::ErrorCode;
 use sqlite3::os::OpenFlags;
 use sqlite3::sql::callback::DETERMINISTIC;
-use sqlite3::vdbe::func::{AggregateFunction, FuncContext, FuncImpl};
-use sqlite3::vdbe::mem::{datatype, Mem};
 use sqlite3::vdbe::Step;
+use sqlite3::vdbe::func::{AggregateFunction, FuncContext, FuncImpl};
+use sqlite3::vdbe::mem::{Mem, datatype};
 
 /// `SQLITE_UTF8`, for functions and collations.
 const UTF8: u32 = 1;

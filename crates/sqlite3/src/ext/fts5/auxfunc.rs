@@ -8,8 +8,8 @@ use super::{Fts5Global, TOKEN_COLOCATED};
 use crate::connection::Connection;
 use crate::error::ErrorCode;
 use crate::utf::Encoding;
-use crate::vdbe::mem::datatype;
 use crate::vdbe::Mem;
+use crate::vdbe::mem::datatype;
 
 /// `fts5ValueClampedInt`
 fn clamped_int(v: &Mem) -> i32 {

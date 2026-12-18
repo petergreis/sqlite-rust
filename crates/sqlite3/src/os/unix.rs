@@ -54,8 +54,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::simulate;
-use sqlite3_os_sys::fs::{access, errno, Access};
-use sqlite3_os_sys::lock::{get_lock, set_lock, LockKind};
+use sqlite3_os_sys::fs::{Access, access, errno};
+use sqlite3_os_sys::lock::{LockKind, get_lock, set_lock};
 use sqlite3_os_sys::lock_bytes::{
     PENDING_BYTE, RESERVED_BYTE, SHARED_FIRST, SHARED_SIZE, UNIX_SHM_BASE, UNIX_SHM_DMS,
 };
@@ -64,9 +64,9 @@ use sqlite3_os_sys::sync::full_fsync;
 
 use super::shm_region::ShmMemory;
 use super::{
-    bytes_to_path, AccessCheck, FileControl, FileName, IoCap, LockLevel, OpenFlags, ShmLockOp,
-    ShmMapped, ShmRegion, SyncFlags, Vfs, VfsFile, DEFAULT_SECTOR_SIZE, MAX_PATHNAME, SHM_NLOCK,
-    TEMP_FILE_PREFIX, UNIX_EPOCH_JD_MS,
+    AccessCheck, DEFAULT_SECTOR_SIZE, FileControl, FileName, IoCap, LockLevel, MAX_PATHNAME,
+    OpenFlags, SHM_NLOCK, ShmLockOp, ShmMapped, ShmRegion, SyncFlags, TEMP_FILE_PREFIX,
+    UNIX_EPOCH_JD_MS, Vfs, VfsFile, bytes_to_path,
 };
 use crate::error::{ErrorCode, Result};
 
@@ -898,11 +898,7 @@ struct ShmConn {
 fn shm_regions_per_map() -> usize {
     let shmsz = 32 * 1024;
     let pgsz = sqlite3_os_sys::page_size();
-    if pgsz < shmsz {
-        1
-    } else {
-        pgsz / shmsz
-    }
+    if pgsz < shmsz { 1 } else { pgsz / shmsz }
 }
 
 // ---------------------------------------------------------------------------
@@ -2061,7 +2057,7 @@ fn map_regions(
                                 "write",
                                 filename,
                                 errno::EIO,
-                            ))
+                            ));
                         }
                         Err(e) => {
                             return Err(log_error(
@@ -2069,7 +2065,7 @@ fn map_regions(
                                 "write",
                                 filename,
                                 os_errno(&e),
-                            ))
+                            ));
                         }
                     }
                 }
@@ -2089,7 +2085,7 @@ fn map_regions(
                             "mmap",
                             filename,
                             os_errno(&e),
-                        ))
+                        ));
                     }
                 }
             }
@@ -2150,7 +2146,7 @@ impl Drop for UnixFile {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::os::{vfs_find, AccessCheck};
+    use crate::os::{AccessCheck, vfs_find};
 
     fn tmpdir(tag: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -2220,12 +2216,14 @@ mod tests {
         let p = d.join("e");
         std::fs::write(&p, b"").unwrap();
         let vfs = vfs_find(None).unwrap();
-        assert!(!vfs
-            .access(p.as_os_str().as_bytes(), AccessCheck::Exists)
-            .unwrap());
-        assert!(vfs
-            .access(d.as_os_str().as_bytes(), AccessCheck::Exists)
-            .unwrap());
+        assert!(
+            !vfs.access(p.as_os_str().as_bytes(), AccessCheck::Exists)
+                .unwrap()
+        );
+        assert!(
+            vfs.access(d.as_os_str().as_bytes(), AccessCheck::Exists)
+                .unwrap()
+        );
         std::fs::remove_dir_all(d).unwrap();
     }
 

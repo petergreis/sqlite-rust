@@ -36,25 +36,101 @@ fn main_1_basic() {
 #[test]
 fn main_1_triggers() {
     let cases: &[(&str, &str, u8)] = &[
-        ("1.17", "\n      CREATE TRIGGER xyz AFTER DELETE abc BEGIN UPDATE pqr;\n    ", 0),
-        ("1.17.2", "\n      EXPLAIN CREATE TRIGGER xyz AFTER DELETE abc BEGIN UPDATE pqr;\n    ", 0),
-        ("1.17.3", "\n      EXPLAIN QUERY PLAN CREATE TRIGGER xyz AFTER DELETE abc BEGIN UPDATE pqr;\n    ", 0),
-        ("1.18", "\n      CREATE TRIGGER xyz AFTER DELETE abc BEGIN UPDATE pqr; END;\n    ", 1),
-        ("1.19", "\n      CREATE TRIGGER xyz AFTER DELETE abc BEGIN\n         UPDATE pqr;\n         unknown command;\n    ", 0),
-        ("1.20", "\n      CREATE TRIGGER xyz AFTER DELETE backend BEGIN\n         UPDATE pqr;\n    ", 0),
-        ("1.21", "\n      CREATE TRIGGER xyz AFTER DELETE end BEGIN\n         SELECT a, b FROM end;\n    ", 0),
-        ("1.22", "\n      CREATE TRIGGER xyz AFTER DELETE end BEGIN\n         SELECT a, b FROM end;\n      END;\n    ", 1),
-        ("1.23", "\n      CREATE TRIGGER xyz AFTER DELETE end BEGIN\n         SELECT a, b FROM end;\n      END;\n      SELECT a, b FROM end;\n    ", 1),
-        ("1.24", "\n      CREATE TRIGGER xyz AFTER DELETE [;end;] BEGIN\n         UPDATE pqr;\n    ", 0),
-        ("1.25", "\n      CREATE TRIGGER xyz AFTER DELETE backend BEGIN\n         UPDATE cantor SET a=[;end;];;;\n    ", 0),
-        ("1.26", "\n      CREATE -- a comment\n      TRIGGER exy AFTER DELETE backend BEGIN\n         UPDATE pqr SET a=5;\n    ", 0),
-        ("1.27.1", "\n      CREATE -- a comment\n      TRIGGERX tangentxx AFTER DELETE backend BEGIN\n         UPDATE pqr SET a=5;\n    ", 1),
-        ("1.27.2", "\n      CREATE/**/TRIGGER tiger00 AFTER DELETE backend BEGIN\n         UPDATE pqr SET a=5;\n    ", 0),
-        ("1.27.3", "\n        /* */ EXPLAIN -- A comment\n        CREATE/**/TRIGGER ezxyz12 AFTER DELETE backend BEGIN\n           UPDATE pqr SET a=5;\n      ", 0),
-        ("1.27.4", "\n      BOGUS token\n      CREATE  TRIGGER xyz AFTER DELETE backend BEGIN\n         UPDATE pqr SET a=5;\n    ", 1),
-        ("1.27.5", "\n        EXPLAIN \n        CREATE TEMP TRIGGER xyz AFTER DELETE backend BEGIN\n           UPDATE pqr SET a=5;\n      ", 0),
-        ("1.28", "\n      CREATE TEMPORARY TRIGGER xyz AFTER DELETE backend BEGIN\n         UPDATE pqr SET a=5;\n    ", 0),
-        ("1.29", "\n      CREATE TRIGGER xyz AFTER DELETE backend BEGIN\n         UPDATE pqr SET a=5;\n         EXPLAIN select * from xyz;\n    ", 0),
+        (
+            "1.17",
+            "\n      CREATE TRIGGER xyz AFTER DELETE abc BEGIN UPDATE pqr;\n    ",
+            0,
+        ),
+        (
+            "1.17.2",
+            "\n      EXPLAIN CREATE TRIGGER xyz AFTER DELETE abc BEGIN UPDATE pqr;\n    ",
+            0,
+        ),
+        (
+            "1.17.3",
+            "\n      EXPLAIN QUERY PLAN CREATE TRIGGER xyz AFTER DELETE abc BEGIN UPDATE pqr;\n    ",
+            0,
+        ),
+        (
+            "1.18",
+            "\n      CREATE TRIGGER xyz AFTER DELETE abc BEGIN UPDATE pqr; END;\n    ",
+            1,
+        ),
+        (
+            "1.19",
+            "\n      CREATE TRIGGER xyz AFTER DELETE abc BEGIN\n         UPDATE pqr;\n         unknown command;\n    ",
+            0,
+        ),
+        (
+            "1.20",
+            "\n      CREATE TRIGGER xyz AFTER DELETE backend BEGIN\n         UPDATE pqr;\n    ",
+            0,
+        ),
+        (
+            "1.21",
+            "\n      CREATE TRIGGER xyz AFTER DELETE end BEGIN\n         SELECT a, b FROM end;\n    ",
+            0,
+        ),
+        (
+            "1.22",
+            "\n      CREATE TRIGGER xyz AFTER DELETE end BEGIN\n         SELECT a, b FROM end;\n      END;\n    ",
+            1,
+        ),
+        (
+            "1.23",
+            "\n      CREATE TRIGGER xyz AFTER DELETE end BEGIN\n         SELECT a, b FROM end;\n      END;\n      SELECT a, b FROM end;\n    ",
+            1,
+        ),
+        (
+            "1.24",
+            "\n      CREATE TRIGGER xyz AFTER DELETE [;end;] BEGIN\n         UPDATE pqr;\n    ",
+            0,
+        ),
+        (
+            "1.25",
+            "\n      CREATE TRIGGER xyz AFTER DELETE backend BEGIN\n         UPDATE cantor SET a=[;end;];;;\n    ",
+            0,
+        ),
+        (
+            "1.26",
+            "\n      CREATE -- a comment\n      TRIGGER exy AFTER DELETE backend BEGIN\n         UPDATE pqr SET a=5;\n    ",
+            0,
+        ),
+        (
+            "1.27.1",
+            "\n      CREATE -- a comment\n      TRIGGERX tangentxx AFTER DELETE backend BEGIN\n         UPDATE pqr SET a=5;\n    ",
+            1,
+        ),
+        (
+            "1.27.2",
+            "\n      CREATE/**/TRIGGER tiger00 AFTER DELETE backend BEGIN\n         UPDATE pqr SET a=5;\n    ",
+            0,
+        ),
+        (
+            "1.27.3",
+            "\n        /* */ EXPLAIN -- A comment\n        CREATE/**/TRIGGER ezxyz12 AFTER DELETE backend BEGIN\n           UPDATE pqr SET a=5;\n      ",
+            0,
+        ),
+        (
+            "1.27.4",
+            "\n      BOGUS token\n      CREATE  TRIGGER xyz AFTER DELETE backend BEGIN\n         UPDATE pqr SET a=5;\n    ",
+            1,
+        ),
+        (
+            "1.27.5",
+            "\n        EXPLAIN \n        CREATE TEMP TRIGGER xyz AFTER DELETE backend BEGIN\n           UPDATE pqr SET a=5;\n      ",
+            0,
+        ),
+        (
+            "1.28",
+            "\n      CREATE TEMPORARY TRIGGER xyz AFTER DELETE backend BEGIN\n         UPDATE pqr SET a=5;\n    ",
+            0,
+        ),
+        (
+            "1.29",
+            "\n      CREATE TRIGGER xyz AFTER DELETE backend BEGIN\n         UPDATE pqr SET a=5;\n         EXPLAIN select * from xyz;\n    ",
+            0,
+        ),
     ];
     for (name, sql, want) in cases {
         assert_eq!(c(sql), *want, "main-{name}");
@@ -79,7 +155,9 @@ fn main_1_comments_and_quotes() {
         "main-1.31b"
     );
     assert_eq!(
-        c("\n     stuff;\n     /*\n       CREATE TABLE\n       multiple lines\n       of text\n     */\n  "),
+        c(
+            "\n     stuff;\n     /*\n       CREATE TABLE\n       multiple lines\n       of text\n     */\n  "
+        ),
         1,
         "main-1.32"
     );

@@ -6,19 +6,19 @@
 //! b-tree, or from the settings that stand in for it in the golden tests
 //! (`Db::stand_in`).
 
-use super::ast::oe;
 use super::ast::Token;
+use super::ast::oe;
 use super::build::{code_verify_named_schema, find_index, find_table, locate_table, two_part_name};
 use super::parse::Parse;
-use super::pragma_tab::{flg, typ, PragmaName, PRAGMAS, PRAG_CNAME};
+use super::pragma_tab::{PRAG_CNAME, PRAGMAS, PragmaName, flg, typ};
 use super::schema::{colflag, column_type};
 use super::select::name_from_token;
-use crate::connection::{flags, limit, Db, DBFLAG_ENCODING_FIXED};
+use crate::connection::{DBFLAG_ENCODING_FIXED, Db, flags, limit};
 use crate::error::ErrorCode;
 use crate::sql::ast::TabRef;
-use crate::sql::schema::{tf, Table};
+use crate::sql::schema::{Table, tf};
 use crate::util::bstr::bstr;
-use crate::util::num::{atoi, dec_or_hex_to_i64, get_int32, AtoiStatus};
+use crate::util::num::{AtoiStatus, atoi, dec_or_hex_to_i64, get_int32};
 use crate::util::strings::str_icmp;
 use crate::vdbe::opcodes::op;
 use crate::vdbe::program::P4;
@@ -97,11 +97,7 @@ fn get_auto_vacuum(z: &[u8]) -> i32 {
         return 2;
     }
     let i = atoi(z);
-    if (0..=2).contains(&i) {
-        i
-    } else {
-        0
-    }
+    if (0..=2).contains(&i) { i } else { 0 }
 }
 
 /// `getTempStore`: 0 default, 1 file, 2 memory.
@@ -1195,7 +1191,7 @@ fn table_list(p: &mut Parse, z_db: Option<&[u8]>, zr: Option<&[u8]>) {
             .schema
             .tbl_hash
             .iter()
-            .filter(|(_, t)| zr.map_or(true, |z| str_icmp(z, &t.name) == 0))
+            .filter(|(_, t)| zr.is_none_or(|z| str_icmp(z, &t.name) == 0))
             .map(|(_, t)| {
                 let ty = if t.is_view() {
                     "view"

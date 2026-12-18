@@ -8,7 +8,7 @@ use sqlite3::error::ErrorCode;
 use sqlite3::sql::callback::{DETERMINISTIC, INNOCUOUS};
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::func::{FuncContext, FuncImpl};
-use sqlite3::vdbe::mem::{datatype, Mem};
+use sqlite3::vdbe::mem::{Mem, datatype};
 
 /// `totypeIsspace`
 fn is_space(c: u8) -> bool {
@@ -182,11 +182,7 @@ fn atof(z: &[u8]) -> (bool, f64) {
         esign = 1;
     }
     let result = if s == 0 {
-        if sign < 0 && n_digits > 0 {
-            -0.0
-        } else {
-            0.0
-        }
+        if sign < 0 && n_digits > 0 { -0.0 } else { 0.0 }
     } else {
         if esign > 0 {
             while s < MAX / 10 && e > 0 {
@@ -230,11 +226,7 @@ fn atof(z: &[u8]) -> (bool, f64) {
                     scale *= 1.0e+22;
                     e -= 22;
                 }
-                if esign < 0 {
-                    sf / scale
-                } else {
-                    sf * scale
-                }
+                if esign < 0 { sf / scale } else { sf * scale }
             }
         } else {
             sf

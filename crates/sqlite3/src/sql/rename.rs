@@ -11,8 +11,8 @@
 //! never followed.
 
 use super::ast::*;
-use super::parse::{parse_mode, Parse};
-use super::walker::{walk_expr, walk_expr_list, Walker, Wrc};
+use super::parse::{Parse, parse_mode};
+use super::walker::{Walker, Wrc, walk_expr, walk_expr_list};
 
 /// The key of an expression node.
 pub fn key_expr(e: &Expr) -> usize {

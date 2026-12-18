@@ -13,10 +13,10 @@ use std::sync::Arc;
 use sqlite3::utf::Encoding;
 use sqlite3::vdbe::mem::{CollSeq, Mem};
 use sqlite3::vdbe::opcodes::{
-    op, opcode_name, opcode_property, opcode_synopsis, MX_JUMP_OPCODE, N_OPCODE,
+    MX_JUMP_OPCODE, N_OPCODE, op, opcode_name, opcode_property, opcode_synopsis,
 };
 use sqlite3::vdbe::program::{
-    print_op, FuncDef, Load, OpTemplate, SubProgram, SubRef, SubrtnSig, P4,
+    FuncDef, Load, OpTemplate, P4, SubProgram, SubRef, SubrtnSig, print_op,
 };
 use sqlite3::vdbe::record::KeyInfo;
 use sqlite3::vdbe::{ListRow, Lister, Vdbe};

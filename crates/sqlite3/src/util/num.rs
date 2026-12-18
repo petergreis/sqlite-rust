@@ -511,13 +511,7 @@ pub fn atoi64(input: &[u8], enc: Encoding) -> (i64, AtoiStatus) {
         end = i ^ 1;
         start += (enc as usize) & 1;
     }
-    let z = |k: usize| -> u8 {
-        if k < end {
-            input[k]
-        } else {
-            0
-        }
-    };
+    let z = |k: usize| -> u8 { if k < end { input[k] } else { 0 } };
     let mut p = start;
     while p < end && is_space(z(p)) {
         p += incr;
@@ -546,11 +540,7 @@ pub fn atoi64(input: &[u8], enc: Encoding) -> (i64, AtoiStatus) {
         i += incr;
     }
     let mut num = if u > LARGEST_INT64 as u64 {
-        if neg {
-            SMALLEST_INT64
-        } else {
-            LARGEST_INT64
-        }
+        if neg { SMALLEST_INT64 } else { LARGEST_INT64 }
     } else if neg {
         -(u as i64)
     } else {
