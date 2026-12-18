@@ -110,7 +110,7 @@ test needs a C compiler.
 CI (`.github/workflows/`) runs format, clippy, docs and every test on
 Linux, the tests, the TCL suite and the Swift package on macOS, a build
 with Rust 1.85, and the library's tests on Windows.  The TCL logs were
-recorded with C on Linux; on macOS nine of them stop early by design,
+recorded with C on Linux; on macOS 13 of them stop early by design,
 where C would too: SQLite makes unnamed temporary files with `O_TMPFILE`
 only on Linux, elsewhere it names them randomly, and the random values
 that follow differ (`crates/tcltest/machine_dependent_no_tmpfile.txt`).

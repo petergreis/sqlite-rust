@@ -1784,9 +1784,10 @@ port (`tools/tcltest/README.md`):
   `known_differences.txt` must get at least as far as listed.  On
   another machine (`TCLTEST_OTHER_MACHINE`, set by CI), so must those
   that read the recording machine (`machine_dependent.txt`: two), and off
-  Linux the nine whose random values depend on how temporary files are
+  Linux the 13 whose random values depend on how temporary files are
   made (`machine_dependent_no_tmpfile.txt`: SQLite uses `O_TMPFILE` only
-  on Linux, elsewhere it names them from the random-number stream).  The
+  on Linux, elsewhere it names them from the random-number stream, which
+  the crash simulation also draws on to pick the sectors it damages).  The
   replay resolves the directory of the crash simulation's file, as Tcl's
   `pwd` does (macOS: `/tmp` is `/private/tmp`).
 

@@ -6,9 +6,13 @@
 # frames that match.  Used with TCLTEST_OTHER_MACHINE set, on systems
 # other than Linux.
 avtrans 10505
+crash2 6895
+crash6 14441
+crash7 259
 pragma 3847
 savepoint 1311
 savepoint2 349
+savepoint4 2365
 sort5 16171
 tempfault 10973
 temptable2 391
